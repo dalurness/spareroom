@@ -1,10 +1,11 @@
 # Working on SpareRoom
 
-Read [DESIGN.md](DESIGN.md) for the recovery contract and [ROADMAP.md](ROADMAP.md) for the next testable milestone. This repository starts with a design. Treat proposed libraries, routes and resource budgets as hypotheses until measured.
+Read [DESIGN.md](DESIGN.md) for the recovery contract and [ROADMAP.md](ROADMAP.md) for the next testable milestone. The repository is the source of truth across implementation sessions. Follow the roadmap milestone order and keep unfinished acceptance criteria visible.
 
 ## Development workflow
 
 - Start with the smallest failing test for the requested behavior. Prefer a simulated clock, deterministic IDs and an in-memory network for placement and failure scenarios.
+- Start the web layer in the Laravel Rust crate under `web/`. Laravel Rust is the preferred candidate, not yet a permanent framework decision: keep the plain Axum baseline and the streaming and footprint benchmark on the roadmap.
 - Keep Rust domain logic independent of HTTP, SQLite and the chosen web framework. Inject time, storage and transport at the boundary. Keep the release deployment to one image with two user-managed paths.
 - Make retries idempotent and persist enough state to resume after crashes. Version on-disk formats and network messages. Include compatibility fixtures when changing either.
 - Once the Rust workspace exists, run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`. Report skipped checks and why. For document-only changes check relative links and consistency with the recovery contract.

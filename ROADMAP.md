@@ -1,6 +1,6 @@
 # SpareRoom implementation roadmap
 
-[Design and acceptance criteria](DESIGN.md) · Status: simulator in progress
+[Design and acceptance criteria](DESIGN.md) · Status: simulator and Laravel Rust prototype
 
 Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placement.rs) and [receiver checks](src/tests.rs). The simulator assumes verified writes and uses synthetic byte counts. It prefers diverse owners and breaks ties by device ID. Weighted rendezvous ranking, persistent storage and safe release remain open.
 
@@ -9,7 +9,8 @@ Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placem
 - [x] Scaffold the Rust workspace and CI checks from [AGENTS.md](AGENTS.md).
 - [x] Model accounts, devices, effective zones, quotas, reservations and immutable receipts. Test default zones, shared overrides and changes to existing assignments.
 - [x] Simulate the 60 GB three-peer example in the design, including a returning peer and insufficient space.
-- [ ] Compare Laravel Rust and Axum using identical streaming and UI workloads. Record image size, memory, CPU and build times.
+- [x] Add a Laravel Rust web prototype that reads a synthetic coverage result from the framework-independent simulator.
+- [ ] Compare Laravel Rust and plain Axum using identical streaming and UI workloads. Record image size, memory, CPU and build times.
 - [ ] Select maintained consensus and cryptography dependencies. Document quorum recovery, browser interoperability and signed format test vectors.
 
 ## 1. Write a distributed snapshot
