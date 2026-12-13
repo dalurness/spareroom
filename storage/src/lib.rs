@@ -1,0 +1,162 @@
+//! Linux worker storage. Input is an opaque, already encrypted envelope.
+//! The configured volume root must already exist and be writable only by this worker.
+//! Quota grants, signed receipts, and reconciliation are separate from publication.
+
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Chunk,
+    Metadata,
+}
+
+impl Kind {
+    fn dir(self) -> &'static str {
+        match self {
+            Self::Chunk => "chunks",
+            Self::Metadata => "metadata",
+        }
+    }
+}
+
+/// SHA-256 over the complete ciphertext envelope, not the plaintext.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObjectId([u8; 32]);
+
+impl ObjectId {
+    pub const fn from_digest(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    fn hex(self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for byte in self.0 {
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Install {
+    Published,
+    AlreadyPresent,
+}
+
+/// Local immutable store. A successful install is not a quota grant or a signed receipt.
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
+        let root = fs::canonicalize(root)?;
+        if !root.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::NotADirectory, "storage root"));
+        }
+        Ok(Self { root })
+    }
+
+    /// Reads at most expected_size + 1 bytes, verifies the envelope, and publishes
+    /// without replacing an existing object. Callers must enforce an active quota
+    /// reservation before supplying the expected size.
+    pub fn install(
+        &self,
+        kind: Kind,
+        id: ObjectId,
+        expected_size: u64,
+        source: impl Read,
+    ) -> io::Result<Install> {
+        let path = self.object_path(kind, id);
+        let shard = path.parent().expect("object has a shard");
+        let group = self.root.join(kind.dir());
+
+        // Keep the staging inode on the same volume as its final link.
+        fs::create_dir_all(shard)?;
+        sync_dir(&self.root)?;
+        sync_dir(&group)?;
+        let mut staged = NamedTempFile::new_in(shard)?;
+        verify_stream(source, expected_size, id, staged.as_file_mut())?;
+        staged.as_file().sync_all()?;
+
+        let outcome = match fs::hard_link(staged.path(), &path) {
+            Ok(()) => Install::Published,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                // An interrupted or racing writer may have installed the link first.
+                // Do not confirm a duplicate without checking its bytes.
+                let mut existing = File::open(&path)?;
+                verify_stream(&mut existing, expected_size, id, io::sink())?;
+                existing.sync_all()?;
+                Install::AlreadyPresent
+            }
+            Err(error) => return Err(error),
+        };
+        staged.close()?;
+        sync_dir(shard)?;
+        Ok(outcome)
+    }
+
+    /// Recheck a stored envelope without loading it into memory.
+    pub fn verify(&self, kind: Kind, id: ObjectId, expected_size: u64) -> io::Result<()> {
+        verify_stream(
+            File::open(self.object_path(kind, id))?,
+            expected_size,
+            id,
+            io::sink(),
+        )
+    }
+
+    fn object_path(&self, kind: Kind, id: ObjectId) -> PathBuf {
+        let name = id.hex();
+        self.root.join(kind.dir()).join(&name[..2]).join(&name)
+    }
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+fn verify_stream(
+    mut input: impl Read,
+    mut remaining: u64,
+    id: ObjectId,
+    mut output: impl Write,
+) -> io::Result<()> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    while remaining != 0 {
+        let count = remaining.min(buffer.len() as u64) as usize;
+        let block = &mut buffer[..count];
+        input.read_exact(block)?;
+        hash.update(&*block);
+        output.write_all(block)?;
+        remaining -= count as u64;
+    }
+    loop {
+        match input.read(&mut buffer[..1]) {
+            Ok(0) => break,
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "extra bytes")),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let actual: [u8; 32] = hash.finalize().into();
+    if actual != id.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "digest mismatch",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests;
