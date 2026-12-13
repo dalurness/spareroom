@@ -17,6 +17,7 @@ Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placem
 
 - [ ] Build the single-image deployment with read-only sources, contributed storage and persistent state. Detect missing mounts.
 - [x] Implement and test local immutable ciphertext storage: bounded streaming, size and SHA-256 verification, atomic publication without replacement, and integrity checks after reopening.
+- [x] Define and test a versioned Ed25519 worker receipt with independent verification fixtures.
 - [ ] Enroll devices and authenticate peers. Connect quota reservations and authenticated uploads to the local object store; persist signed receipts and reconcile interrupted transfers on restart.
 - [ ] Encrypt chunks and manifests, publish signed snapshot heads and distinguish pending, recoverable and protected states.
 - [ ] Prove two-zone coverage with three remote workers and a dataset split across them.

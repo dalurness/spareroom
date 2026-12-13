@@ -1,0 +1,12 @@
+[package]
+name = "spareroom-protocol"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
+ed25519-dalek = "3"
+
+[dev-dependencies]
+getrandom = "0.4"
