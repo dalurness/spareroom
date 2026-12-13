@@ -1,0 +1,45 @@
+# SpareRoom implementation roadmap
+
+[Design and acceptance criteria](DESIGN.md) · Status: planning
+
+Start with a deterministic placement simulator. It can prove the zone rules and reproduce failures before any server needs network access.
+
+## 0. Contracts and feasibility
+
+- [ ] Scaffold the Rust workspace and CI checks from [AGENTS.md](AGENTS.md).
+- [ ] Model accounts, devices, effective zones, quotas, reservations and immutable receipts. Test default zones, shared overrides and changes to existing assignments.
+- [ ] Simulate the 60 GB three-peer example in the design, including a returning peer and insufficient space.
+- [ ] Compare Laravel Rust and Axum using identical streaming and UI workloads. Record image size, memory, CPU and build times.
+- [ ] Select maintained consensus and cryptography dependencies. Document quorum recovery, browser interoperability and signed format test vectors.
+
+## 1. Write a distributed snapshot
+
+- [ ] Build the single-image deployment with read-only sources, contributed storage and persistent state. Detect missing mounts.
+- [ ] Enroll devices and authenticate peers. Implement quota reservations, immutable uploads, durable receipts and restart reconciliation.
+- [ ] Encrypt chunks and manifests, publish signed snapshot heads and distinguish pending, recoverable and protected states.
+- [ ] Prove two-zone coverage with three remote workers and a dataset split across them.
+
+## 2. Recover through a browser
+
+- [ ] Replicate account recovery records. Implement the gateway warning, challenge authentication, session expiry and account isolation.
+- [ ] Browse encrypted metadata without content reads. Stream and verify only the selected file, including retry on corruption.
+- [ ] Destroy the source and restore through a gateway that holds none of the requested chunks. Verify bytes in a fresh browser.
+
+## 3. Repair and rebalance
+
+- [ ] Implement peer loss detection, additive repair, periodic scrubbing and reconciliation without owner keys.
+- [ ] Support quota changes, draining, zone changes and bounded bandwidth. Report blocked migrations.
+- [ ] Gate releases on committed placement decisions. Exercise partitions, lost voting majority, stale releases, interrupted writes and returning peers.
+
+## 4. Operate the cluster
+
+- [ ] Show logical coverage, replica locations, hosted bytes, reservations, progress and simulated zone loss.
+- [ ] Add device management, snapshot history, retention preview and safe reclamation for shared chunks.
+- [ ] Validate dashboard totals against fixtures and test large transfers under memory and disk pressure.
+
+## 5. Prove disaster recovery
+
+- [ ] Publish the atomic export contract and implement a reference vault exporter and read-only browser viewer.
+- [ ] Recover one synthetic password with only cluster credentials. Verify behavior when a vault needs another secret.
+- [ ] Run the four-zone disaster drill from DESIGN.md, including two unavailable voters, then reconcile and clean up.
+- [ ] Complete the security review, publish deployment and recovery instructions and record pilot measurements before using real vaults.
