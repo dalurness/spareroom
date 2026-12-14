@@ -33,11 +33,11 @@ mkdir -m 755 "$SPAREROOM_SOURCE/nested"
 printf 'A real backup round trip' > "$SPAREROOM_SOURCE/nested/hello.txt"
 printf 'not selected' > "$SPAREROOM_SOURCE/other.txt"
 truncate -s 4194305 "$SPAREROOM_SOURCE/big.bin"
-expected_copies=8
+expected_chunks=4
 if [[ ${SPAREROOM_PRESSURE:-0} == 1 ]]; then
     export SPAREROOM_PRESSURE_SHA
     SPAREROOM_PRESSURE_SHA=$(python3 tests/pressure-fixture.py "$SPAREROOM_SOURCE/pressure.bin")
-    expected_copies=42 # 2 replicas of 4 ordinary + 17 pressure chunks
+    expected_chunks=21 # 4 ordinary + 17 pressure chunks
 fi
 # Ordinary nested folders are fine. A separately mounted directory must
 # fail closed until per-mount source identity tracking exists.
@@ -61,33 +61,72 @@ docker compose exec -T source preflight --mount-token | grep -Eq '^[0-9a-f]{64}$
 profile idle 5 source recovery worker1 worker2 worker3
 node tests/browser.mjs source
 profile after_backup 0 source recovery worker1 worker2 worker3
-# The second snapshot must reuse the original chunks on two workers each.
-count_chunks() {
-    for service in "$@"; do
-        docker compose exec -T "$service" find /storage/chunks -type f
-    done | wc -l
+# Assert the shape of the placement, not just its aggregate size. Three
+# isolated worker volumes must each store a non-empty proper subset, and
+# every object must have exactly two copies, each on a different worker.
+inventory() {
+    docker compose exec -T "$1" find /storage/chunks -type f | LC_ALL=C sort
 }
-test "$(count_chunks worker1 worker2 worker3)" -eq $expected_copies
+for service in worker1 worker2 worker3; do
+    inventory "$service" > "$root/$service.initial"
+    copies=$(wc -l < "$root/$service.initial")
+    test "$copies" -gt 0 && test "$copies" -lt "$expected_chunks" || {
+        echo "Expected a split dataset on $service; found $copies chunks." >&2
+        exit 1
+    }
+    # One object cannot be counted twice on the same worker.
+    test "$(LC_ALL=C uniq "$root/$service.initial" | wc -l)" -eq "$copies"
+done
+LC_ALL=C sort "$root/"worker*.initial | LC_ALL=C uniq -c > "$root/replicas"
+awk -v expected="$expected_chunks" '
+    $1 != 2 || NF != 2 || split($2, path, "/") != 5 || path[2] != "storage" || path[3] != "chunks" ||
+    path[4] !~ /^[0-9a-f]+$/ || length(path[4]) != 2 ||
+    path[5] !~ /^[0-9a-f]+$/ || length(path[5]) != 64 ||
+    substr(path[5], 1, 2) != path[4] { invalid=1 }
+    END { exit (invalid || NR != expected) }
+' "$root/replicas"
+awk '{print $2}' "$root/replicas" > "$root/expected"
+echo "Verified two copies of each of $expected_chunks chunks split across three workers."
+
+# Recovery has only its own /state mount and a read-only root. Assert it
+# never stores chunk files, including after the first fresh-browser restore.
+gateway=$(docker compose ps -q recovery)
+test "$(docker inspect --format '{{range .Mounts}}{{if ne .Type "tmpfs"}}{{println .Destination}}{{end}}{{end}}' "$gateway")" = /state
+test "$(docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' "$gateway")" = true
+assert_storage_less() {
+    local files
+    files=$(docker compose exec -T recovery find /storage /backup -type f)
+    test -z "$files"
+}
+assert_storage_less
 docker compose stop -t 2 source worker1
 docker compose rm -f source
 docker volume rm "${COMPOSE_PROJECT_NAME}_source-state"
 rm -rf -- "$SPAREROOM_SOURCE"
 docker compose restart -t 2 worker2 worker3
 node tests/browser.mjs recovery
-# Each survivor must regain a full set without the source or its private keys.
+assert_storage_less
+echo 'Fresh browser restored selected files through a gateway with no stored chunks.'
+# Each survivor must regain every original object, not simply report the
+# expected aggregate count, without the source or its private keys.
+repaired() {
+    inventory worker2 > "$root/worker2.current"
+    inventory worker3 > "$root/worker3.current"
+    cmp -s "$root/expected" "$root/worker2.current" &&
+        cmp -s "$root/expected" "$root/worker3.current"
+}
 for _ in {1..150}; do
-    if [[ $(count_chunks worker2 worker3) -eq $expected_copies ]]; then
+    if repaired; then
         break
     fi
     sleep 1
 done
-if [[ $(count_chunks worker2 worker3) -ne $expected_copies ]]; then
-    echo 'Automatic repair did not finish' >&2
+if ! repaired; then
+    echo 'Automatic repair did not restore the exact inventory on both workers' >&2
     exit 1
 fi
 
 if [[ ${SPAREROOM_PRESSURE:-0} == 1 ]]; then
-    gateway=$(docker compose ps -q recovery)
     restarts=$(docker inspect --format '{{.RestartCount}}' "$gateway")
     docker update --memory 64m --memory-swap 64m "$gateway" >/dev/null
     test "$(docker inspect --format '{{.HostConfig.Memory}}' "$gateway")" -eq 67108864

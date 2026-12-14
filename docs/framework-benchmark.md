@@ -46,3 +46,5 @@ The [hosted Docker run](https://github.com/dalurness/spareroom/actions/runs/4935
 ### File larger than the gateway's memory cap
 
 Use the same command with `SPAREROOM_PRESSURE=1` to include the memory regression. The drill writes a synthetic 68 MiB file in 17 distinct chunks and destroys the source before attempting recovery. The gateway runs with a 64 MiB Docker memory limit and no extra swap. Chromium drives the ordinary streaming save code, with a digesting sink standing in for its unavailable native file picker. The drill resets a ciphertext request mid-restore, requires a retry of the same object, verifies the complete SHA-256 and largest browser write, and checks that the gateway did not restart. This tests bounded application streaming; it does not test native save dialog or disk-write behavior.
+
+The [first hosted pressure run](https://github.com/dalurness/spareroom/actions/runs/49366861219) passed the checksum, interrupted-object retry, 4 MiB maximum browser write, and no gateway restart under the configured cap. Repeat on independent hosts before treating these figures as deployment sizing.

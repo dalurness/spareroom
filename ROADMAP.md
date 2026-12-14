@@ -7,9 +7,9 @@ Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placem
 ## Local pilot evidence
 
 - [x] Run the [single-host deployment](docs/local-cluster.md) with a read-only source, persistent worker journals and separate recovery state. The [container drill](tests/container.sh) checks explicit provisioning, refusal of reinitialization and empty mount handling.
-- [x] Use real worker TLS connections, quota checks and verified receipts. Split four chunks across three workers, take a second snapshot and retain eight physical chunk files through reuse.
+- [x] Use real worker TLS connections, quota checks and verified receipts. Check the exact two-copy inventory across three workers (none has the full dataset), including after a second snapshot reuses unchanged chunks.
 - [x] Create and unlock a sealed browser account. The [account tests](web/assets/account.test.mjs) reject incorrect passwords and scopes.
-- [x] Restore a selected file and a multi-chunk file through a [fresh browser](tests/browser.mjs) with an unavailable source and worker. Verify whole-file digests, metadata-only browsing and logout. Exercise verified worker-to-worker repair on the surviving pair.
+- [x] Restore a selected file and a multi-chunk file through a [fresh browser](tests/browser.mjs) through a dedicated gateway with no storage mount, after deleting the source and taking a worker offline. Verify whole-file digests, metadata-only browsing and logout. Exercise verified worker-to-worker repair on the surviving pair.
 
 These tests cover one owner in a single physical zone.
 
@@ -37,7 +37,8 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Add a Laravel Rust web prototype that reads a synthetic coverage result from the framework-independent simulator.
 - [x] Add a [locked Laravel Rust and plain Axum adapter benchmark](docs/framework-benchmark.md) with identical synthetic streaming and UI routes.
 - [x] Add [repeatable actual-image, idle CPU, memory and throttled-recovery measurements](docs/framework-benchmark.md) to the Docker drill.
-- [ ] Compare measurements over repeated hosts and with a file larger than process memory before locking the framework decision.
+- [x] [Stream a 68 MiB file through a 64 MiB gateway](https://github.com/dalurness/spareroom/actions/runs/49366861219) after an interrupted object request, with exact checksum and no restart.
+- [ ] Repeat resource measurements over independent hosts before locking the framework decision.
 - [ ] Select maintained consensus and cryptography dependencies. Document quorum recovery, browser interoperability and signed format test vectors.
 
 ## 1. Write a distributed snapshot
