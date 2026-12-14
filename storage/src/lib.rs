@@ -5,6 +5,8 @@
 pub mod admission;
 pub mod inventory;
 pub mod receiver;
+#[cfg(target_os = "linux")]
+pub mod volume;
 
 use sha2::{Digest, Sha256};
 use std::{

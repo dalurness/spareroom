@@ -1,6 +1,20 @@
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConnection, ServerConnection};
+use spareroom_protocol::{
+    device_proof,
+    envelope::{Context, seal},
+    membership::Membership,
+    pairing::Device,
+    receipt::{ObjectKind, Receipt, SigningKey},
+    registry::Registry,
+};
+use spareroom_storage::{
+    Store,
+    admission::{Admission, Usage},
+    receiver::Receiver,
+};
 use spareroom_web::peer_tls::{identity, peer_leaf};
+use spareroom_web::transfer::{Allocation, Worker};
 use std::{
     fs, io,
     net::{TcpListener, TcpStream},
@@ -28,6 +42,53 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
     let (client, _) = config("sender");
     let sender = cert("sender");
     let stranger = cert("stranger");
+    let mut registry =
+        Registry::new(Membership::initialize([1; 16], [2; 16], "owner", [3; 32]).unwrap());
+    let enroll = |r: &mut Registry, id: u8, der: &[u8]| {
+        let mut seed = [0; 32];
+        getrandom::fill(&mut seed).unwrap();
+        let key = SigningKey::from_bytes(&seed);
+        let device = Device {
+            id: [id; 16],
+            key: key.verifying_key().to_bytes(),
+        };
+        let c = r.issue([2; 16], true, device, [id; 32], 1).unwrap();
+        let proof = device_proof::sign(&c, der, &key).unwrap();
+        r.approve([2; 16], true, c, 2, der, &proof).unwrap();
+        key
+    };
+    let _sender_key = enroll(&mut registry, 4, &sender);
+    let worker_key = enroll(&mut registry, 5, &cert("receiver"));
+    let obj = seal(
+        Context {
+            cluster: [1; 16],
+            owner: [2; 16],
+            source: [4; 16],
+            kind: ObjectKind::Chunk,
+        },
+        b"synthetic transfer",
+    )
+    .unwrap();
+    let claim = Receipt {
+        cluster: [1; 16],
+        worker: [5; 16],
+        transfer: [6; 16],
+        kind: ObjectKind::Chunk,
+        digest: obj.id,
+        bytes: obj.bytes.len() as u64,
+        zone_revision: 1,
+        allocation_generation: 7,
+    };
+    let grant = std::sync::Arc::new(Allocation {
+        sender_owner: [2; 16],
+        sender: [4; 16],
+        worker_owner: [2; 16],
+        claim,
+        expires: 100,
+    });
+    let registry = std::sync::Arc::new(registry);
+    let inbound = grant.clone();
+    let members = registry.clone();
     let worker = thread::spawn(move || {
         let mut conn = ServerConnection::new(server).unwrap();
         assert!(peer_leaf(&conn, &sender).is_err());
@@ -38,6 +99,42 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
         conn.complete_io(&mut socket).unwrap();
         assert!(peer_leaf(&conn, &stranger).is_err());
         assert!(peer_leaf(&conn, &sender).is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        let state = dir.path().join("state");
+        fs::create_dir(&storage).unwrap();
+        fs::create_dir(&state).unwrap();
+        let receiver = Receiver::open(
+            Store::open(storage).unwrap(),
+            state,
+            claim.cluster,
+            claim.worker,
+            worker_key,
+        )
+        .unwrap();
+        let worker = Worker {
+            receiver: &receiver,
+            admission: &Admission::new(65536),
+            overhead: 4096,
+            zone_revision: 1,
+        };
+        worker
+            .receive(
+                rustls::StreamOwned::new(conn, socket),
+                &members,
+                &inbound,
+                3,
+                || {
+                    Ok(Usage {
+                        occupied: 0,
+                        temporary: 0,
+                        capacity: 65536,
+                        free: 65536,
+                    })
+                },
+            )
+            .unwrap();
+        receiver.resume(claim).unwrap()
     });
     let mut socket = TcpStream::connect(addr)?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -45,6 +142,12 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
         ClientConnection::new(client, ServerName::try_from("receiver.test").unwrap()).unwrap();
     conn.complete_io(&mut socket)?;
     peer_leaf(&conn, &cert("receiver"))?;
-    worker.join().unwrap();
+    let receipt = grant.send(
+        rustls::StreamOwned::new(conn, socket),
+        &registry,
+        3,
+        obj.bytes.as_slice(),
+    )?;
+    assert_eq!(receipt, worker.join().unwrap());
     Ok(())
 }

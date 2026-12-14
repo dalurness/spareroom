@@ -12,8 +12,8 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 serde_json = "1"
 spareroom-protocol = { path = "../protocol" }
 spareroom-sim = { path = ".." }
+spareroom-storage = { path = "../storage" }
 
 [dev-dependencies]
 getrandom = "0.4"
-spareroom-storage = { path = "../storage" }
 tempfile = "3"

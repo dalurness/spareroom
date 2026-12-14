@@ -40,21 +40,26 @@ pub fn identity(
     Ok((Arc::new(client), Arc::new(server)))
 }
 
-/// The expected leaf must come from the currently committed pairing record,
-/// never from an identity asserted by the connecting peer.
-pub fn peer_leaf(connection: &CommonState, expected: &[u8]) -> io::Result<()> {
-    let leaf = connection
-        .peer_certificates()
-        .and_then(|chain| chain.first());
-    if connection.is_handshaking()
-        || connection.alpn_protocol() != Some(PROTOCOL)
-        || expected.is_empty()
-        || leaf.map(|cert| cert.as_ref()) != Some(expected)
+pub(crate) fn authenticated_leaf(connection: &CommonState) -> io::Result<&[u8]> {
+    if !connection.is_handshaking()
+        && connection.alpn_protocol() == Some(PROTOCOL)
+        && let Some(leaf) = connection.peer_certificates().and_then(|certs| certs.first())
     {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "unrecognized peer",
-        ));
+        return Ok(leaf.as_ref());
     }
-    Ok(())
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "missing authenticated peer",
+    ))
+}
+
+/// The pin must come from the committed pairing, never the remote request.
+pub fn peer_leaf(connection: &CommonState, expected: &[u8]) -> io::Result<()> {
+    if !expected.is_empty() && authenticated_leaf(connection)? == expected {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "unrecognized peer",
+    ))
 }

@@ -8,4 +8,4 @@ pub mod head;
 pub mod membership;
 pub mod pairing;
 pub mod receipt;
-
+pub mod registry;
