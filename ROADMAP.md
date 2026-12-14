@@ -72,7 +72,8 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 
 ## 3. Repair and rebalance
 
-- [ ] Implement peer loss detection, additive repair, periodic scrubbing and reconciliation without owner keys.
+- [x] Reject damaged ciphertext and repair from a verified peer without owner keys. Preserve the corrupt inode outside the reachable object namespace.
+- [ ] Add bounded periodic scrubbing and full reconciliation, including detection beyond reads and existing repair scans.
 - [ ] Extend explicit non-voter drains to quota-driven rebalancing, zone changes, voter migration and bounded bandwidth. Report blocked migrations in the dashboard.
 - [ ] Gate releases on committed placement decisions. Exercise partitions, lost voting majority, stale releases, interrupted writes and returning peers.
 
@@ -85,6 +86,6 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 ## 5. Prove disaster recovery
 
 - [x] Implement the [atomic export contract, reference converter, and read-only viewer](docs/vault-export-v1.md) with synthetic fixtures and rejection tests.
-- [ ] Recover one synthetic password with only cluster credentials. Verify behavior when a vault needs another secret.
+- [x] [Recover one synthetic password with only cluster credentials](https://github.com/dalurness/spareroom/actions/runs/49330550709). An independently encrypted export is refused with its original-secret requirement.
 - [ ] Run the four-zone disaster drill from DESIGN.md, including two unavailable voters, then reconcile and clean up.
 - [ ] Complete the security review, publish deployment and recovery instructions and record pilot measurements before using real vaults.

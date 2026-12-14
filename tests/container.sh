@@ -62,9 +62,34 @@ node tests/browser.mjs recovery
 # Each survivor must regain a full set without the source or its private keys.
 for _ in {1..70}; do
     if [[ $(count_chunks worker2 worker3) -eq 8 ]]; then
+        break
+    fi
+    sleep 1
+done
+if [[ $(count_chunks worker2 worker3) -ne 8 ]]; then
+    echo 'Automatic repair did not finish' >&2
+    exit 1
+fi
+
+# Fault injection is confined to the disposable worker in this random project.
+# Restart the survivors to leave a full repair interval for browser fallback.
+object=$(docker compose exec -T worker2 find /storage/chunks -type f | sort | sed -n '1p')
+[[ $object =~ ^/storage/chunks/[0-9a-f]{2}/[0-9a-f]{64}$ ]]
+digest=${object##*/}
+docker compose exec -T worker3 sh -c 'test "$(sha256sum "$1" | cut -d" " -f1)" = "$2"' sh "$object" "$digest"
+docker compose restart -t 2 worker2 worker3
+docker compose exec -T worker2 sh -c 'printf corrupt > "$1"' sh "$object"
+node tests/browser.mjs recovery
+for _ in {1..100}; do
+    if docker compose exec -T worker2 sh -c '
+        test "$(sha256sum "$1" | cut -d" " -f1)" = "$2" &&
+        test -d /storage/quarantine &&
+        test "$(find /storage/quarantine -type f -name "$2" -exec cat {} +)" = corrupt
+    ' sh "$object" "$digest"; then
+        echo 'Verified peer repair replaced corrupt ciphertext and retained the evidence.'
         exit 0
     fi
     sleep 1
 done
-echo 'Automatic repair did not finish' >&2
+echo 'Corrupt object was not repaired and quarantined' >&2
 exit 1

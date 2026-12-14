@@ -226,7 +226,7 @@ impl Worker {
                     .receiver
                     .lock()
                     .map_err(|_| invalid())?
-                    .receive_admitted(claim, &bytes[..], &self.gate, 32768, || {
+                    .repair_admitted(claim, &bytes[..], &self.gate, 32768, || {
                         self.volume.sample()
                     }) {
                     Ok(_) => {

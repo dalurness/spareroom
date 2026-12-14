@@ -121,6 +121,50 @@ impl Store {
         )
     }
 
+    /// Rebuild an already receipted corrupt object. The worker must serialize
+    /// all object writers and reserve quota before calling this method.
+    fn repair_corrupt(
+        &self,
+        kind: Kind,
+        id: ObjectId,
+        size: u64,
+        source: impl Read,
+    ) -> io::Result<()> {
+        match self.verify(kind, id, size) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return self.install(kind, id, size, source).map(|_| ());
+            }
+            Err(error) if object_corruption(&error) => {}
+            Err(error) => return Err(error),
+        }
+        let path = self.object_path(kind, id);
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return Err(io::Error::other("corrupt object is not a regular file"));
+        }
+        let shard = path.parent().expect("object has a shard");
+        let mut replacement = NamedTempFile::new_in(shard)?;
+        verify_stream(source, size, id, replacement.as_file_mut())?;
+        replacement.as_file().sync_all()?;
+
+        // Preserve the old inode before replacing its serving name. A crash
+        // before publication leaves it where it was; a crash after leaves
+        // the verified new object and an unreadable-by-API evidence copy.
+        let quarantine = self.root.join("quarantine");
+        fs::create_dir_all(&quarantine)?;
+        sync_dir(&self.root)?;
+        let evidence = tempfile::tempdir_in(&quarantine)?;
+        fs::hard_link(&path, evidence.path().join(id.hex()))?;
+        sync_dir(evidence.path())?;
+        let _ = evidence.keep();
+        sync_dir(&quarantine)?;
+        replacement
+            .persist(&path)
+            .map_err(|failure| failure.error)?;
+        sync_dir(shard)?;
+        self.confirm(kind, id, size)
+    }
+
     fn confirm(&self, kind: Kind, id: ObjectId, size: u64) -> io::Result<()> {
         let path = self.object_path(kind, id);
         let mut file = File::open(&path)?;
@@ -135,6 +179,13 @@ impl Store {
         let name = id.hex();
         self.root.join(kind.dir()).join(&name[..2]).join(&name)
     }
+}
+
+fn object_corruption(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    )
 }
 
 fn sync_dir(path: &Path) -> io::Result<()> {

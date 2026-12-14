@@ -102,3 +102,7 @@ An interrupted drain may have completed some releases. Check space, connectivity
 For a planned departure complete the drain first. Verify retained files through another gateway. On the founder run `sr_live retire eve > next.roster`. Stop the departing service and apply the roster to all remaining hosts. Retirement removes the device from active transport and future placement. It never orders file deletion. Its old signing key and slot remain available for validating past snapshots. The original login remains usable for recovery if its signed history, credential chain and required objects survive.
 
 The three voter slots, original zone assignments and founder cannot be changed. Never remove a service's volumes merely because a roster edit succeeded.
+
+### Damaged ciphertext
+
+A read verifies ciphertext size and digest and tries another peer when it cannot obtain the exact object. The repair scan can rebuild an already receipted file from a verified survivor, without owner keys. It stages and verifies the replacement before moving the live name, and preserves the bad inode under `/storage/quarantine`. This does not authorize a release or change an allocation generation. If the donor cannot be verified or the worker lacks quota, the old file is left in place and no valid repair is reported. Quarantine is not served to peers or browsers and its bytes count against storage quota. There is no automatic quarantine deletion; treat entries as evidence of a disk or filesystem problem and keep an independent backup while investigating.

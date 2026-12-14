@@ -202,6 +202,41 @@ impl Receiver {
         self.receive(claim, source)
     }
 
+    /// Called only for a published dependency with a separately verified
+    /// donor. The same worker/claim keeps its receipt only after its exact
+    /// bytes are durable again. This is not a release or a new generation.
+    pub fn repair_admitted(
+        &self,
+        claim: Receipt,
+        source: impl io::Read,
+        gate: &Admission,
+        overhead: u64,
+        sample: impl FnOnce() -> io::Result<Usage>,
+    ) -> Result<Signed, ReceiveError> {
+        self.check_scope(claim)?;
+        let signed = match self.lookup(claim) {
+            Ok(Transfer::Complete(signed)) => signed,
+            Ok(Transfer::Pending) | Err(ReceiveError::UnknownTransfer) => {
+                return self.receive_admitted(claim, source, gate, overhead, sample);
+            }
+            Err(error) => return Err(error),
+        };
+        let (kind, id) = object(claim);
+        match self.store.verify(kind, id, claim.bytes) {
+            Ok(()) => return Ok(signed),
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound || crate::object_corruption(&error) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let bytes = claim
+            .bytes
+            .checked_add(overhead)
+            .ok_or(AdmissionError::Invalid)?;
+        let _permit = gate.reserve(claim.transfer, bytes, sample)?;
+        self.store.repair_corrupt(kind, id, claim.bytes, source)?;
+        Ok(signed)
+    }
+
     /// Record an authorized transfer before reading bytes. An existing matching
     /// receipt is replayed only if its object still verifies.
     fn receive(&self, claim: Receipt, source: impl io::Read) -> Result<Signed, ReceiveError> {
@@ -628,6 +663,52 @@ mod tests {
             receiver.resume(rig.claim),
             Err(ReceiveError::Io(_))
         ));
+        Ok(())
+    }
+    #[test]
+    fn published_repair_quarantines_corruption_and_reuses_only_a_verified_receipt()
+    -> Result<(), ReceiveError> {
+        let rig = Rig::new()?;
+        let receiver = rig.reopen()?;
+        let original = receiver.receive(rig.claim, DATA)?;
+        let (kind, id) = object(rig.claim);
+        let path = receiver.store.object_path(kind, id);
+        fs::write(&path, b"truncated")?;
+        let usage = || {
+            Ok(Usage {
+                occupied: 10,
+                temporary: 0,
+                free: 900_000,
+                capacity: 1_000_000,
+            })
+        };
+        assert!(matches!(
+            receiver.repair_admitted(rig.claim, Unread, &Admission::new(10), 0, usage),
+            Err(ReceiveError::Admission(AdmissionError::Full))
+        ));
+        let gate = Admission::new(900_000);
+        assert!(matches!(
+            receiver.repair_admitted(rig.claim, &b"not donor bytes"[..], &gate, 0, usage),
+            Err(ReceiveError::Io(_))
+        ));
+        assert_eq!(fs::read(&path)?, b"truncated");
+        assert!(!rig.objects.join("quarantine").exists());
+        assert_eq!(
+            receiver.repair_admitted(rig.claim, DATA, &gate, 0, usage)?,
+            original
+        );
+        let evidence = fs::read_dir(rig.objects.join("quarantine"))?
+            .next()
+            .unwrap()?
+            .path();
+        assert_eq!(fs::read(evidence.join(id.hex()))?, b"truncated");
+        drop(receiver);
+        let reopened = rig.reopen()?;
+        assert_eq!(reopened.resume(rig.claim)?, original);
+        assert_eq!(
+            reopened.repair_admitted(rig.claim, Unread, &Admission::new(0), 0, usage)?,
+            original
+        );
         Ok(())
     }
 }
