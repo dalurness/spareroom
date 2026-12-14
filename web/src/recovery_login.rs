@@ -249,6 +249,50 @@ mod tests {
     }
 
     #[test]
+    fn accepts_independent_webcrypto_proof_vector() {
+        fn decode<const N: usize>(input: &str) -> [u8; N] {
+            assert_eq!(input.len(), N * 2);
+            std::array::from_fn(|i| u8::from_str_radix(&input[2 * i..2 * i + 2], 16).unwrap())
+        }
+        // Generated with Node WebCrypto through recovery-proof.mjs.
+        // The ephemeral browser private key was never exported.
+        let key = VerifyingKey::from_bytes(&decode(
+            "39d3ec9d4e7aefe4d0e8ee55286ae0022c96f44495b6e19d7df2ec0577ccc22b",
+        ))
+        .unwrap();
+        let signature = decode(
+            "fbea4ef1990a353deb540e79fbf80307518865d810bbefd6a545b25848e50bf8d51b8942ffd2a5d9508d30e9d0588973a91c3a4f28e21dac20320ec117ed330a",
+        );
+        let c = Challenge {
+            flow: FLOW,
+            revision: 7,
+            nonce: [6; 32],
+            expires: 100,
+        };
+        let current = AccountKey {
+            cluster: FLOW.cluster,
+            account: FLOW.account,
+            revision: 7,
+            active: true,
+            public: key,
+        };
+        let mut book = ChallengeBook::default();
+        book.pending.insert(
+            c.nonce,
+            Pending {
+                challenge: c,
+                key,
+                issued: 40,
+            },
+        );
+        let authorization = book.finish(c.nonce, FLOW, current, signature, 41).unwrap();
+        assert_eq!(
+            authorization.session(GATE, current, 42).unwrap().account,
+            FLOW.account
+        );
+    }
+
+    #[test]
     fn a_proof_yields_only_one_scoped_session() {
         let (signer, record) = keys();
         let mut book = ChallengeBook::default();
