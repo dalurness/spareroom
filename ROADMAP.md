@@ -15,6 +15,8 @@ These tests cover one owner in a single physical zone.
 
 ## Multi-host evidence
 
+[Linux CI verified the full five-host Compose drill](https://github.com/dalurness/spareroom/actions/runs/49282051440), including the changed snapshot, source destruction, browser recovery and two-copy repair. These are simulated zones on one Docker machine.
+
 The [five-host drill](tests/multihost.mjs) uses separate Compose networks and persistent volumes on one Docker machine. It exercises the same [host image and enrollment commands](docs/multi-host.md) used across machines. The TCP forwarder has no TLS keys. Run `node tests/multihost.mjs` after building `spareroom:host` as in CI. The minority-publication test verifies that both non-voting storage peers remain reachable before attempting a backup.
 
 - [x] Bootstrap four hosts, add a fifth under quorum, change its TLS identity and endpoint, reject incorrect fingerprints, revoked invitations, roster tampering and rollback. Refuse retirement of a voter.
@@ -32,7 +34,8 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Model accounts, devices, effective zones, quotas, reservations and immutable receipts. Test default zones, shared overrides and changes to existing assignments.
 - [x] Simulate the 60 GB three-peer example in the design, including a returning peer and insufficient space.
 - [x] Add a Laravel Rust web prototype that reads a synthetic coverage result from the framework-independent simulator.
-- [ ] Compare Laravel Rust and plain Axum using identical streaming and UI workloads. Record image size, memory, CPU and build times.
+- [x] Add a [locked Laravel Rust and plain Axum adapter benchmark](docs/framework-benchmark.md) with identical synthetic streaming and UI routes.
+- [ ] Record real image size and production-like memory, CPU and build measurements. Measure throttled clients and active repair before selecting a framework.
 - [ ] Select maintained consensus and cryptography dependencies. Document quorum recovery, browser interoperability and signed format test vectors.
 
 ## 1. Write a distributed snapshot

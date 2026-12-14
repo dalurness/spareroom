@@ -1,0 +1,16 @@
+[package]
+name = "spareroom-framework-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["plain"]
+plain = ["dep:axum"]
+laravel-app = ["dep:laravel"]
+
+[dependencies]
+axum = { version = "=0.8.9", optional = true }
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net"] }

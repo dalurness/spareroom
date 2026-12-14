@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["protocol", "storage", "web"]
+members = ["protocol", "storage", "web", "bench/framework"]
 
 [package]
 name = "spareroom-sim"

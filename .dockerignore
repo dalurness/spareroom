@@ -26,3 +26,5 @@
 !deploy/host.sh
 !web/package.json
 !web/package-lock.json
+!bench/framework/Cargo.toml
+!bench/framework/src/*.rs

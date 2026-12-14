@@ -12,6 +12,7 @@ COPY src/ src/
 COPY protocol/ protocol/
 COPY storage/ storage/
 COPY web/ web/
+COPY bench/ bench/
 
 FROM workspace AS verify
 COPY --from=node /usr/local/bin/node /usr/local/bin/node

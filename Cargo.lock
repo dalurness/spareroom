@@ -3052,6 +3052,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "spareroom-framework-bench"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "laravel-rust",
+ "tokio",
+]
+
+[[package]]
 name = "spareroom-protocol"
 version = "0.1.0"
 dependencies = [
