@@ -8,7 +8,7 @@ import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-export const hostname = 'recovery.spareroom.test';
+export const hostname = 'recovery.localhost';
 
 export async function recoveryProxy(upstreamPort) {
   const root = mkdtempSync(join(tmpdir(), 'sr-https-'));
@@ -65,7 +65,6 @@ export async function recoveryProxy(upstreamPort) {
     }, chromiumArgs:[
       '--no-proxy-server',
       '--ignore-certificate-errors-spki-list='+spki,
-      '--host-resolver-rules=MAP '+hostname+' 127.0.0.1',
     ]};
   } catch(error) {
     server?.close();

@@ -305,6 +305,8 @@ try {
   const cookies=await fresh.context().cookies(httpsRecovery.origin);
   assert.equal(cookies.length,1);
   const [ticket]=cookies;
+  assert.equal(ticket.domain,new URL(httpsRecovery.origin).hostname);
+  assert.equal(await fresh.evaluate(()=>window.isSecureContext),true);
   assert.match(ticket.name,/^__Host-sr-.*-read$/);
   assert.equal(ticket.path,'/');
   assert.equal(ticket.sameSite,'Strict');
