@@ -26,10 +26,22 @@ mkdir -m 755 "$SPAREROOM_SOURCE/nested"
 printf 'A real backup round trip' > "$SPAREROOM_SOURCE/nested/hello.txt"
 printf 'not selected' > "$SPAREROOM_SOURCE/other.txt"
 truncate -s 4194305 "$SPAREROOM_SOURCE/big.bin"
+# Ordinary nested folders are fine. A separately mounted directory must
+# fail closed until per-mount source identity tracking exists.
+mkdir "$root/injected"
+if output=$(docker compose run --no-deps --rm -v "$root/injected:/backup/injected:ro" --entrypoint preflight source 2>&1); then
+    echo 'Unexpected nested mount accepted' >&2
+    exit 1
+fi
+if ! grep -Fq 'unexpected nested mount at /backup/injected' <<<"$output"; then
+    printf '%s\n' "$output" >&2
+    exit 1
+fi
 docker compose up -d
 curl -fsS --retry 10 --retry-delay 1 --retry-connrefused \
     "http://localhost:$SPAREROOM_PORT/healthz" | grep -qx ok
 docker compose exec -T source test ! -w /backup/other.txt
+docker compose exec -T source preflight --mount-token | grep -Eq '^[0-9a-f]{64}$'
 node tests/browser.mjs source
 # The second snapshot must reuse the four original chunks on two workers each.
 count_chunks() {

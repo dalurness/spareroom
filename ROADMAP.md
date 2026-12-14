@@ -38,6 +38,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 ## 1. Write a distributed snapshot
 
 - [x] Verify [prototype container startup and persistent state](tests/container.sh) on Linux CI.
+- [x] Refuse to publish if the validated mount identity changes during capture.
 - [ ] Test nested read-only sources and host mount loss before enabling publication.
 - [x] Run one image per host with read-only sources, contributed storage and persistent state. [Mount checks](web/src/bin/preflight.rs) reject missing, nested, overlapping and incorrectly mounted paths.
 - [x] Implement and test local immutable ciphertext storage: bounded streaming, size and SHA-256 verification, atomic publication without replacement, and integrity checks after reopening.

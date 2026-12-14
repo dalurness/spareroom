@@ -485,22 +485,16 @@ impl Node {
         Ok(())
     }
     pub fn backup(&self) -> io::Result<()> {
-        let account = Account::open()?;
-        let check = || -> io::Result<()> {
-            if !std::process::Command::new("preflight").status()?.success() {
-                return Err(io::Error::other("source check failed"));
-            }
-            Ok(())
-        };
         if !self.home() {
             return Err(invalid());
         }
+        let account = Account::open()?;
+        let source_mount = source_mount_token()?;
         if self.net.local.is_some() && self.dir.join("pending").try_exists()? {
-            return self.commit(serde_json::from_slice(&fs::read(
-                self.dir.join("pending"),
-            )?)?);
+            let page = serde_json::from_slice(&fs::read(self.dir.join("pending"))?)?;
+            require_same_mount(&source_mount, &source_mount_token()?)?;
+            return self.commit(page);
         }
-        check()?;
         self.publish()?;
         let last = self
             .history
@@ -518,7 +512,7 @@ impl Node {
         )?;
         let logical = uploads.logical;
         let dependencies = uploads.objects.into_values().collect();
-        check()?;
+        require_same_mount(&source_mount, &source_mount_token()?)?;
         let head = Head::verify(
             &candidate.signed,
             self.scope,
@@ -573,9 +567,40 @@ impl Node {
     }
 }
 
+fn source_mount_token() -> io::Result<String> {
+    let result = std::process::Command::new("preflight")
+        .arg("--mount-token")
+        .stderr(std::process::Stdio::inherit())
+        .output()?;
+    let token = std::str::from_utf8(&result.stdout)
+        .ok()
+        .and_then(|text| text.strip_suffix('\n'))
+        .filter(|text| fixed::<32>(text).is_ok());
+    match token {
+        Some(token) if result.status.success() => Ok(token.to_owned()),
+        _ => Err(io::Error::other("source check failed")),
+    }
+}
+
+fn require_same_mount(before: &str, after: &str) -> io::Result<()> {
+    if before == after {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "source or state mount changed during capture",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mount_change_aborts_publication() {
+        assert!(require_same_mount("old", "new").is_err());
+        assert!(require_same_mount("same", "same").is_ok());
+    }
+
     #[test]
     fn root_wrap_requires_a_valid_recipient_and_an_ephemeral_key() {
         let private =

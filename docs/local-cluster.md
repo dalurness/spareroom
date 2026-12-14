@@ -21,3 +21,18 @@ Chunks rotate over pairs of workers, with the third available on failure. Metada
 The version 1 index includes time, logical size, skipped count, signed recovery record, public wrapping key, signed head, wrapped root and unique object descriptors with signed receipts. The source signs ASCII `SpareRoomIndex`, byte 1 and compact serde_json serialization of the Index struct in declaration order. A history page is installed without replacement after verification. Workers reject forks. Source publication waits for two confirmations and a durable ready marker. On restart it retries any pending tip before capturing another. The gateway can read a signed page from a single survivor. This is single-writer replication with stale-read risk, without distributed consensus.
 
 Worker journals upgrade to [schema 2](worker-transfer-journal.md#generation-fences-in-schema-2) in both deployments. The single-machine service has no drain command. The implementation holds history indexes in memory. One index is capped at 32 MiB and one encrypted metadata page at 4 MiB of plaintext. File and directory pagination, account rotation, per-client public ingress controls, full independent security review, and safe garbage collection are still open. Do not rely on this pilot as your only backup.
+
+
+### Source mount safety
+
+Each backup checks the required mounts and a nonempty source before capture.
+It rechecks after capture and compares an identity token derived from the
+Linux mount table, including mount IDs. A changed source, storage or state
+mount stops that attempt before authorizing its new snapshot. Resuming a
+pending snapshot also requires valid mounts. Earlier complete snapshots are
+retained. This does not detect an unmount and remount that happens entirely
+between the two checks, and does not replace an immutable source snapshot.
+
+Ordinary nested directories are supported. A separate mount inside
+`/backup` is rejected, even if read-only, until every nested source has its
+own pinned identity. The Linux container drill checks refusal.
