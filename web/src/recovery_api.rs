@@ -220,7 +220,7 @@ fn unhex<const N: usize>(input: &str) -> Option<[u8; N]> {
         return None;
     }
     let mut output = [0; N];
-    for (output, chunk) in output.iter_mut().zip(input.as_bytes().chunks_exact(2)) {
+    for (output, chunk) in output.iter_mut().zip(input.as_bytes().as_chunks::<2>().0) {
         *output = (nibble(chunk[0])? << 4) | nibble(chunk[1])?;
     }
     Some(output)

@@ -67,3 +67,10 @@ challenge response still reveals that an account exists. Before release,
 add per-client ingress rate limiting, a reviewed account-discovery mitigation,
 browser bundle unlock, runtime enrollment/replication and authenticated object
 routes. Use only synthetic bundles before these gates are met.
+
+The prototype browser client in `web/assets/recovery-client.mjs` sends only
+the login, proof and logout requests to the pinned HTTPS origin. It rejects
+redirects, oversized replies and mismatched gateway identities. A caller
+unlocks the sealed bundle locally and passes the resulting account ID and
+non-extractable signing key to the one-shot proof step. This client does not
+collect or accept a passphrase, and is not yet loaded by the warning page.

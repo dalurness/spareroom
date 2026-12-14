@@ -35,6 +35,7 @@ Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placem
 - [x] Compose consent, signed catalog lookup, single-use proof and expiring scoped sessions in the gateway state machine.
 - [x] Test the origin-pinned Laravel warning and consent routes without exposing admin or credential fields.
 - [x] Verify bounded Laravel challenge, proof, session and logout routes against a synthetic signed catalog.
+- [x] Connect same-origin browser challenge and proof calls without transmitting a passphrase or key.
 - [ ] Replicate account recovery records. Implement the gateway warning, challenge authentication, session expiry and account isolation.
 - [x] Fetch bounded, digest-verified objects over authenticated peer sessions given an exact trusted read grant.
 - [x] Resolve recovery read grants against a published head inventory, a scoped session, and current signed worker receipts.
