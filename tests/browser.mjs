@@ -1,7 +1,7 @@
 // Run only on the disposable cluster provisioned in tests/container.sh.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {appendFile,readFile} from 'node:fs/promises';
+import {appendFile,readFile,writeFile} from 'node:fs/promises';
 import {chromium} from 'playwright-core';
 
 const mode = process.argv[2];
@@ -15,8 +15,16 @@ const browser = await chromium.launch({channel:process.env.BROWSER_CHANNEL, head
 const page = await browser.newPage();
 page.setDefaultTimeout(15000);
 page.on('pageerror', e => console.error(e.message));
+const corruptObject=process.env.SPAREROOM_CORRUPT_OBJECT;
+if (corruptObject) assert.match(corruptObject,/^[0-9a-f]{64}$/);
+const faultResponses=[];
 page.on('response', r => {
-  if (!r.ok()) console.log('HTTP', r.status(), r.url(), r.request().postDataJSON()?.op);
+  const request=r.request();
+  const data=request.method()==='POST' ? request.postDataJSON() : null;
+  if (!r.ok()) console.log('HTTP',r.status(),r.url(),data?.op);
+  if (corruptObject && data?.op==='object' && data.kind===1 && data.id===corruptObject) {
+    faultResponses.push([data.attempt,r.status()]);
+  }
 });
 const reads = [];
 page.on('request', req => {
@@ -85,7 +93,19 @@ try {
       await appendFile(process.env.SPAREROOM_PROFILE_OUT,JSON.stringify(row)+'\n');
     }
   }
-  assert.equal(new Set(reads.filter(r=>r.kind===1).map(r=>r.id)).size,3);
+  const selected=[...new Set(reads.filter(r=>r.kind===1).map(r=>r.id))].sort();
+  assert.equal(selected.length,3);
+  if (process.env.SPAREROOM_SELECTED_OBJECTS) {
+    assert.ok(!source);
+    for (const id of selected) assert.match(id,/^[0-9a-f]{64}$/);
+    const paths=selected.map(id=>'/storage/chunks/'+id.slice(0,2)+'/'+id);
+    await writeFile(process.env.SPAREROOM_SELECTED_OBJECTS,paths.join('\n')+'\n',{flag:'wx'});
+  }
+  if (corruptObject) {
+    assert.ok(!source && selected.includes(corruptObject));
+    assert.deepEqual(faultResponses,[[0,503],[1,200]]);
+    console.log('The browser retried the rejected ciphertext and verified the full download.');
+  }
   console.log(mode,'verified single and multi-chunk files, metadata-only browsing, retries',reads.filter(r=>r.attempt>0).length);
   if (process.env.SPAREROOM_PRESSURE_READ === '1') {
     assert.ok(!source);

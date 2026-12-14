@@ -104,7 +104,7 @@ docker compose rm -f source
 docker volume rm "${COMPOSE_PROJECT_NAME}_source-state"
 rm -rf -- "$SPAREROOM_SOURCE"
 docker compose restart -t 2 worker2 worker3
-node tests/browser.mjs recovery
+SPAREROOM_SELECTED_OBJECTS="$root/selected" node tests/browser.mjs recovery
 assert_storage_less
 echo 'Fresh browser restored selected files through a gateway with no stored chunks.'
 # Each survivor must regain every original object, not simply report the
@@ -137,20 +137,32 @@ fi
 
 # Fault injection is confined to the disposable worker in this random project.
 # Restart the survivors to leave a full repair interval for browser fallback.
-object=$(docker compose exec -T worker2 find /storage/chunks -type f | sort | sed -n '1p')
+# Choose a chunk that the browser actually selected and whose original
+# replicas were worker2 and worker3, in that order. Corrupting an unrelated
+# object would prove repair, but not browser fallback.
+LC_ALL=C comm -12 "$root/worker2.initial" "$root/worker3.initial" > "$root/survivor-pair"
+object=$(LC_ALL=C comm -12 "$root/survivor-pair" "$root/selected" | sed -n '1p')
 [[ $object =~ ^/storage/chunks/[0-9a-f]{2}/[0-9a-f]{64}$ ]]
 digest=${object##*/}
 docker compose exec -T worker3 sh -c 'test "$(sha256sum "$1" | cut -d" " -f1)" = "$2"' sh "$object" "$digest"
 docker compose restart -t 2 worker2 worker3
-docker compose exec -T worker2 sh -c 'printf corrupt > "$1"' sh "$object"
-SPAREROOM_THROTTLE_READ=1 node tests/browser.mjs recovery
+# Flip one bit without changing the file length, so a length-only check
+# could not reject it. Keep the digest to verify the quarantined evidence.
+damaged=$(docker compose exec -T worker2 sh -ec '
+    byte=$(od -An -N1 -tu1 "$1")
+    printf "%b" "\\$(printf "%03o" "$((byte ^ 1))")" |
+        dd of="$1" bs=1 count=1 conv=notrunc status=none
+    sha256sum "$1" | cut -d" " -f1
+' sh "$object")
+[[ $damaged =~ ^[0-9a-f]{64}$ && $damaged != "$digest" ]]
+SPAREROOM_CORRUPT_OBJECT="$digest" SPAREROOM_THROTTLE_READ=1 node tests/browser.mjs recovery
 profile after_throttled_recovery 0 recovery worker2 worker3
 for _ in {1..100}; do
     if docker compose exec -T worker2 sh -c '
         test "$(sha256sum "$1" | cut -d" " -f1)" = "$2" &&
         test -d /storage/quarantine &&
-        test "$(find /storage/quarantine -type f -name "$2" -exec cat {} +)" = corrupt
-    ' sh "$object" "$digest"; then
+        test "$(find /storage/quarantine -type f -name "$2" -exec sha256sum {} + | cut -d" " -f1)" = "$3"
+    ' sh "$object" "$digest" "$damaged"; then
         profile after_repair 0 recovery worker2 worker3
         echo 'Verified peer repair replaced corrupt ciphertext and retained the evidence.'
         exit 0
