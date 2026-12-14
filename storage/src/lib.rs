@@ -2,6 +2,7 @@
 //! The configured volume root must already exist and be writable only by this worker.
 //! Quota grants, signed receipts, and reconciliation are separate from publication.
 
+pub mod admission;
 pub mod receiver;
 
 use sha2::{Digest, Sha256};

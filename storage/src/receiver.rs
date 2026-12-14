@@ -1,7 +1,7 @@
-//! Local transfer commit path. Not an HTTP handler: the caller must authenticate
-//! the sender, validate the active allocation, quota, and zone revision,
-//! and serialize concurrent streams for a transfer before admitting bytes.
+//! Local transfer commit path. The caller must authenticate the sender and
+//! validate the active allocation and zone revision before admission.
 
+use crate::admission::{Admission, AdmissionError, Usage};
 use crate::{Kind, ObjectId, Store};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use spareroom_protocol::receipt::{ObjectKind, RECEIPT_LEN, Receipt, SigningKey, VerifyError};
@@ -12,6 +12,8 @@ type Signed = [u8; RECEIPT_LEN];
 
 #[derive(Debug, Error)]
 pub enum ReceiveError {
+    #[error("volume admission failed: {0:?}")]
+    Admission(AdmissionError),
     #[error("object storage I/O: {0}")]
     Io(#[from] io::Error),
     #[error("transfer database: {0}")]
@@ -32,6 +34,12 @@ pub enum ReceiveError {
     Schema(i64),
     #[error("transfer journal and object storage must be separate directories")]
     Layout,
+}
+
+impl From<AdmissionError> for ReceiveError {
+    fn from(error: AdmissionError) -> Self {
+        Self::Admission(error)
+    }
 }
 
 pub struct Receiver {
@@ -116,9 +124,38 @@ impl Receiver {
         })
     }
 
+    /// Share one gate across all writers on a volume. Include a conservative
+    /// upper bound for additional metadata and filesystem allocation overhead.
+    /// A completed transfer requires no new bytes, even while draining.
+    pub fn receive_admitted(
+        &self,
+        claim: Receipt,
+        source: impl io::Read,
+        gate: &Admission,
+        overhead: u64,
+        sample: impl FnOnce() -> io::Result<Usage>,
+    ) -> Result<Signed, ReceiveError> {
+        self.check_scope(claim)?;
+        match self.lookup(claim) {
+            Ok(Transfer::Complete(signed)) => {
+                let (kind, id) = object(claim);
+                self.store.verify(kind, id, claim.bytes)?;
+                return Ok(signed);
+            }
+            Ok(Transfer::Pending) | Err(ReceiveError::UnknownTransfer) => {}
+            Err(error) => return Err(error),
+        }
+        let bytes = claim
+            .bytes
+            .checked_add(overhead)
+            .ok_or(AdmissionError::Invalid)?;
+        let _permit = gate.reserve(claim.transfer, bytes, sample)?;
+        self.receive(claim, source)
+    }
+
     /// Record an authorized transfer before reading bytes. An existing matching
     /// receipt is replayed only if its object still verifies.
-    pub fn receive(&self, claim: Receipt, source: impl io::Read) -> Result<Signed, ReceiveError> {
+    fn receive(&self, claim: Receipt, source: impl io::Read) -> Result<Signed, ReceiveError> {
         self.check_scope(claim)?;
         self.db.execute(
             "INSERT INTO transfers (transfer, generation, claim)
@@ -280,6 +317,37 @@ mod tests {
         fn read(&mut self, _out: &mut [u8]) -> io::Result<usize> {
             panic!("completed or rejected transfer must not read upload data");
         }
+    }
+
+    #[test]
+    fn quota_precedes_journaling_but_allows_verified_replay() -> Result<(), ReceiveError> {
+        let rig = Rig::new()?;
+        let receiver = rig.reopen()?;
+        let gate = Admission::new(rig.claim.bytes);
+        let sample = || {
+            Ok(Usage {
+                occupied: 0,
+                temporary: 0,
+                free: 1000,
+                capacity: 1000,
+            })
+        };
+        assert!(matches!(
+            receiver.receive_admitted(rig.claim, Unread, &gate, 1, sample),
+            Err(ReceiveError::Admission(AdmissionError::Full))
+        ));
+        assert!(matches!(
+            receiver.lookup(rig.claim),
+            Err(ReceiveError::UnknownTransfer)
+        ));
+        gate.set_quota(rig.claim.bytes + 1)?;
+        let signed = receiver.receive_admitted(rig.claim, DATA, &gate, 1, sample)?;
+        gate.set_quota(0)?;
+        assert_eq!(
+            receiver.receive_admitted(rig.claim, Unread, &gate, 1, sample)?,
+            signed
+        );
+        Ok(())
     }
 
     #[test]
