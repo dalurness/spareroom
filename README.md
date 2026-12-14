@@ -8,6 +8,8 @@ SpareRoom backs up a read-only folder to encrypted storage on friends' servers. 
 
 **Early release for disposable data.** Keep independent backups. Each host has one owner and one device. Lost voter state cannot be replaced. Snapshot expiration, migration after key compromise and independent security review remain open.
 
+For an operator-led test across independent machines, follow the [four-zone rehearsal](docs/four-zone-rehearsal.md).
+
 ## Try it on one machine
 
 The separate `compose.yaml` runs one source, three storage workers and a recovery gateway. All copies live on the same physical machine. It has separate state and cannot join a multi-host group. Keep these listeners on loopback.

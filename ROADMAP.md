@@ -27,7 +27,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Back up three independent accounts. Deny a known object ID from another account. Keep the read-only listener separate from setup, private cookies and local backup controls.
 - [x] Stop two voters including the original source, recover a file through a surviving gateway and block a new publication despite two eligible storage zones. Restart the voters, elect a leader and complete the pending snapshot.
 - [x] Delete the disposable source files, private state and worker volume. Take another voter offline, restore a small file and a multi-chunk file byte for byte in a fresh browser and verify two surviving copies of every chunk.
-- [ ] Test across independent physical hosts with real routing, storage failures and an HTTPS reverse proxy. Run the four-zone release drill with safe cleanup.
+- [ ] Run the [four-zone rehearsal](docs/four-zone-rehearsal.md) across independent physical hosts with real routing, storage outages and an HTTPS reverse proxy. Safe cleanup remains a separate test.
 
 ## 0. Contracts and feasibility
 
