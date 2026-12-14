@@ -87,6 +87,59 @@ try {
   }
   assert.equal(new Set(reads.filter(r=>r.kind===1).map(r=>r.id)).size,3);
   console.log(mode,'verified single and multi-chunk files, metadata-only browsing, retries',reads.filter(r=>r.attempt>0).length);
+  if (process.env.SPAREROOM_PRESSURE_READ === '1') {
+    assert.ok(!source);
+    assert.match(process.env.SPAREROOM_PRESSURE_SHA,/^[a-f0-9]{64}$/);
+    await page.evaluate(() => {
+      // Headless Chromium has no native picker. Keep the app's real
+      // WritableStream path, but hash each write instead of opening a file.
+      window.showSaveFilePicker = async () => ({async createWritable() {
+        const hasher=await globalThis.hashwasm.createSHA256();
+        let total=0, maxWrite=0;
+        return new WritableStream({
+          write(part) {
+            total+=part.length;
+            maxWrite=Math.max(maxWrite,part.length);
+            hasher.update(part);
+          },
+          close() { window.pressureResult={total,maxWrite,sha256:hasher.digest('hex')}; },
+        });
+      }});
+    });
+    const requested=new Set();
+    let interrupted;
+    let retried=false;
+    await page.route(origin+'/api',async route=>{
+      const req=route.request();
+      const body=req.method()==='POST' ? req.postDataJSON() : null;
+      if (body?.op==='object' && body.kind===1) {
+        requested.add(body.id);
+        if (interrupted===body.id && body.attempt>0) retried=true;
+        if (!interrupted && requested.size===8 && body.attempt===0) {
+          interrupted=body.id;
+          await route.abort('connectionreset');
+          return;
+        }
+      }
+      await route.continue();
+    });
+    const started=performance.now();
+    await page.locator('.file').filter({hasText:'pressure.bin'}).getByRole('button').click();
+    await page.waitForFunction(()=>window.pressureResult,{},{timeout:120000});
+    const result=await page.evaluate(()=>window.pressureResult);
+    assert.equal(result.total,68*1048576);
+    assert.equal(result.maxWrite,4*1048576);
+    assert.equal(result.sha256,process.env.SPAREROOM_PRESSURE_SHA);
+    assert.equal(requested.size,17);
+    assert.ok(interrupted&&retried,'a later replica served the interrupted object');
+    const row={phase:'memory_capped_stream',file_bytes:result.total,largest_browser_write:result.maxWrite,
+      elapsed_seconds:(performance.now()-started)/1000,interrupted_and_retried:true};
+    console.log(JSON.stringify(row));
+    if (process.env.SPAREROOM_PROFILE_OUT) {
+      await appendFile(process.env.SPAREROOM_PROFILE_OUT,JSON.stringify(row)+'\n');
+    }
+    await page.unroute(origin+'/api');
+  }
   await page.click('#logout');
   await page.locator('#gate').waitFor();
   assert.equal((await page.request.post(origin + '/api', {

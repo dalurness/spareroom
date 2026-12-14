@@ -38,3 +38,11 @@ SPAREROOM_PROFILE_OUT="$PWD/container-footprint.jsonl" bash tests/container.sh
 ```
 
 The report includes the Docker image size, byte size of a gzip-compressed Docker archive, and local build time. Archive size is not a registry transfer measurement. A five-second idle sample records CPU time and RSS for each service's PID 1. Other points report RSS and the lifetime memory high-water mark after backup, throttled recovery and repair. The browser download runs at a configured 1 MiB/s and verifies the multi-chunk file byte for byte. These are repeatable single-machine pilot measurements, not a full-memory-pressure test or an independent comparison of production images.
+
+### First actual Docker run: 14 December 2026
+
+The [hosted Docker run](https://github.com/dalurness/spareroom/actions/runs/49355956487) used Linux x86-64, four runner CPUs and Docker 28.0.4. It built the image in 205 seconds. Docker reported 128.3 MB; the gzip-compressed Docker archive was 46.7 MB. Idle RSS was 24.6 MB for the source, 24.7 MB for recovery and 12.8–13.0 MB per worker. Idle CPU was below the resolution of the approximately 5.4-second samples. The source peaked at 34.1 MB after backup; recovery peaked at 30.2 MB during the 4 MiB throttled browser restore, which took 4.78 seconds. A surviving worker peaked at 17.8 MB during the recovery and repair phase. These are observed pilot results, not maximums. They support keeping Laravel Rust for the pilot.
+
+### File larger than the gateway's memory cap
+
+Use the same command with `SPAREROOM_PRESSURE=1` to include the memory regression. The drill writes a synthetic 68 MiB file in 17 distinct chunks and destroys the source before attempting recovery. The gateway runs with a 64 MiB Docker memory limit and no extra swap. Chromium drives the ordinary streaming save code, with a digesting sink standing in for its unavailable native file picker. The drill resets a ciphertext request mid-restore, requires a retry of the same object, verifies the complete SHA-256 and largest browser write, and checks that the gateway did not restart. This tests bounded application streaming; it does not test native save dialog or disk-write behavior.

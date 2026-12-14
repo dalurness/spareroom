@@ -33,6 +33,12 @@ mkdir -m 755 "$SPAREROOM_SOURCE/nested"
 printf 'A real backup round trip' > "$SPAREROOM_SOURCE/nested/hello.txt"
 printf 'not selected' > "$SPAREROOM_SOURCE/other.txt"
 truncate -s 4194305 "$SPAREROOM_SOURCE/big.bin"
+expected_copies=8
+if [[ ${SPAREROOM_PRESSURE:-0} == 1 ]]; then
+    export SPAREROOM_PRESSURE_SHA
+    SPAREROOM_PRESSURE_SHA=$(python3 tests/pressure-fixture.py "$SPAREROOM_SOURCE/pressure.bin")
+    expected_copies=42 # 2 replicas of 4 ordinary + 17 pressure chunks
+fi
 # Ordinary nested folders are fine. A separately mounted directory must
 # fail closed until per-mount source identity tracking exists.
 # Docker cannot create a mount point inside the read-only parent bind.
@@ -55,13 +61,13 @@ docker compose exec -T source preflight --mount-token | grep -Eq '^[0-9a-f]{64}$
 profile idle 5 source recovery worker1 worker2 worker3
 node tests/browser.mjs source
 profile after_backup 0 source recovery worker1 worker2 worker3
-# The second snapshot must reuse the four original chunks on two workers each.
+# The second snapshot must reuse the original chunks on two workers each.
 count_chunks() {
     for service in "$@"; do
         docker compose exec -T "$service" find /storage/chunks -type f
     done | wc -l
 }
-test "$(count_chunks worker1 worker2 worker3)" -eq 8
+test "$(count_chunks worker1 worker2 worker3)" -eq $expected_copies
 docker compose stop -t 2 source worker1
 docker compose rm -f source
 docker volume rm "${COMPOSE_PROJECT_NAME}_source-state"
@@ -69,15 +75,25 @@ rm -rf -- "$SPAREROOM_SOURCE"
 docker compose restart -t 2 worker2 worker3
 node tests/browser.mjs recovery
 # Each survivor must regain a full set without the source or its private keys.
-for _ in {1..70}; do
-    if [[ $(count_chunks worker2 worker3) -eq 8 ]]; then
+for _ in {1..150}; do
+    if [[ $(count_chunks worker2 worker3) -eq $expected_copies ]]; then
         break
     fi
     sleep 1
 done
-if [[ $(count_chunks worker2 worker3) -ne 8 ]]; then
+if [[ $(count_chunks worker2 worker3) -ne $expected_copies ]]; then
     echo 'Automatic repair did not finish' >&2
     exit 1
+fi
+
+if [[ ${SPAREROOM_PRESSURE:-0} == 1 ]]; then
+    gateway=$(docker compose ps -q recovery)
+    restarts=$(docker inspect --format '{{.RestartCount}}' "$gateway")
+    docker update --memory 64m --memory-swap 64m "$gateway" >/dev/null
+    test "$(docker inspect --format '{{.HostConfig.Memory}}' "$gateway")" -eq 67108864
+    SPAREROOM_PRESSURE_READ=1 node tests/browser.mjs recovery
+    test "$(docker inspect --format '{{.RestartCount}} {{.State.OOMKilled}}' "$gateway")" = "$restarts false"
+    profile after_memory_capped_stream 0 recovery worker2 worker3
 fi
 
 # Fault injection is confined to the disposable worker in this random project.
