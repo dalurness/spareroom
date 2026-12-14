@@ -2,6 +2,7 @@ import {createAccount, rotateAccount, unlock, unwrapRoot, hex, bytes} from './ac
 import {signRecoveryProof} from './recovery-proof.mjs';
 import {verifyHead, verifyLink} from './head.mjs';
 import {recovery} from './recover.mjs';
+import {readVault} from './vault.mjs';
 
 const $ = id => document.getElementById(id);
 const el = (tag, text) => {
@@ -25,6 +26,7 @@ async function logout() {
   $('admin').replaceChildren();
   $('manage').hidden = $('admin').hidden = $('workspace').hidden = true;
   $('entries').replaceChildren();
+  $('vault').replaceChildren();
   try { await api('logout'); } finally { location.replace('/'); }
 }
 $('logout').onclick = logout;
@@ -206,6 +208,7 @@ async function refresh() {
 }
 
 async function select(n) {
+  $('vault').replaceChildren();
   $('entries').replaceChildren();
   $('crumbs').replaceChildren();
   $('result').textContent = '';
@@ -231,6 +234,7 @@ async function select(n) {
 }
 
 async function browse(next) {
+  $('vault').replaceChildren();
   const entries = await reader.browse(next.at(-1).ref);
   path = next;
   $('crumbs').replaceChildren();
@@ -249,9 +253,59 @@ async function browse(next) {
     const button = el('button', dir ? 'Open' : 'Download');
     button.onclick = () => run(() => dir ? browse([...path, entry]) : download(entry));
     row.append(el('span', entry.name), el('b', dir ? 'Folder' : 'File'), button);
+    if (!dir && entry.name === 'vault.srvault.json') {
+      const view = el('button', 'View vault');
+      view.onclick = () => run(() => viewVault(entry.ref));
+      row.append(view);
+    }
     $('entries').append(row);
   }
   $('result').textContent = window.showSaveFilePicker ? '' : 'This browser supports downloads up to 64 MiB.';
+}
+
+async function viewVault(ref) {
+  const panel = $('vault');
+  const current = reader;
+  panel.replaceChildren();
+  let entries;
+  try { entries = await readVault(current, ref); }
+  catch (error) {
+    if (reader === current && error.message === 'This export needs its original vault recovery secret.') {
+      panel.append(el('p', error.message));
+      return;
+    }
+    throw error;
+  }
+  if (reader !== current) return;
+  const heading = el('h3', 'Recovered vault');
+  const close = el('button', 'Close vault');
+  close.onclick = () => panel.replaceChildren();
+  const search = el('input', '');
+  search.type = 'search';
+  search.autocomplete = 'off';
+  search.setAttribute('aria-label', 'Search vault entries');
+  const list = el('ul', '');
+  const render = () => {
+    list.replaceChildren();
+    const term = search.value.toLowerCase();
+    for (const entry of entries.filter(item =>
+      item.name.toLowerCase().includes(term) || item.username.toLowerCase().includes(term)).slice(0, 50)) {
+      const row = el('li', '');
+      const reveal = el('button', 'Reveal password');
+      const secret = el('span', '');
+      reveal.onclick = () => {
+        const show = reveal.textContent === 'Reveal password';
+        secret.textContent = show ? entry.password : '';
+        reveal.textContent = show ? 'Hide password' : 'Reveal password';
+      };
+      row.append(el('strong', entry.name), ' ', el('span', entry.username), ' ', reveal, ' ', secret);
+      list.append(row);
+    }
+    if (!list.children.length) list.append(el('li', 'No matching logins.'));
+  };
+  search.oninput = render;
+  render();
+  panel.append(heading, close, search, list);
 }
 
 async function download({name, ref}) {

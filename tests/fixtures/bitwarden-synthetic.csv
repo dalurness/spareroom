@@ -1,0 +1,3 @@
+folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp
+Example,0,login,Pilot sample,,,0,https://example.invalid,pilot,"not-a-real, password",
+Example,0,note,Excluded note,synthetic note,,0,,,,

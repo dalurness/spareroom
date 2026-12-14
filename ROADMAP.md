@@ -84,7 +84,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 
 ## 5. Prove disaster recovery
 
-- [ ] Publish the atomic export contract and implement a reference vault exporter and read-only browser viewer.
+- [x] Implement the [atomic export contract, reference converter, and read-only viewer](docs/vault-export-v1.md) with synthetic fixtures and rejection tests.
 - [ ] Recover one synthetic password with only cluster credentials. Verify behavior when a vault needs another secret.
 - [ ] Run the four-zone disaster drill from DESIGN.md, including two unavailable voters, then reconcile and clean up.
 - [ ] Complete the security review, publish deployment and recovery instructions and record pilot measurements before using real vaults.

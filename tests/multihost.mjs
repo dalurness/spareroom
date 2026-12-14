@@ -1,8 +1,8 @@
 // Disposable five-host acceptance test. No private credentials cross host boundaries.
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import {execFileSync, spawnSync} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
-import {mkdirSync, readFileSync, writeFileSync, unlinkSync} from 'node:fs';
+import {chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync, unlinkSync} from 'node:fs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {resolve} from 'node:path';
 import {chromium} from 'playwright-core';
@@ -245,6 +245,16 @@ try {
   compose(0,['stop','-t','1','node']);
   const postRetirement=Buffer.from('Captured after the non-voter retired');
   writeFileSync(path(0)+'/alice.txt',postRetirement);
+  const vaultStage=resolve('target',prefix,'vault-stage');
+  mkdirSync(vaultStage);
+  const vaultVersion=execFileSync('python3',['plugins/vault/export.py',
+    'tests/fixtures/bitwarden-synthetic.csv',path(0),vaultStage],{encoding:'utf8'}).trim();
+  assert.match(vaultVersion,/^vault-\d{8}T\d{6}Z-[0-9a-f]{32}$/);
+  const vaultDirectory=resolve(path(0),vaultVersion);
+  // The CI runner and container use different UIDs. Only this synthetic
+  // fixture gets widened permissions; never do this with real exports.
+  chmodSync(vaultDirectory,0o755);
+  chmodSync(resolve(vaultDirectory,'vault.srvault.json'),0o644);
   for (const i of [1,2,3]) compose(i,['restart','-t','1','node']);
   compose(0,['start','node']);
   const after=await login(0,0);
@@ -267,7 +277,7 @@ try {
   const newest=state.pages.length;
   const indexAfter=await (await request(after,0,{op:'index',seq:newest})).json();
   const chunks=indexAfter.dependencies.filter(dep=>dep.kind===1).map(dep=>dep.id);
-  assert.equal(chunks.length,3);
+  assert.equal(chunks.length,4);
   const countCopies=()=>{
     const files=[2,3].map(i=>compose(i,['exec','-T','node','find','/storage/chunks','-type','f']).stdout);
     return chunks.map(id=>files.filter(paths=>paths.includes('/'+id+'\n')).length);
@@ -291,6 +301,7 @@ try {
   docker(['volume','rm',project(0)+'_state',project(0)+'_worker-data']);
   unlinkSync(path(0)+'/alice.txt');
   unlinkSync(path(0)+'/large.bin');
+  rmSync(vaultDirectory,{recursive:true});
   compose(1,['stop','-t','1','node']);
   // The public entry point must see the exact Host and Origin even
   // behind TLS termination. Forwarded metadata cannot authorize a POST.
@@ -316,6 +327,24 @@ try {
   const large=fresh.waitForEvent('download');
   await fresh.locator('.file').filter({hasText:'large.bin'}).getByRole('button').click();
   assert.deepEqual(readFileSync(await (await large).path()),Buffer.alloc(4194305,1));
+  const vaultChunks=new Set();
+  fresh.on('request',request=>{
+    const data=request.method()==='POST' ? request.postDataJSON() : null;
+    if (data?.op==='object' && data.kind===1) vaultChunks.add(data.id);
+  });
+  await fresh.locator('.file').filter({hasText:vaultVersion}).getByRole('button',{name:'Open'}).click();
+  await fresh.getByRole('button',{name:'View vault'}).waitFor();
+  assert.equal(vaultChunks.size,0);
+  await fresh.getByRole('button',{name:'View vault'}).click();
+  await fresh.getByRole('heading',{name:'Recovered vault'}).waitFor();
+  await fresh.getByRole('searchbox',{name:'Search vault entries'}).fill('Pilot');
+  assert.equal(await fresh.getByText('not-a-real, password',{exact:true}).count(),0);
+  await fresh.getByRole('button',{name:'Reveal password'}).click();
+  await fresh.getByText('not-a-real, password',{exact:true}).waitFor();
+  assert.equal(vaultChunks.size,1);
+  await fresh.getByRole('button',{name:'Close vault'}).click();
+  assert.equal(await fresh.getByText('not-a-real, password',{exact:true}).count(),0);
+  console.log('Opened one synthetic vault password through HTTPS with only the cluster credentials.');
   await fresh.click('#logout');
   await fresh.waitForSelector('#gate');
   assert.equal((await fresh.context().cookies(httpsRecovery.origin)).length,0);

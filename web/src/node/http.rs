@@ -210,6 +210,11 @@ const ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../../assets/recover.mjs"),
     ),
     (
+        "/vault.mjs",
+        "text/javascript",
+        include_str!("../../assets/vault.mjs"),
+    ),
+    (
         "/head.mjs",
         "text/javascript",
         include_str!("../../assets/head.mjs"),
