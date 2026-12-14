@@ -19,7 +19,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 
 - [x] Bootstrap four hosts, add a fifth under quorum, change its TLS identity and endpoint, reject incorrect fingerprints, revoked invitations, roster tampering and rollback. Refuse retirement of a voter.
 - [x] Replace the account login key and passphrase while retaining the original snapshot wrapping key. Restore from a remote gateway and reject the previous passphrase and session.
-- [x] Drain published replicas on a zero-quota non-voter to two distinct eligible voters. Recheck signed replacements, commit generation-specific releases and prevent replay across worker restart. Retire the drained host, verify prior history and publish a new snapshot.
+- [x] Drain published replicas on a zero-quota non-voter to two distinct eligible voters. Recheck signed replacements, commit generation-specific releases and prevent replay across worker restart. Retire the drained host, verify prior history and publish a new snapshot containing changed bytes.
 - [ ] Recover from permanent voter loss, migrate compromised wrapping keys, pair multiple devices under one owner and distribute membership changes automatically.
 - [x] Back up three independent accounts. Deny a known object ID from another account. Keep the read-only listener separate from setup, private cookies and local backup controls.
 - [x] Stop two voters including the original source, recover a file through a surviving gateway and block a new publication despite two eligible storage zones. Restart the voters, elect a leader and complete the pending snapshot.
