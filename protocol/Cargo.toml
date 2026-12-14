@@ -7,6 +7,6 @@ publish = false
 
 [dependencies]
 ed25519-dalek = "3"
-
-[dev-dependencies]
 getrandom = "0.4"
+ring = "0.17.14"
+sha2 = "0.11"

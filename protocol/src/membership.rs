@@ -70,7 +70,7 @@ pub struct Membership {
     last_time: u64,
 }
 
-fn valid_login(login: &str) -> bool {
+pub(crate) fn valid_login(login: &str) -> bool {
     (1..=32).contains(&login.len())
         && login
             .bytes()
