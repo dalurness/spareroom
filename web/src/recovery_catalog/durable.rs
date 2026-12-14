@@ -165,6 +165,35 @@ impl DurableCatalog {
         Ok(())
     }
 
+    pub(crate) fn replica_record(&self, account: Id) -> Result<Option<SignedRecord>, Error> {
+        if self.unavailable {
+            return Err(Error::MissingOrInvalidState);
+        }
+        let Some(expected) = self.catalog.records.get(&account) else {
+            return Ok(None);
+        };
+        let frame: Option<Vec<u8>> = self.connection.query_row(
+            "SELECT CASE WHEN length(frame) <= ?2 THEN frame ELSE NULL END
+             FROM recovery_record WHERE account = ?1",
+            params![account.as_slice(), MAX_RECORD_FRAME as i64],
+            |row| row.get(0),
+        )?;
+        let signed = SignedRecord::decode(&frame.ok_or(Error::MissingOrInvalidState)?)?;
+        if &signed.record != expected {
+            return Err(Error::MissingOrInvalidState);
+        }
+        self.catalog.verify(&signed)?;
+        Ok(Some(signed))
+    }
+
+    pub(crate) fn recognizes(&self, signed: &SignedRecord) -> bool {
+        self.catalog.verify(signed).is_ok()
+    }
+
+    pub(crate) fn cluster(&self) -> Id {
+        self.catalog.cluster
+    }
+
     pub fn lookup(&self, login: &str) -> Option<(&[u8], AccountKey)> {
         (!self.unavailable)
             .then(|| self.catalog.lookup(login))

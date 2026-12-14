@@ -31,6 +31,7 @@ Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placem
 - [x] Verify [single-use recovery proofs](docs/recovery-login-v1.md) and recheck the current key before browser reads.
 - [x] Verify signed [account lookup records](docs/recovery-catalog-v1.md), revocations, version conflicts and bundle integrity in a local projection.
 - [x] Persist signed records, revision high-water marks and quarantine atomically across a local gateway restart.
+- [x] Pull exact signed account records and revocations over scoped mutual TLS; verify stale-key rejection across gateways.
 - [ ] Replicate account recovery records. Implement the gateway warning, challenge authentication, session expiry and account isolation.
 - [x] Fetch bounded, digest-verified objects over authenticated peer sessions given an exact trusted read grant.
 - [x] Resolve recovery read grants against a published head inventory, a scoped session, and current signed worker receipts.

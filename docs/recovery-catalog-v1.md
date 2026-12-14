@@ -66,3 +66,27 @@ the affected gateway until the underlying error and trusted state are resolved.
 An older copy of the whole database, lost state or local deletion is not
 detectable independently of trusted replication. This cache does not implement
 replication or allow the gateway to claim that its records are fresh.
+
+## Scoped replica pull
+
+An already enrolled gateway can pull one signed account record from an
+authorized replica over TLS 1.3 (`spareroom-peer/1`). The caller supplies an
+unexpired local export scope for the exact account and both device identities,
+sets network deadlines, and closes the connection after one exchange. Serving
+requires the active enrolled client certificate and a matching account scope;
+fetching requires the active enrolled server certificate. Neither trust in the
+CA alone nor possession of a known account ID authorizes disclosure.
+
+The 36-byte request is ASCII `SRR1`, cluster ID, then account ID. The response
+is a u32 big-endian frame length followed by one signed record frame. Zero
+means the replica has no record, not that the account is unused, revoked, or
+current. Receivers reject oversized allocations and wrong cluster/account
+substitutions. The pinned authority, not the TLS peer, authenticates the
+returned record. Reconciliation checks signatures independently before applying
+valid records from up to three replicas in one ingestion. A forged candidate
+cannot suppress a valid revocation, and genuine forks stop the gateway. A known revocation
+wins over an old record, even when the source is unavailable.
+
+This does not install a listener, choose eligible replicas, prove freshness or
+authorize a membership change. Next: drive pull from the committed topology
+and publish a stale-state warning until freshness can be established.

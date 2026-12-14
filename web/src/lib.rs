@@ -3,6 +3,7 @@ pub mod peer_tls;
 pub mod recovery_catalog;
 pub mod recovery_gate;
 pub mod recovery_login;
+pub mod recovery_sync;
 pub mod snapshot;
 pub mod source;
 pub mod transfer;

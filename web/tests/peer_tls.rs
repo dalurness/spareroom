@@ -16,7 +16,9 @@ use spareroom_storage::{
 };
 use spareroom_web::download::Grant;
 use spareroom_web::peer_tls::{identity, peer_leaf};
+use spareroom_web::recovery_catalog::{Credential, RecoveryRecord, durable::DurableCatalog};
 use spareroom_web::recovery_gate::{Gateway, ReadRequest, ReadSession, ReadView, Replica};
+use spareroom_web::recovery_sync;
 use spareroom_web::transfer::{Allocation, Worker};
 use std::{
     fs, io,
@@ -43,6 +45,7 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
     let addr = listener.local_addr()?;
     let (_, server) = config("receiver");
     let (client, _) = config("sender");
+    let (unpaired, _) = config("stranger");
     let sender = cert("sender");
     let stranger = cert("stranger");
     let mut registry =
@@ -104,9 +107,43 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
         },
         expires: 100,
     };
+    let sync_scope = recovery_sync::Scope {
+        cluster: [1; 16],
+        account: [2; 16],
+        requester: recovery_sync::Peer {
+            owner: [2; 16],
+            device: [4; 16],
+        },
+        replica: recovery_sync::Peer {
+            owner: [2; 16],
+            device: [5; 16],
+        },
+        expires: 100,
+    };
+    let catalog_authority = SigningKey::from_bytes(&[91; 32]);
+    let public = catalog_authority.verifying_key();
+    let active = RecoveryRecord {
+        cluster: sync_scope.cluster,
+        account: sync_scope.account,
+        revision: 1,
+        login: "synthetic".into(),
+        credential: Some(Credential {
+            public: sender_key.verifying_key(),
+            sealed_bundle: vec![1, 2, 3],
+        }),
+    };
+    let revoked = RecoveryRecord {
+        credential: None,
+        revision: 2,
+        ..active.clone()
+    }
+    .sign(&catalog_authority)
+    .unwrap();
+    let active = active.sign(&catalog_authority).unwrap();
     let inbound = grant.clone();
     let read_grant = download_grant;
     let members = registry.clone();
+    let export = sync_scope.clone();
     let worker = thread::spawn(move || {
         let mut conn = ServerConnection::new(server.clone()).unwrap();
         assert!(peer_leaf(&conn, &sender).is_err());
@@ -124,7 +161,7 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
         fs::create_dir(&state).unwrap();
         let receiver = Receiver::open(
             Store::open(&storage).unwrap(),
-            state,
+            &state,
             claim.cluster,
             claim.worker,
             worker_key,
@@ -160,7 +197,7 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
         socket
             .set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut conn = ServerConnection::new(server).unwrap();
+        let mut conn = ServerConnection::new(server.clone()).unwrap();
         conn.complete_io(&mut socket).unwrap();
         read_grant
             .serve(
@@ -170,6 +207,46 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
                 3,
             )
             .unwrap();
+        let mut replica =
+            DurableCatalog::initialize(&state.join("recovery.sqlite"), export.cluster, public)
+                .unwrap();
+        replica.ingest(vec![revoked]).unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        socket
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut conn = ServerConnection::new(server.clone()).unwrap();
+        conn.complete_io(&mut socket).unwrap();
+        export
+            .serve(
+                rustls::StreamOwned::new(conn, socket),
+                &members,
+                &replica,
+                3,
+            )
+            .unwrap();
+        // A CA-valid but unpaired certificate is denied before an export.
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        socket
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut conn = ServerConnection::new(server).unwrap();
+        conn.complete_io(&mut socket).unwrap();
+        let rejection = export
+            .serve(
+                rustls::StreamOwned::new(conn, socket),
+                &members,
+                &replica,
+                3,
+            )
+            .unwrap_err();
+        assert_eq!(rejection.kind(), io::ErrorKind::PermissionDenied);
         receipt
     });
     let mut socket = TcpStream::connect(addr)?;
@@ -246,13 +323,47 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
     let mut socket = TcpStream::connect(addr)?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut conn =
-        ClientConnection::new(client, ServerName::try_from("receiver.test").unwrap()).unwrap();
+    let mut conn = ClientConnection::new(
+        client.clone(),
+        ServerName::try_from("receiver.test").unwrap(),
+    )
+    .unwrap();
     conn.complete_io(&mut socket)?;
     assert_eq!(
         grants[0].fetch(rustls::StreamOwned::new(conn, socket), &registry, 3)?,
         obj.bytes,
     );
+    let local = tempfile::tempdir()?;
+    let mut stale = DurableCatalog::initialize(
+        &local.path().join("gateway.sqlite"),
+        sync_scope.cluster,
+        public,
+    )
+    .unwrap();
+    stale.ingest(vec![active.clone()]).unwrap();
+    assert_eq!(stale.current_key(sync_scope.account).unwrap().revision, 1);
+    let mut socket = TcpStream::connect(addr)?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut conn =
+        ClientConnection::new(client, ServerName::try_from("receiver.test").unwrap()).unwrap();
+    conn.complete_io(&mut socket)?;
+    let newer = sync_scope
+        .fetch(rustls::StreamOwned::new(conn, socket), &registry, 3)?
+        .unwrap();
+    recovery_sync::reconcile(
+        &mut stale,
+        sync_scope.account,
+        [Some(newer), Some(active), None],
+    )
+    .unwrap();
+    assert!(stale.current_key(sync_scope.account).is_none());
+    let mut socket = TcpStream::connect(addr)?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut conn =
+        ClientConnection::new(unpaired, ServerName::try_from("receiver.test").unwrap()).unwrap();
+    conn.complete_io(&mut socket)?;
     assert_eq!(receipt, worker.join().unwrap());
     Ok(())
 }

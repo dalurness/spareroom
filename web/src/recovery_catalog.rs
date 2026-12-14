@@ -206,15 +206,7 @@ impl Catalog {
         }
         let mut verified = Vec::with_capacity(updates.len());
         for update in updates {
-            if update.record.cluster != self.cluster {
-                return Err(CatalogError::Invalid);
-            }
-            self.authority
-                .verify_strict(
-                    &update.record.message()?,
-                    &Signature::from_bytes(&update.signature),
-                )
-                .map_err(|_| CatalogError::Invalid)?;
+            self.verify(&update)?;
             verified.push(update.record);
         }
         verified.sort_unstable_by_key(|r| (r.account, r.revision));
@@ -254,6 +246,18 @@ impl Catalog {
         self.records = next;
         self.logins = logins;
         Ok(())
+    }
+
+    fn verify(&self, update: &SignedRecord) -> Result<(), CatalogError> {
+        if update.record.cluster != self.cluster {
+            return Err(CatalogError::Invalid);
+        }
+        self.authority
+            .verify_strict(
+                &update.record.message()?,
+                &Signature::from_bytes(&update.signature),
+            )
+            .map_err(|_| CatalogError::Invalid)
     }
 
     fn conflict(&mut self) -> Result<(), CatalogError> {
