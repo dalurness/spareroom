@@ -24,3 +24,5 @@
 !web/assets/*.html
 !deploy/init.sh
 !deploy/host.sh
+!web/package.json
+!web/package-lock.json

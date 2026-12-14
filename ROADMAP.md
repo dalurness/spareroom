@@ -53,6 +53,9 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Pull exact signed account records and revocations over scoped mutual TLS; verify stale-key rejection across gateways.
 - [x] Compose consent, signed catalog lookup, single-use proof and expiring scoped sessions in the gateway state machine.
 - [x] Test the origin-pinned Laravel warning and consent routes without exposing admin or credential fields.
+- [x] Verify bounded Laravel challenge, proof, session and logout routes against a synthetic signed catalog.
+- [x] Connect same-origin browser challenge and proof calls without transmitting a passphrase or key.
+- [x] Verify local [Argon2id recovery bundle unlock](docs/recovery-bundle-v1.md) and separate non-extractable browser keys.
 - [ ] Replicate account recovery records. Implement the gateway warning, challenge authentication, session expiry and account isolation.
 - [x] Fetch bounded, digest-verified objects over authenticated peer sessions given an exact trusted read grant.
 - [x] Resolve recovery read grants against a published head inventory, a scoped session, and current signed worker receipts.

@@ -6,3 +6,5 @@
 *.invite
 *.claim
 *.roster
+/web/node_modules/
+*.move

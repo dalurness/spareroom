@@ -14,14 +14,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const CONSENT_COOKIE: &str = "__Host-sr-consent";
+pub(crate) const CONSENT_COOKIE: &str = "__Host-sr-consent";
 const CSP: &str = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 
 #[derive(Clone)]
 pub struct RecoveryWarning {
     origin: String,
     authority: String,
-    flow: Arc<Mutex<RecoveryFlow>>,
+    pub(crate) flow: Arc<Mutex<RecoveryFlow>>,
 }
 
 #[derive(Debug)]
@@ -86,6 +86,11 @@ impl RecoveryWarning {
         });
     }
 
+    pub(crate) fn permits_post(&self, headers: &HeaderMap) -> bool {
+        single(headers, header::HOST, &self.authority)
+            && single(headers, header::ORIGIN, &self.origin)
+    }
+
     fn show(&self, headers: &HeaderMap) -> Response {
         if !single(headers, header::HOST, &self.authority) {
             return protected(StatusCode::FORBIDDEN.into_response());
@@ -106,9 +111,7 @@ impl RecoveryWarning {
     }
 
     fn accept(&self, headers: &HeaderMap, clock: impl FnOnce() -> Option<u64>) -> Response {
-        if !single(headers, header::HOST, &self.authority)
-            || !single(headers, header::ORIGIN, &self.origin)
-        {
+        if !self.permits_post(headers) {
             return protected(StatusCode::FORBIDDEN.into_response());
         }
         let cookie = (|| {
@@ -143,7 +146,7 @@ fn single(headers: &HeaderMap, name: HeaderName, value: &str) -> bool {
         && values.next().is_none()
 }
 
-fn protected(mut response: Response) -> Response {
+pub(crate) fn protected(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(

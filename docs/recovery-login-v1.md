@@ -47,3 +47,32 @@ headers before setting the consent cookie, and returns no credential fields.
 The proxy must terminate HTTPS, preserve the external Host and prevent direct
 access to the private upstream. The default SpareRoom prototype does not mount
 these routes. The browser unlock and proof/read HTTP routes remain disabled.
+
+## Opt-in prototype HTTP contract
+
+`RecoveryApi` mounts the warning router and these HTTPS POST routes on a
+dedicated recovery application. It is not mounted by the default prototype
+and should not be exposed publicly yet. Every request requires the configured
+Host and exact HTTPS Origin, and responses are not cached. Challenge and
+proof requests take only bounded JSON (`Content-Type: application/json`,
+512-byte limit). The honest gateway never receives the passphrase.
+
+| Route | Input | Result |
+| --- | --- | --- |
+| `/recover/challenge` | Consent cookie and `{"login":"..."}` | Sealed bundle, signed-message bytes and challenge scope; the caller must verify scope locally. Binary values are lowercase hex; revision is a decimal string. |
+| `/recover/proof` | Same consent cookie plus lowercase hex `nonce` and `signature` | Clears consent and sets the separate Secure, HttpOnly read cookie on success. |
+| `/recover/session` | Read cookie | Rechecks the signed catalog and reports only session availability and unverified freshness. It does not authorize an object by itself. |
+| `/recover/logout` | Existing cookies, if any | Revokes referenced sessions and expires both cookies. |
+
+Denied, missing and revoked accounts share a generic denial; a valid
+challenge response still reveals that an account exists. Before release,
+add per-client ingress rate limiting, a reviewed account-discovery mitigation,
+browser bundle unlock, runtime enrollment/replication and authenticated object
+routes. Use only synthetic bundles before these gates are met.
+
+The prototype browser client in `web/assets/recovery-client.mjs` sends only
+the login, proof and logout requests to the pinned HTTPS origin. It rejects
+redirects, oversized replies and mismatched gateway identities. A caller
+unlocks the sealed bundle locally and passes the resulting account ID and
+non-extractable signing key to the one-shot proof step. This client does not
+collect or accept a passphrase, and is not yet loaded by the warning page.

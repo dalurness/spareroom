@@ -1,5 +1,6 @@
 pub mod download;
 pub mod peer_tls;
+pub mod recovery_api;
 pub mod recovery_catalog;
 pub mod recovery_flow;
 pub mod recovery_gate;

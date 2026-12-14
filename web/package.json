@@ -1,0 +1,11 @@
+{
+  "name": "spareroom-recovery-assets",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test assets/*.test.mjs"
+  },
+  "dependencies": {
+    "hash-wasm": "4.13.0"
+  }
+}

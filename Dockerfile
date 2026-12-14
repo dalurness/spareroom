@@ -1,5 +1,10 @@
 FROM node:24-bookworm-slim AS node
 
+FROM node AS browser-tests
+WORKDIR /test
+COPY web/package*.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
+
 FROM rust:bookworm AS workspace
 WORKDIR /build
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
@@ -11,6 +16,7 @@ COPY web/ web/
 FROM workspace AS verify
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY tests/ tests/
+COPY --from=browser-tests /test/node_modules web/node_modules/
 RUN rustup component add rustfmt clippy && cargo fetch --locked && openssl version
 ENV CARGO_NET_OFFLINE=true
 RUN node --test web/assets/*.test.mjs
