@@ -1,0 +1,51 @@
+# Signed recovery catalog prototype
+
+The gateway projects trusted account state by stable account ID and canonical
+login. A login is 1–32 ASCII characters, starts with a lowercase letter, and
+contains only lowercase letters, digits and hyphens. Active records carry a
+non-weak Ed25519 verification key and an opaque sealed bundle (1–16,384 bytes).
+A tombstone keeps the account ID and login reserved but serves neither a bundle
+nor a key. A higher revision can rename or rotate an active record. Revoking an
+account is terminal in this format; changing an active account's recovery key
+uses an ordinary higher active revision instead.
+
+The Ed25519 signature covers these concatenated bytes, in order:
+
+1. ASCII `SpareRoomRecoveryRecord` followed by version byte `01`.
+2. Nonzero cluster and account IDs (16 bytes each) and nonzero revision (u64 BE).
+3. Login byte length (u8), then the exact ASCII bytes.
+4. Status byte: `00` for a tombstone; `01` for an active credential.
+5. Active only: raw Ed25519 public key (32 bytes), bundle byte length (u32 BE),
+   and SHA-256 of the complete sealed bundle (32 bytes).
+
+The wire frame appends the sealed bundle bytes (active only) and the 64-byte
+signature to the signed message above. The decoder rejects unknown versions,
+truncation, trailing bytes and bundles with a mismatched digest. Only catalog
+ingestion against the pinned authority authenticates the decoded record.
+
+The test suite verifies an independent OpenSSL signature over the synthetic
+version-one fixture.
+
+The replica cannot choose its own trust root. The gateway pins the authority
+at bootstrap and verifies every input, including cluster scope and bundle
+integrity. The prototype signing method assumes the caller has already
+performed an authorized membership commit; no service should sign
+request-provided records directly. A deployment must define how quorum
+commits authorize certificates without a permanently required signing host.
+
+A batch applies only if every input verifies. An older record cannot replace
+a newer one. Two different signed records for a current revision, conflicting
+records in a batch, duplicate current logins, or an attempted resurrection
+quarantine the catalog. Recovery must then stop until an explicitly reconciled
+trusted checkpoint is installed. The projection does not retain historical
+versions. It provides no proof of freshness by itself: it has no persistent
+high-water marks, durable quarantine, peer synchronization or quorum status.
+Do not create a public route based on this projection alone. The gateway must
+bound network batches before deserialization and hold one consistent catalog
+while serving a request. It must resolve the current key again before accepting
+a proof and on each authorized read, not reuse the key from initial lookup.
+
+Next: persist and replicate authenticated committed records, wire freshness
+and conflict state into the gateway, add the browser bundle codec and private
+recovery flow, then verify a source-loss restore on multiple real processes
+with only synthetic data.
