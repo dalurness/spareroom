@@ -13,6 +13,7 @@ const hosts = ['alice','bob','carol','dan','eve'];
 const all = hosts.map((_, i) => i);
 const others = all.slice(1);
 const initial = [0,1,2,3];
+const cappedWorkers = new Set();
 let draining = false;
 let httpsRecovery;
 function live(i,args,input,fail) {
@@ -55,7 +56,7 @@ function docker(args, env = {}, input, fail = false) {
 }
 function compose(i, args, input, fail) {
   return docker(['compose','-p',project(i),'-f','compose.host.yaml','-f','compose.volume.yaml','-f','compose.recovery.yaml',...args], {
-    SPAREROOM_QUOTA_BYTES:i===4&&draining?'0':'10737418240',
+    SPAREROOM_QUOTA_BYTES:cappedWorkers.has(i)||(i===4&&draining)?'0':'10737418240',
     SPAREROOM_SOURCE:path(i), SPAREROOM_BIND:'127.0.0.1',SPAREROOM_IMAGE:'spareroom:host',
     SPAREROOM_RECOVERY_PORT:String(18600+i), SPAREROOM_RECOVERY_ORIGIN:origin(i,true),
     SPAREROOM_PORT:String(18400+i), SPAREROOM_PEER_PORT:String(18500+i), SPAREROOM_INTERVAL:'0',
@@ -143,6 +144,77 @@ async function download(page,owner,expected=contents(owner)) {
 async function request(page,i,data,readOnly=false) {
   return page.request.post(origin(i,readOnly)+'/api',{headers:{origin:origin(i,readOnly)},data});
 }
+async function quotaPause(owner) {
+  // Keep all voters reachable and only one remote worker able to admit
+  // bytes. This isolates lack of capacity from the separate quorum drill.
+  const capped=[1,3,4];
+  const workerInventory=i=>compose(i,[
+    'exec','-T','node','find','/storage/chunks','-type','f',
+  ]).stdout.trim().split('\n').sort();
+  for (const i of capped) {
+    cappedWorkers.add(i);
+    compose(i,['up','-d','--no-build','--timeout','1']);
+  }
+  const ownerState=async()=>{
+    const response=await request(owner,0,{op:'status'});
+    assert.equal(response.status(),200);
+    return response.json();
+  };
+  let seen;
+  const deadline=Date.now()+35000;
+  do {
+    seen=await ownerState();
+    if (capped.every(i=>seen.workers[i]?.quota===0) &&
+        [0,1,2].every(i=>seen.workers[i]) && seen.workers[2].quota>0) break;
+    await delay(800);
+  } while (Date.now()<deadline);
+  assert.ok([0,1,2].every(i=>seen.workers[i]),'All three voters remain reachable');
+  assert.ok(seen.workers[2].quota>0,'A remote worker must still accept new bytes');
+  assert.deepEqual(capped.map(i=>seen.workers[i]?.quota),[0,0,0]);
+  const before=seen.pages;
+  assert.ok(before.length>0);
+  const inventory=capped.map(workerInventory);
+
+  const file=resolve(path(0),'quota-check.txt');
+  const expected=Buffer.from('Two independent workers are required for these new bytes.');
+  writeFileSync(file,expected,{flag:'wx'});
+  await owner.click('#backup');
+  await owner.locator('#job').filter({hasText:'fewer than two verified writes'}).waitFor();
+  assert.deepEqual((await ownerState()).pages,before);
+  assert.match(await owner.locator('#zones').textContent(),/^1 remote zone under quota · 3 of 3 voters online/);
+  for (const i of capped) {
+    const row=owner.locator('#workers .worker').filter({hasText:hosts[i]});
+    assert.equal(await row.getByText('Online',{exact:true}).count(),1);
+    assert.equal(await row.getByText('New writes disabled',{exact:true}).count(),1);
+  }
+  assert.deepEqual(capped.map(workerInventory),inventory,
+    'A zero quota must not accept new chunks or delete existing copies');
+
+  const readOnly=await login(3,0,false,true);
+  await download(readOnly,0);
+  assert.equal(await readOnly.locator('.file').filter({hasText:'quota-check.txt'}).count(),0);
+  await readOnly.close();
+
+  for (const i of capped) {
+    cappedWorkers.delete(i);
+    compose(i,['up','-d','--no-build','--timeout','1']);
+  }
+  const readyDeadline=Date.now()+35000;
+  do {
+    seen=await ownerState();
+    if (capped.every(i=>seen.workers[i]?.quota>0)) break;
+    await delay(800);
+  } while (Date.now()<readyDeadline);
+  assert.ok(capped.every(i=>seen.workers[i]?.quota>0),'Contributed capacity restored');
+  await owner.click('#backup');
+  await owner.waitForFunction(n=>document.querySelectorAll('#versions option').length===n+1,
+    before.length,{timeout:55000});
+  const selected=owner.waitForEvent('download');
+  await owner.locator('.file').filter({hasText:'quota-check.txt'}).getByRole('button').click();
+  assert.deepEqual(readFileSync(await (await selected).path()),expected);
+  unlinkSync(file);
+  console.log('Quota exhaustion blocked the new snapshot while old recovery stayed readable; restoring capacity allowed publication.');
+}
 try {
   mkdirSync('target',{recursive:true});
   mkdirSync(resolve('target',prefix));
@@ -222,6 +294,7 @@ try {
   await returning.waitForFunction(()=>document.querySelectorAll('#versions option').length>=2);
   await download(returning,0);
   console.log('Durable voter restart, re-election and next snapshot verified.');
+  await quotaPause(returning);
   await returning.close();
   live(4,['drain','apply'],undefined,true);
   draining=true;

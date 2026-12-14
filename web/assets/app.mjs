@@ -164,10 +164,14 @@ async function refresh() {
   $('workers').parentElement.hidden = status.workers.length === 0;
   if (identity.multi) {
     $('peersTitle').textContent = 'Cluster hosts';
-    const online = status.peers.filter((peer, i) => peer.eligible && status.workers[i]?.quota);
-    const zones = new Set(online.map(peer => peer.zone)).size;
+    const underQuota = status.peers.filter((peer, i) => {
+      const worker = status.workers[i];
+      return peer.eligible && worker && worker.occupied + worker.temporary < worker.quota;
+    });
+    const zones = new Set(underQuota.map(peer => peer.zone)).size;
     const voters = status.peers.filter((peer, i) => peer.voter && status.workers[i]).length;
-    $('zones').textContent = zones + ' remote zones accepting storage · ' + voters +
+    $('zones').textContent = zones + (zones === 1 ? ' remote zone' : ' remote zones') +
+      ' under quota · ' + voters +
       ' of 3 voters online. Zone labels are supplied by members. Verify physical separation.';
   }
   status.workers.forEach((worker, i) => {
@@ -182,7 +186,10 @@ async function refresh() {
       const meter = el('progress', '');
       meter.max = Math.max(1, worker.quota);
       meter.value = worker.occupied + worker.temporary;
-      row.append(meter, el('small', size(worker.occupied + worker.temporary) + ' used of ' + size(worker.quota) + ' · ' + worker.repaired + ' repairs'));
+      const used = worker.occupied + worker.temporary;
+      row.append(meter, el('small', size(used) + ' used of ' + size(worker.quota) + ' · ' + worker.repaired + ' repairs'));
+      if (worker.quota === 0) row.append(el('small', 'New writes disabled'));
+      else if (used >= worker.quota) row.append(el('small', 'Quota reached'));
     }
     $('workers').append(row);
   });

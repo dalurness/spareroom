@@ -69,8 +69,8 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Replicate signed account records and login revisions. Exercise the gateway warning, challenge authentication, [session expiry](web/src/recovery_flow.rs) and account isolation.
 - [x] Fetch bounded, digest-verified objects over authenticated peer sessions given an exact trusted read grant.
 - [x] Resolve recovery read grants against a published head inventory, a scoped session, and current signed worker receipts.
-- [ ] Browse encrypted metadata without content reads. Stream and verify only the selected file, including retry on corruption.
-- [ ] Destroy the source and restore through a gateway that holds none of the requested chunks. Verify bytes in a fresh browser.
+- [x] Browse encrypted metadata without content reads. [Stream only the selected file and retry a genuinely corrupt chunk](https://github.com/dalurness/spareroom/actions/runs/49391933885).
+- [x] In the [single-machine Docker drill](https://github.com/dalurness/spareroom/actions/runs/49380110257), destroy the source and verify bytes in a fresh browser through a gateway with no chunk storage. The independent four-zone exercise remains open.
 
 ## 3. Repair and rebalance
 
