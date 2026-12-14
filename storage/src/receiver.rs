@@ -1,0 +1,394 @@
+//! Local transfer commit path. Not an HTTP handler: the caller must authenticate
+//! the sender, validate the active allocation, quota, and zone revision,
+//! and serialize concurrent streams for a transfer before admitting bytes.
+
+use crate::{Kind, ObjectId, Store};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use spareroom_protocol::receipt::{ObjectKind, RECEIPT_LEN, Receipt, SigningKey, VerifyError};
+use std::{fs, io, path::Path, time::Duration};
+use thiserror::Error;
+
+type Signed = [u8; RECEIPT_LEN];
+
+#[derive(Debug, Error)]
+pub enum ReceiveError {
+    #[error("object storage I/O: {0}")]
+    Io(#[from] io::Error),
+    #[error("transfer database: {0}")]
+    Database(#[from] rusqlite::Error),
+    #[error("receipt verification: {0}")]
+    Receipt(#[from] VerifyError),
+    #[error("transfer ID was already used for a different claim")]
+    Conflict,
+    #[error("transfer was never recorded as pending")]
+    UnknownTransfer,
+    #[error("journal, claim or signing key belongs to a different worker")]
+    Scope,
+    #[error("invalid signed receipt in transfer journal")]
+    JournalMismatch,
+    #[error("cannot enable durable SQLite rollback journal mode")]
+    JournalMode,
+    #[error("unsupported transfer journal version {0}")]
+    Schema(i64),
+    #[error("transfer journal and object storage must be separate directories")]
+    Layout,
+}
+
+pub struct Receiver {
+    store: Store,
+    db: Connection,
+    cluster: [u8; 16],
+    worker: [u8; 16],
+    key: SigningKey,
+}
+
+enum Transfer {
+    Pending,
+    Complete(Signed),
+}
+
+impl Receiver {
+    /// State and object directories must be provisioned and writable only by the worker.
+    pub fn open(
+        store: Store,
+        state_dir: impl AsRef<Path>,
+        cluster: [u8; 16],
+        worker: [u8; 16],
+        key: SigningKey,
+    ) -> Result<Self, ReceiveError> {
+        let state = fs::canonicalize(state_dir)?;
+        if state.starts_with(&store.root) || store.root.starts_with(&state) {
+            return Err(ReceiveError::Layout);
+        }
+        let mut db = Connection::open(state.join("transfers.sqlite3"))?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        let mode: String = db.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("delete") {
+            return Err(ReceiveError::JournalMode);
+        }
+        db.pragma_update(None, "synchronous", "EXTRA")?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        match version {
+            0 => {
+                tx.execute_batch(
+                    "CREATE TABLE identity (
+                         slot INTEGER PRIMARY KEY CHECK (slot = 1),
+                         cluster BLOB NOT NULL CHECK (length(cluster) = 16),
+                         worker BLOB NOT NULL CHECK (length(worker) = 16),
+                         public_key BLOB NOT NULL CHECK (length(public_key) = 32)
+                     ) STRICT;
+                     CREATE TABLE transfers (
+                         transfer BLOB PRIMARY KEY CHECK (length(transfer) = 16),
+                         generation BLOB NOT NULL UNIQUE CHECK (length(generation) = 8),
+                         claim BLOB NOT NULL CHECK (length(claim) = 122),
+                         receipt BLOB CHECK (receipt IS NULL OR length(receipt) = 186)
+                     ) STRICT;
+                     PRAGMA user_version = 1;",
+                )?;
+                tx.execute(
+                    "INSERT INTO identity VALUES (1, ?1, ?2, ?3)",
+                    params![&cluster, &worker, &key.verifying_key().to_bytes()],
+                )?;
+            }
+            1 => {
+                let matches: bool = tx.query_row(
+                    "SELECT cluster = ?1 AND worker = ?2 AND public_key = ?3
+                     FROM identity WHERE slot = 1",
+                    params![&cluster, &worker, &key.verifying_key().to_bytes()],
+                    |row| row.get(0),
+                )?;
+                if !matches {
+                    return Err(ReceiveError::Scope);
+                }
+            }
+            _ => return Err(ReceiveError::Schema(version)),
+        }
+        tx.commit()?;
+        // Persist the new SQLite database directory entry on first creation.
+        crate::sync_dir(&state)?;
+        Ok(Self {
+            store,
+            db,
+            cluster,
+            worker,
+            key,
+        })
+    }
+
+    /// Record an authorized transfer before reading bytes. An existing matching
+    /// receipt is replayed only if its object still verifies.
+    pub fn receive(&self, claim: Receipt, source: impl io::Read) -> Result<Signed, ReceiveError> {
+        self.check_scope(claim)?;
+        self.db.execute(
+            "INSERT INTO transfers (transfer, generation, claim)
+             VALUES (?1, ?2, ?3) ON CONFLICT(transfer) DO NOTHING",
+            params![
+                &claim.transfer,
+                &claim.allocation_generation.to_be_bytes(),
+                &claim.claim_bytes()
+            ],
+        )?;
+        match self.lookup(claim)? {
+            Transfer::Pending => {
+                let (kind, id) = object(claim);
+                self.store.install(kind, id, claim.bytes, source)?;
+                self.complete(claim)
+            }
+            Transfer::Complete(signed) => {
+                let (kind, id) = object(claim);
+                self.store.verify(kind, id, claim.bytes)?;
+                Ok(signed)
+            }
+        }
+    }
+
+    /// Recover a previously authorized transfer after object publication but
+    /// before the acknowledgment. Missing/invalid bytes leave it pending.
+    pub fn resume(&self, claim: Receipt) -> Result<Signed, ReceiveError> {
+        self.check_scope(claim)?;
+        let (kind, id) = object(claim);
+        match self.lookup(claim)? {
+            Transfer::Pending => {
+                self.store.confirm(kind, id, claim.bytes)?;
+                self.complete(claim)
+            }
+            Transfer::Complete(signed) => {
+                self.store.verify(kind, id, claim.bytes)?;
+                Ok(signed)
+            }
+        }
+    }
+
+    fn check_scope(&self, claim: Receipt) -> Result<(), ReceiveError> {
+        if claim.cluster == self.cluster && claim.worker == self.worker {
+            Ok(())
+        } else {
+            Err(ReceiveError::Scope)
+        }
+    }
+
+    fn lookup(&self, claim: Receipt) -> Result<Transfer, ReceiveError> {
+        let row = self
+            .db
+            .query_row(
+                "SELECT claim, receipt FROM transfers WHERE transfer = ?1",
+                [&claim.transfer],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
+            )
+            .optional()?
+            .ok_or(ReceiveError::UnknownTransfer)?;
+        if row.0 != claim.claim_bytes() {
+            return Err(ReceiveError::Conflict);
+        }
+        let Some(bytes) = row.1 else {
+            return Ok(Transfer::Pending);
+        };
+        let verified =
+            Receipt::verify(&bytes, self.cluster, self.worker, &self.key.verifying_key())?;
+        if verified != claim {
+            return Err(ReceiveError::JournalMismatch);
+        }
+        Ok(Transfer::Complete(
+            bytes
+                .try_into()
+                .map_err(|_| ReceiveError::JournalMismatch)?,
+        ))
+    }
+
+    fn complete(&self, claim: Receipt) -> Result<Signed, ReceiveError> {
+        let signed = claim.sign(&self.key);
+        self.db.execute(
+            "UPDATE transfers SET receipt = ?1
+             WHERE transfer = ?2 AND claim = ?3 AND receipt IS NULL",
+            params![&signed, &claim.transfer, &claim.claim_bytes()],
+        )?;
+        // Read the committed row, including if a competing retry completed it first.
+        match self.lookup(claim)? {
+            Transfer::Complete(stored) => Ok(stored),
+            Transfer::Pending => Err(ReceiveError::JournalMismatch),
+        }
+    }
+}
+
+fn object(claim: Receipt) -> (Kind, ObjectId) {
+    let kind = match claim.kind {
+        ObjectKind::Chunk => Kind::Chunk,
+        ObjectKind::Metadata => Kind::Metadata,
+    };
+    (kind, ObjectId::from_digest(claim.digest))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::path::PathBuf;
+
+    const DATA: &[u8] = b"synthetic ciphertext";
+
+    struct Rig {
+        _dir: tempfile::TempDir,
+        objects: PathBuf,
+        state: PathBuf,
+        key: SigningKey,
+        claim: Receipt,
+    }
+
+    impl Rig {
+        fn new() -> Result<Self, ReceiveError> {
+            let dir = tempfile::tempdir()?;
+            let objects = dir.path().join("objects");
+            let state = dir.path().join("state");
+            fs::create_dir(&objects)?;
+            fs::create_dir(&state)?;
+            let mut seed = [0; 32];
+            getrandom::fill(&mut seed).expect("system randomness");
+            let key = SigningKey::from_bytes(&seed);
+            let claim = Receipt {
+                cluster: [1; 16],
+                worker: [2; 16],
+                transfer: [3; 16],
+                kind: ObjectKind::Metadata,
+                digest: Sha256::digest(DATA).into(),
+                bytes: DATA.len() as u64,
+                zone_revision: 7,
+                allocation_generation: 8,
+            };
+            Ok(Self {
+                _dir: dir,
+                objects,
+                state,
+                key,
+                claim,
+            })
+        }
+
+        fn reopen(&self) -> Result<Receiver, ReceiveError> {
+            Receiver::open(
+                Store::open(&self.objects)?,
+                &self.state,
+                self.claim.cluster,
+                self.claim.worker,
+                self.key.clone(),
+            )
+        }
+    }
+
+    struct Unread;
+    impl io::Read for Unread {
+        fn read(&mut self, _out: &mut [u8]) -> io::Result<usize> {
+            panic!("completed or rejected transfer must not read upload data");
+        }
+    }
+
+    #[test]
+    fn replays_the_same_verified_receipt_after_lost_acknowledgment() -> Result<(), ReceiveError> {
+        let rig = Rig::new()?;
+        let receiver = rig.reopen()?;
+        let signed = receiver.receive(rig.claim, DATA)?;
+        drop(receiver);
+        let reopened = rig.reopen()?;
+        assert_eq!(reopened.receive(rig.claim, Unread)?, signed);
+        assert_eq!(reopened.resume(rig.claim)?, signed);
+        assert_eq!(
+            Receipt::verify(
+                &signed,
+                rig.claim.cluster,
+                rig.claim.worker,
+                &rig.key.verifying_key()
+            )?,
+            rig.claim
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resumes_only_a_known_transfer_with_durable_verified_bytes() -> Result<(), ReceiveError> {
+        let rig = Rig::new()?;
+        let receiver = rig.reopen()?;
+        assert!(matches!(
+            receiver.resume(rig.claim),
+            Err(ReceiveError::UnknownTransfer)
+        ));
+        assert!(matches!(
+            receiver.receive(rig.claim, &b"short"[..]),
+            Err(ReceiveError::Io(_))
+        ));
+        assert!(matches!(receiver.lookup(rig.claim)?, Transfer::Pending));
+        drop(receiver);
+
+        let restarted = rig.reopen()?;
+        assert!(matches!(
+            restarted.resume(rig.claim),
+            Err(ReceiveError::Io(_))
+        ));
+        // Simulate the interruption after object publication but before journal completion.
+        let (kind, id) = object(rig.claim);
+        restarted.store.install(kind, id, rig.claim.bytes, DATA)?;
+        drop(restarted);
+        let completed = rig.reopen()?.resume(rig.claim)?;
+        assert_eq!(rig.reopen()?.resume(rig.claim)?, completed);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_rebinding_a_transfer_or_allocation_before_reading_bytes() -> Result<(), ReceiveError>
+    {
+        let rig = Rig::new()?;
+        let receiver = rig.reopen()?;
+        receiver.receive(rig.claim, DATA)?;
+        let other_claim = Receipt {
+            zone_revision: 99,
+            ..rig.claim
+        };
+        assert!(matches!(
+            receiver.receive(other_claim, Unread),
+            Err(ReceiveError::Conflict)
+        ));
+        let other_transfer = Receipt {
+            transfer: [4; 16],
+            ..rig.claim
+        };
+        assert!(matches!(
+            receiver.receive(other_transfer, Unread),
+            Err(ReceiveError::Database(_))
+        ));
+        let wrong_worker = Receipt {
+            worker: [4; 16],
+            ..rig.claim
+        };
+        assert!(matches!(
+            receiver.receive(wrong_worker, Unread),
+            Err(ReceiveError::Scope)
+        ));
+        let other_key = Rig::new()?.key;
+        let wrong_key = Receiver::open(
+            Store::open(&rig.objects)?,
+            &rig.state,
+            rig.claim.cluster,
+            rig.claim.worker,
+            other_key,
+        );
+        assert!(matches!(wrong_key, Err(ReceiveError::Scope)));
+        Ok(())
+    }
+
+    #[test]
+    fn completed_receipt_does_not_hide_corruption() -> Result<(), ReceiveError> {
+        let rig = Rig::new()?;
+        let receiver = rig.reopen()?;
+        receiver.receive(rig.claim, DATA)?;
+        let (kind, id) = object(rig.claim);
+        fs::write(receiver.store.object_path(kind, id), vec![0; DATA.len()])?;
+        assert!(matches!(
+            receiver.receive(rig.claim, Unread),
+            Err(ReceiveError::Io(_))
+        ));
+        assert!(matches!(
+            receiver.resume(rig.claim),
+            Err(ReceiveError::Io(_))
+        ));
+        Ok(())
+    }
+}

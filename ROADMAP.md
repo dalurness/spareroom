@@ -2,7 +2,7 @@
 
 [Design and acceptance criteria](DESIGN.md) · Status: local storage and Laravel Rust prototypes
 
-Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placement.rs) and [receiver checks](src/tests.rs). The simulator assumes verified writes and uses synthetic byte counts. It prefers diverse owners and breaks ties by device ID. Weighted rendezvous ranking, persistent receipt tracking and safe release remain open.
+Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placement.rs) and [receiver checks](src/tests.rs). The simulator assumes verified writes and uses synthetic byte counts. It prefers diverse owners and breaks ties by device ID. Weighted rendezvous ranking, cluster-wide receipt reconciliation and safe release remain open.
 
 ## 0. Contracts and feasibility
 
@@ -18,7 +18,8 @@ Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placem
 - [ ] Build the single-image deployment with read-only sources, contributed storage and persistent state. Detect missing mounts.
 - [x] Implement and test local immutable ciphertext storage: bounded streaming, size and SHA-256 verification, atomic publication without replacement, and integrity checks after reopening.
 - [x] Define and test a versioned Ed25519 worker receipt with independent verification fixtures.
-- [ ] Enroll devices and authenticate peers. Connect quota reservations and authenticated uploads to the local object store; persist signed receipts and reconcile interrupted transfers on restart.
+- [x] Persist local pending transfers and signed receipts, and verify idempotent replay across restart.
+- [ ] Enroll devices and authenticate peers. Gate the local transfer journal on quota reservations and authenticated uploads; reconcile staged and unreceipted objects on restart.
 - [ ] Encrypt chunks and manifests, publish signed snapshot heads and distinguish pending, recoverable and protected states.
 - [ ] Prove two-zone coverage with three remote workers and a dataset split across them.
 

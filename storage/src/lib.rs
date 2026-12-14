@@ -2,6 +2,8 @@
 //! The configured volume root must already exist and be writable only by this worker.
 //! Quota grants, signed receipts, and reconciliation are separate from publication.
 
+pub mod receiver;
+
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -112,6 +114,16 @@ impl Store {
             id,
             io::sink(),
         )
+    }
+
+    fn confirm(&self, kind: Kind, id: ObjectId, size: u64) -> io::Result<()> {
+        let path = self.object_path(kind, id);
+        let mut file = File::open(&path)?;
+        verify_stream(&mut file, size, id, io::sink())?;
+        file.sync_all()?;
+        sync_dir(path.parent().expect("object has a shard"))?;
+        sync_dir(&self.root.join(kind.dir()))?;
+        sync_dir(&self.root)
     }
 
     fn object_path(&self, kind: Kind, id: ObjectId) -> PathBuf {

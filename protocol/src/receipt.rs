@@ -8,7 +8,7 @@ pub use ed25519_dalek::{SigningKey, VerifyingKey};
 
 const DOMAIN: &[u8; 16] = b"SpareRoomReceipt";
 const VERSION: u8 = 1;
-const BODY_LEN: usize = 122;
+pub const BODY_LEN: usize = 122;
 pub const RECEIPT_LEN: usize = BODY_LEN + 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,7 +58,8 @@ impl fmt::Display for VerifyError {
 impl Error for VerifyError {}
 
 impl Receipt {
-    fn body(self) -> [u8; BODY_LEN] {
+    /// Canonical unsigned claim for internal journaling, not proof of storage.
+    pub fn claim_bytes(self) -> [u8; BODY_LEN] {
         let mut out = [0; BODY_LEN];
         out[..16].copy_from_slice(DOMAIN);
         out[16] = VERSION;
@@ -76,7 +77,7 @@ impl Receipt {
     /// Use only after the worker verifies and durably publishes the object.
     /// The signed bytes must themselves be persisted before acknowledging.
     pub fn sign(self, key: &SigningKey) -> [u8; RECEIPT_LEN] {
-        let body = self.body();
+        let body = self.claim_bytes();
         let signature = key.sign(&body);
         let mut out = [0; RECEIPT_LEN];
         out[..BODY_LEN].copy_from_slice(&body);
