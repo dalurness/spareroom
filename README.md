@@ -15,6 +15,14 @@ cargo run -p spareroom-web --locked
 
 Open http://localhost:8000 to see synthetic replica coverage. The `/healthz` endpoint only checks that the process responds; it does not indicate that a backup is protected. The Laravel Rust web crate is separate from the placement simulator. If you change the listener port, set `SERVER_PORT` and `APP_URL` to match the URL you open.
 
+## Linux container smoke test
+
+Use only a stable, synthetic tree. The image runs the prototype and reports inventory counts at startup. It does not yet create backups. From the repository root on a Linux Docker host with Compose v2, run `bash tests/container.sh`. The test uses sudo to assign a disposable storage directory to UID 10001 and removes its own Compose project and volume on exit.
+
+For a longer local trial, set `SPAREROOM_SOURCE` to an existing nonempty readable directory and `SPAREROOM_STORAGE` to a separate directory writable by UID 10001. Run `docker compose up --build`. The UI binds to host loopback on port 8000. Use `docker compose down` to stop it while retaining state.
+
+The startup check requires three distinct Linux mounts with the expected modes. It rejects nested mounts for now, including additional source mounts. It cannot detect an underlying host disk disappearing behind a bind mount or prevent concurrent host path substitutions. Use a stable test tree. The scanner reports skipped links and special files without reading file contents.
+
 ## Continue development
 
 - [Worker storage](storage/src/lib.rs) installs and verifies opaque ciphertext envelopes on a local Linux volume.

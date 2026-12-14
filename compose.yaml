@@ -1,0 +1,23 @@
+services:
+  node:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - type: bind
+        source: ${SPAREROOM_SOURCE:?Specify a synthetic source directory}
+        target: /backup
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SPAREROOM_STORAGE:?Specify an empty storage directory}
+        target: /storage
+        bind:
+          create_host_path: false
+      - state:/state
+volumes:
+  state:

@@ -15,6 +15,7 @@ Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placem
 
 ## 1. Write a distributed snapshot
 
+- [ ] Verify [container startup and persistent state](tests/container.sh) on Linux. Test nested read-only sources and host mount loss before enabling publication.
 - [ ] Build the single-image deployment with read-only sources, contributed storage and persistent state. Detect missing mounts.
 - [x] Implement and test local immutable ciphertext storage: bounded streaming, size and SHA-256 verification, atomic publication without replacement, and integrity checks after reopening.
 - [x] Define and test a versioned Ed25519 worker receipt with independent verification fixtures.
