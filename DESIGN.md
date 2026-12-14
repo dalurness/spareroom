@@ -100,6 +100,17 @@ Exclude the source device and its zone. Choose distinct destination zones. Prefe
 
 A device has one active physical zone. Treat a zone change as a placement event for both its hosted objects and its own retained backups. Bind each snapshot to its source device and record the original zone for audit. Re-evaluate using the current source zone while enrolled, then preserve the last known zone after removal. Changing a label alone does not move data. Restrict cross-device chunk reuse in v1 so different source-zone policies cannot conflict.
 
+### Invitation-only membership
+
+There is no open registration, including on the private network. Only an explicit local initialization on a fresh node can create a new cluster and its founding administrator. Missing state never triggers initialization or a public first-user setup page. Rejoining an existing cluster requires enrollment.
+
+1. **Invite.** From private administration, an administrator or a member explicitly granted invite permission creates a revocable invitation for one ordinary account. Record issuer, cluster, expiry (24 hours by default), status and a digest of a cryptographically random 32-byte secret. Show the secret once as a link or pasteable code. Never log it or replicate it in plaintext. The invite conveys no administrative, voting or invitation rights.
+2. **Claim.** Share the link privately. Use an HTTPS enrollment page with a pinned cluster identity, separate from recovery and admin routes. Put the secret in the URL fragment, clear it from browser history immediately, load no third-party resources and submit it only on explicit confirmation via POST. Opening or previewing a link must not consume it. Rate-limit requests and return generic failures. The browser creates an account key and proves possession against a fresh cluster-bound challenge. Atomically bind the first valid claim to that public key. A retry by the same key is idempotent. A different key cannot take over the claim.
+3. **Confirm.** A forwarded link can reach the wrong person. The issuer verifies the pending account key fingerprint with the intended recipient through a separate trusted channel and explicitly approves it. Until approval, the claimant has no membership, peer list, storage or recovery access. Recheck issuer authority, expiry, revocation and login availability at commit. Atomically consume the invitation and activate exactly one account. Reject outstanding invitations if their issuer loses permission. Audit decisions without recording secrets.
+4. **Enroll a device.** An authenticated account owner approves each device separately using a short-lived, single-use pairing challenge bound to the cluster, account and device public key. Verify possession of the device key before issuing peer credentials. Require mutual TLS and active device membership for peer operations. An invitation cannot authenticate a peer, reset credentials or unlock backups.
+
+Use the replicated membership log for invitation issuance, claims, approvals, revocations and device enrollment. After initial local bootstrap, require the configured voting quorum for every transition. Fail closed during partitions. Existing browser recovery follows section 7 independently. Revoking an unused or pending invitation cancels it. Removing an active member is a separate membership decision that preserves retained snapshots.
+
 ## 5. Snapshot and retrieval protocol
 
 ### Write path

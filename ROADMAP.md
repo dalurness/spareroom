@@ -20,6 +20,7 @@ Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placem
 - [x] Implement and test local immutable ciphertext storage: bounded streaming, size and SHA-256 verification, atomic publication without replacement, and integrity checks after reopening.
 - [x] Define and test a versioned Ed25519 worker receipt with independent verification fixtures.
 - [x] Persist local pending transfers and signed receipts, and verify idempotent replay across restart.
+- [ ] Implement [invitation-only membership](DESIGN.md#invitation-only-membership). Test closed signup, local bootstrap, unauthorized issuers, link previews, competing claims, forwarded links, approval, expiry, revocation, replay, quorum loss and independent device pairing.
 - [ ] Enroll devices and authenticate peers. Gate the local transfer journal on quota reservations and authenticated uploads; reconcile staged and unreceipted objects on restart.
 - [ ] Encrypt chunks and manifests, publish signed snapshot heads and distinguish pending, recoverable and protected states.
 - [ ] Prove two-zone coverage with three remote workers and a dataset split across them.
