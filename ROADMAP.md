@@ -28,6 +28,7 @@ Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placem
 
 ## 2. Recover through a browser
 
+- [x] Verify [single-use recovery proofs](docs/recovery-login-v1.md) and recheck the current key before browser reads.
 - [ ] Replicate account recovery records. Implement the gateway warning, challenge authentication, session expiry and account isolation.
 - [x] Fetch bounded, digest-verified objects over authenticated peer sessions given an exact trusted read grant.
 - [x] Resolve recovery read grants against a published head inventory, a scoped session, and current signed worker receipts.

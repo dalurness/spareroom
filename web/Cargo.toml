@@ -7,6 +7,7 @@ publish = false
 default-run = "spareroom-web"
 
 [dependencies]
+getrandom = "0.4"
 laravel-rust = { version = "=0.3.0", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 serde_json = "1"
@@ -16,5 +17,4 @@ spareroom-sim = { path = ".." }
 spareroom-storage = { path = "../storage" }
 
 [dev-dependencies]
-getrandom = "0.4"
 tempfile = "3"

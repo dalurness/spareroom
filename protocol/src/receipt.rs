@@ -1,10 +1,9 @@
 //! Storage receipt v1. A verified signature attests to the worker's claim,
 //! not current availability or permission to delete another allocation.
 
-use ed25519_dalek::{Signature, Signer};
 use std::{error::Error, fmt};
 
-pub use ed25519_dalek::{SigningKey, VerifyingKey};
+pub use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 const DOMAIN: &[u8; 16] = b"SpareRoomReceipt";
 const VERSION: u8 = 1;
