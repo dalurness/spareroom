@@ -10,16 +10,18 @@ fn same_owner_defaults_to_one_zone() {
     let a = Object(0, 1);
     sim.upload(a, 20);
     assert_eq!(sim.coverage(a), 1);
+    let first = if sim.receipt(1, a).is_some() { 1 } else { 2 };
+    let other = 3 - first;
     sim.set_zone(3, Some(Zone::Shared(7)));
-    assert_eq!(sim.repair(), [(a, 1, 3)]);
+    assert_eq!(sim.repair(), [(a, first, 3)]);
     let original = sim.receipt(3, a).unwrap();
-    sim.set_zone(1, Some(Zone::Shared(7)));
+    sim.set_zone(first, Some(Zone::Shared(7)));
     assert_eq!(sim.coverage(a), 1);
-    assert_eq!(sim.repair(), [(a, 1, 2)]);
+    assert_eq!(sim.repair(), [(a, first, other)]);
     sim.set_zone(3, None);
     sim.set_zone(0, Some(Zone::Default(Account(1))));
     assert_eq!(sim.coverage(a), 2);
-    sim.set_zone(1, None);
+    sim.set_zone(first, None);
     assert_eq!(sim.coverage(a), 1);
     assert_eq!(sim.receipt(3, a), Some(original));
 }
@@ -69,4 +71,29 @@ fn full_ryan_does_not_block_alex() {
     assert_eq!(s.coverage(A), 0);
     s.set_online(1, true);
     assert_eq!(s.repair(), [(A, 1, 3)]);
+}
+
+#[test]
+fn capacity_weighted_choice_is_stable_across_insertion_order() {
+    fn sample(order: [u64; 3]) -> Vec<u64> {
+        let mut s = Cluster::default();
+        s.add(0, Account(0), 0, 0);
+        for id in order {
+            s.add(id, Account(id), if id == 3 { 30000 } else { 10000 }, 50000);
+            s.set_zone(id, Some(Zone::Shared(7)));
+        }
+        (0..2000)
+            .map(|i| {
+                let obj = Object(0, i);
+                s.upload(obj, 1);
+                order
+                    .into_iter()
+                    .find(|id| s.receipt(*id, obj).is_some())
+                    .unwrap()
+            })
+            .collect()
+    }
+    let chosen = sample([1, 2, 3]);
+    assert_eq!(chosen, sample([3, 2, 1]));
+    assert!((1100..1300).contains(&chosen.iter().filter(|&&id| id == 3).count()));
 }

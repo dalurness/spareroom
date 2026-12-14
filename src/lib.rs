@@ -55,13 +55,40 @@ impl Device {
 
 #[derive(Default)]
 pub struct Cluster {
+    cluster_id: u64,
     devices: BTreeMap<DeviceId, Device>,
     sizes: BTreeMap<Object, u64>,
     now: u64,
     generation: u64,
 }
 
+// SplitMix64 finalizer for synthetic IDs, not a cryptographic hash.
+fn mix(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
 impl Cluster {
+    pub fn new(cluster_id: u64) -> Self {
+        Self {
+            cluster_id,
+            ..Self::default()
+        }
+    }
+
+    // Weighted rendezvous via an exponential race. Use a stable capacity
+    // limit rather than fluctuating free space. Only admitted peers compete.
+    fn rank(&self, obj: Object, id: DeviceId) -> f64 {
+        let hash = [obj.0, obj.1, id]
+            .into_iter()
+            .fold(self.cluster_id, |state, value| {
+                mix(state.wrapping_add(0x9e3779b97f4a7c15) ^ value)
+            });
+        let u = ((hash >> 12) as f64 + 0.5) / (1u64 << 52) as f64;
+        let d = &self.devices[&id];
+        -u.ln() / d.quota.min((d.capacity as u128 * 85 / 100) as u64) as f64
+    }
     pub fn add(&mut self, id: DeviceId, owner: Account, quota: u64, capacity: u64) {
         assert!(!self.devices.contains_key(&id));
         self.devices.insert(
@@ -216,10 +243,12 @@ impl Cluster {
                         && d.available() >= self.sizes[&obj]
                         && !self.holders(obj).any(|h| h.zone == d.zone)
                 })
-                .min_by_key(|(_, d)| {
+                .min_by_key(|(id, d)| {
                     (
                         self.holders(obj).any(|h| h.owner == d.owner),
                         d.owner == self.devices[&obj.0].owner,
+                        // Positive finite f64 scores sort by their unsigned bits.
+                        self.rank(obj, **id).to_bits(),
                     )
                 })
                 .map(|(&id, _)| id);

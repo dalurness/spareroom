@@ -2,7 +2,7 @@
 
 [Design and acceptance criteria](DESIGN.md) · Status: local storage and Laravel Rust prototypes
 
-Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placement.rs) and [receiver checks](src/tests.rs). The simulator assumes verified writes and uses synthetic byte counts. It prefers diverse owners and breaks ties by device ID. Weighted rendezvous ranking, cluster-wide receipt reconciliation and safe release remain open.
+Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placement.rs) and [receiver checks](src/tests.rs). The simulator assumes verified writes and uses synthetic byte counts. It prefers diverse owners and uses capacity-weighted rendezvous ranking with a synthetic cluster ID and stable quota and disk limits. Cluster-wide receipt reconciliation and safe release remain open.
 
 ## 0. Contracts and feasibility
 
