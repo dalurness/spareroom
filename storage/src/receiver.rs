@@ -2,6 +2,7 @@
 //! validate the active allocation and zone revision before admission.
 
 use crate::admission::{Admission, AdmissionError, Usage};
+use crate::inventory;
 use crate::{Kind, ObjectId, Store};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use spareroom_protocol::receipt::{ObjectKind, RECEIPT_LEN, Receipt, SigningKey, VerifyError};
@@ -122,6 +123,47 @@ impl Receiver {
             worker,
             key,
         })
+    }
+
+    /// Run before starting writers, against a stable, validated worker mount.
+    /// Pending rows only identify candidates for a later authorized resume.
+    /// This audit never signs a receipt or changes the journal or volume.
+    pub fn inventory(&self) -> Result<inventory::Report, ReceiveError> {
+        let mut statement = self
+            .db
+            .prepare("SELECT transfer, generation, claim, receipt FROM transfers")?;
+        let mut rows = statement.query([])?;
+        let mut records = Vec::new();
+        let key = self.key.verifying_key();
+        while let Some(row) = rows.next()? {
+            let transfer: Vec<u8> = row.get(0)?;
+            let generation: Vec<u8> = row.get(1)?;
+            let body: Vec<u8> = row.get(2)?;
+            let signed: Option<Vec<u8>> = row.get(3)?;
+            let claim = Receipt::decode_claim(&body, self.cluster, self.worker)?;
+            if transfer != claim.transfer || generation != claim.allocation_generation.to_be_bytes()
+            {
+                return Err(ReceiveError::JournalMismatch);
+            }
+            if let Some(bytes) = &signed {
+                let verified = Receipt::verify(bytes, self.cluster, self.worker, &key)?;
+                if verified != claim {
+                    return Err(ReceiveError::JournalMismatch);
+                }
+            }
+            let (kind, id) = object(claim);
+            records.push(inventory::Record {
+                kind,
+                id,
+                bytes: claim.bytes,
+                receipted: signed.is_some(),
+            });
+        }
+        Ok(inventory::inspect(
+            &self.store.root,
+            records,
+            |kind, id, bytes| self.store.verify(kind, id, bytes),
+        )?)
     }
 
     /// Share one gate across all writers on a volume. Include a conservative
@@ -317,6 +359,60 @@ mod tests {
         fn read(&mut self, _out: &mut [u8]) -> io::Result<usize> {
             panic!("completed or rejected transfer must not read upload data");
         }
+    }
+
+    #[test]
+    fn inventory_audits_restart_without_completing_pending_claims() -> Result<(), ReceiveError> {
+        use crate::inventory::Status;
+        let rig = Rig::new()?;
+        let receiver = rig.reopen()?;
+        let (kind, id) = object(rig.claim);
+        let path = receiver.store.object_path(kind, id);
+        let rel = path.strip_prefix(&receiver.store.root).unwrap();
+        assert!(receiver.receive(rig.claim, &b"short"[..]).is_err());
+        assert_eq!(receiver.inventory()?.files[rel], Status::Missing);
+        receiver.store.install(kind, id, rig.claim.bytes, DATA)?;
+        drop(receiver);
+
+        let restarted = rig.reopen()?;
+        assert_eq!(restarted.inventory()?.files[rel], Status::Pending);
+        assert!(matches!(restarted.lookup(rig.claim)?, Transfer::Pending));
+        restarted.resume(rig.claim)?;
+        assert_eq!(restarted.inventory()?.files[rel], Status::Receipted);
+        fs::write(&path, vec![0; DATA.len()])?;
+        assert_eq!(restarted.inventory()?.files[rel], Status::Corrupt);
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_rejects_rebound_or_forged_rows() -> Result<(), ReceiveError> {
+        let rig = Rig::new()?;
+        let receiver = rig.reopen()?;
+        receiver.receive(rig.claim, DATA)?;
+        receiver
+            .db
+            .execute("UPDATE transfers SET generation = zeroblob(8)", [])?;
+        assert!(matches!(
+            receiver.inventory(),
+            Err(ReceiveError::JournalMismatch)
+        ));
+        receiver.db.execute(
+            "UPDATE transfers SET generation = ?1, receipt = zeroblob(186)",
+            [&rig.claim.allocation_generation.to_be_bytes()],
+        )?;
+        assert!(matches!(
+            receiver.inventory(),
+            Err(ReceiveError::Receipt(_))
+        ));
+        receiver.db.execute(
+            "UPDATE transfers SET receipt = NULL, claim = zeroblob(122)",
+            [],
+        )?;
+        assert!(matches!(
+            receiver.inventory(),
+            Err(ReceiveError::Receipt(_))
+        ));
+        Ok(())
     }
 
     #[test]

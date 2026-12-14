@@ -94,6 +94,21 @@ impl Receipt {
         key: &VerifyingKey,
     ) -> Result<Self, VerifyError> {
         let input: &[u8; RECEIPT_LEN] = input.try_into().map_err(|_| VerifyError::InvalidLength)?;
+        let claim = Self::decode_claim(&input[..BODY_LEN], cluster, worker)?;
+        let signature = Signature::from_bytes(&field(input, BODY_LEN));
+        key.verify_strict(&input[..BODY_LEN], &signature)
+            .map_err(|_| VerifyError::InvalidSignature)?;
+        Ok(claim)
+    }
+
+    /// Decode a local pending journal entry. This checks format and scope ONLY.
+    /// Never accept unsigned claims as proof of authorization or durable storage.
+    pub fn decode_claim(
+        input: &[u8],
+        cluster: [u8; 16],
+        worker: [u8; 16],
+    ) -> Result<Self, VerifyError> {
+        let input: &[u8; BODY_LEN] = input.try_into().map_err(|_| VerifyError::InvalidLength)?;
         if &input[..16] != DOMAIN {
             return Err(VerifyError::InvalidDomain);
         }
@@ -111,9 +126,6 @@ impl Receipt {
             2 => ObjectKind::Metadata,
             _ => return Err(VerifyError::InvalidObjectKind),
         };
-        let signature = Signature::from_bytes(&field(input, BODY_LEN));
-        key.verify_strict(&input[..BODY_LEN], &signature)
-            .map_err(|_| VerifyError::InvalidSignature)?;
         Ok(Self {
             cluster,
             worker,
@@ -127,9 +139,35 @@ impl Receipt {
     }
 }
 
-fn field<const N: usize>(input: &[u8; RECEIPT_LEN], offset: usize) -> [u8; N] {
+fn field<const N: usize>(input: &[u8], offset: usize) -> [u8; N] {
     // All ranges are fixed by the format and the input length has been validated.
     input[offset..offset + N]
         .try_into()
         .expect("fixed receipt field")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsigned_claim_round_trip_checks_scope_and_length() {
+        let claim = Receipt {
+            cluster: [1; 16],
+            worker: [2; 16],
+            transfer: [3; 16],
+            kind: ObjectKind::Chunk,
+            digest: [4; 32],
+            bytes: u64::MAX,
+            zone_revision: 7,
+            allocation_generation: 99,
+        };
+        let body = claim.claim_bytes();
+        let decode = |input: &[u8]| Receipt::decode_claim(input, claim.cluster, claim.worker);
+        assert_eq!(decode(&body), Ok(claim));
+        assert_eq!(decode(&body[..121]), Err(VerifyError::InvalidLength));
+        assert_eq!(
+            Receipt::decode_claim(&body, claim.cluster, [5; 16]),
+            Err(VerifyError::WrongWorker)
+        );
+    }
 }

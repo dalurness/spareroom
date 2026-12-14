@@ -3,6 +3,7 @@
 //! Quota grants, signed receipts, and reconciliation are separate from publication.
 
 pub mod admission;
+pub mod inventory;
 pub mod receiver;
 
 use sha2::{Digest, Sha256};
