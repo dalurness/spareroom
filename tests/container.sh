@@ -26,5 +26,8 @@ docker compose run --rm --entrypoint sh node -ec '
 '
 docker compose run --rm --entrypoint sh node -ec 'grep -qx persisted /state/probe'
 docker compose up -d
-curl -fsS --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/healthz | grep -qx ok
+# Laravel checks the HTTP Host against APP_URL in the image. Use its configured
+# name while forcing the address to the published IPv4 loopback port.
+curl -fsS --retry 10 --retry-delay 1 --retry-connrefused \
+    --resolve localhost:8000:127.0.0.1 http://localhost:8000/healthz | grep -qx ok
 grep -qx synthetic "$SPAREROOM_SOURCE/sample"
