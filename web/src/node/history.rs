@@ -454,8 +454,12 @@ impl Node {
             if !self.eligible(worker) {
                 continue;
             }
-            let Ok(status) = self.status(worker) else {
-                continue;
+            let status = match self.status(worker) {
+                Ok(status) => status,
+                Err(error) => {
+                    eprintln!("Cannot confirm history at worker slot {worker}: {error}");
+                    continue;
+                }
             };
             if status.count > self.count() {
                 return Err(invalid());
@@ -464,9 +468,16 @@ impl Node {
             let mut complete = true;
             for n in status.count + 1..=self.count() {
                 let body = self.page(n as u64)?.encode()?;
-                if !matches!(self.rpc(worker,Request::Publish,&body),Ok(b) if b==b"ok") {
-                    complete = false;
-                    break;
+                match self.rpc(worker, Request::Publish, &body) {
+                    Ok(b) if b == b"ok" => {}
+                    result => {
+                        let reason = result
+                            .err()
+                            .unwrap_or_else(|| io::Error::other("unexpected acknowledgement"));
+                        eprintln!("Cannot replicate history at worker slot {worker}: {reason}");
+                        complete = false;
+                        break;
+                    }
                 }
             }
             if complete {

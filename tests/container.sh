@@ -28,7 +28,9 @@ printf 'not selected' > "$SPAREROOM_SOURCE/other.txt"
 truncate -s 4194305 "$SPAREROOM_SOURCE/big.bin"
 # Ordinary nested folders are fine. A separately mounted directory must
 # fail closed until per-mount source identity tracking exists.
-mkdir "$root/injected"
+# Docker cannot create a mount point inside the read-only parent bind.
+# Pre-create it on the host so the preflight binary actually runs.
+mkdir "$root/injected" "$SPAREROOM_SOURCE/injected"
 if output=$(docker compose run --no-deps --rm -v "$root/injected:/backup/injected:ro" --entrypoint preflight source 2>&1); then
     echo 'Unexpected nested mount accepted' >&2
     exit 1
@@ -37,6 +39,7 @@ if ! grep -Fq 'unexpected nested mount at /backup/injected' <<<"$output"; then
     printf '%s\n' "$output" >&2
     exit 1
 fi
+rmdir "$SPAREROOM_SOURCE/injected"
 docker compose up -d
 curl -fsS --retry 10 --retry-delay 1 --retry-connrefused \
     "http://localhost:$SPAREROOM_PORT/healthz" | grep -qx ok
