@@ -4,6 +4,7 @@ use crate::recovery_login::AccountKey;
 use sha2::{Digest, Sha256};
 use spareroom_protocol::receipt::{Signature, Signer, SigningKey, VerifyingKey};
 use std::collections::BTreeMap;
+pub mod durable;
 
 type Id = [u8; 16];
 pub const MAX_SEALED_BUNDLE: usize = 16 * 1024;
@@ -173,6 +174,7 @@ fn valid_login(login: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
+#[derive(Clone)]
 pub struct Catalog {
     cluster: Id,
     authority: VerifyingKey,

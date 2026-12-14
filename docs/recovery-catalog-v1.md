@@ -38,14 +38,31 @@ a newer one. Two different signed records for a current revision, conflicting
 records in a batch, duplicate current logins, or an attempted resurrection
 quarantine the catalog. Recovery must then stop until an explicitly reconciled
 trusted checkpoint is installed. The projection does not retain historical
-versions. It provides no proof of freshness by itself: it has no persistent
+versions. The in-memory projection alone has no persistent
 high-water marks, durable quarantine, peer synchronization or quorum status.
 Do not create a public route based on this projection alone. The gateway must
 bound network batches before deserialization and hold one consistent catalog
 while serving a request. It must resolve the current key again before accepting
 a proof and on each authorized read, not reuse the key from initial lookup.
 
-Next: persist and replicate authenticated committed records, wire freshness
+Next: replicate authenticated committed records, wire freshness
 and conflict state into the gateway, add the browser bundle codec and private
 recovery flow, then verify a source-loss restore on multiple real processes
 with only synthetic data.
+
+## Local SQLite cache
+
+The private SQLite cache adds durable local high-water revisions, terminal
+revocations and quarantine to the in-memory projection. Initialization is
+explicit. Normal startup opens an existing file, checks its schema and pinned
+identity and revalidates the signed records before exposing them. An exclusive
+lock prevents two instances from serving different cached views from one state
+database. The cache accepts up to 128 records per update and 4,096 total records
+in this prototype. It operates only inside a service-owned state directory.
+
+Batches become visible only after an atomic commit. A write error stops reads
+from that instance. If persisting quarantine fails, operators must stop serving
+the affected gateway until the underlying error and trusted state are resolved.
+An older copy of the whole database, lost state or local deletion is not
+detectable independently of trusted replication. This cache does not implement
+replication or allow the gateway to claim that its records are fresh.
