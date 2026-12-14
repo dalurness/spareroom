@@ -3,7 +3,7 @@ use rustls::{ClientConnection, ServerConnection};
 use spareroom_protocol::{
     device_proof,
     envelope::{Context, seal},
-    head::Dependency,
+    head::{Dependency, Head, Scope},
     membership::Membership,
     pairing::Device,
     receipt::{ObjectKind, Receipt, SigningKey},
@@ -16,6 +16,7 @@ use spareroom_storage::{
 };
 use spareroom_web::download::Grant;
 use spareroom_web::peer_tls::{identity, peer_leaf};
+use spareroom_web::recovery_gate::{Gateway, ReadRequest, ReadSession, ReadView, Replica};
 use spareroom_web::transfer::{Allocation, Worker};
 use std::{
     fs, io,
@@ -59,7 +60,7 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
         r.approve([2; 16], true, c, 2, der, &proof).unwrap();
         key
     };
-    let _sender_key = enroll(&mut registry, 4, &sender);
+    let sender_key = enroll(&mut registry, 4, &sender);
     let worker_key = enroll(&mut registry, 5, &cert("receiver"));
     let obj = seal(
         Context {
@@ -89,7 +90,8 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
         expires: 100,
     });
     let registry = std::sync::Arc::new(registry);
-    let download_grant = std::sync::Arc::new(Grant {
+    let worker_verify = worker_key.verifying_key();
+    let download_grant = Grant {
         cluster: claim.cluster,
         requester_owner: [2; 16],
         requester: [4; 16],
@@ -101,9 +103,9 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
             bytes: claim.bytes,
         },
         expires: 100,
-    });
+    };
     let inbound = grant.clone();
-    let read_grant = download_grant.clone();
+    let read_grant = download_grant;
     let members = registry.clone();
     let worker = thread::spawn(move || {
         let mut conn = ServerConnection::new(server.clone()).unwrap();
@@ -185,6 +187,62 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
         3,
         obj.bytes.as_slice(),
     )?;
+    let scope = Scope {
+        cluster: claim.cluster,
+        account: [2; 16],
+        source: [4; 16],
+    };
+    let root = Dependency {
+        id: [9; 32],
+        kind: ObjectKind::Metadata,
+        bytes: 128,
+    };
+    let object = Dependency {
+        id: claim.digest,
+        kind: claim.kind,
+        bytes: claim.bytes,
+    };
+    let device_key = sender_key;
+    let candidate = Head::next(scope, None, root.id, [root, object]).unwrap();
+    let verified = Head::verify(
+        &candidate.sign(&device_key),
+        scope,
+        &device_key.verifying_key(),
+        [root, object],
+    )
+    .unwrap();
+    let read_view = ReadView::from_published(verified, [root, object]).unwrap();
+    let gateway = Gateway {
+        owner: [2; 16],
+        device: [4; 16],
+    };
+    let grants = read_view
+        .resolve(
+            gateway,
+            ReadSession {
+                cluster: scope.cluster,
+                account: scope.account,
+                gateway,
+                expires: 100,
+            },
+            ReadRequest {
+                id: object.id,
+                kind: object.kind,
+            },
+            3,
+            [Replica {
+                scope,
+                allocation: claim,
+                worker_owner: [2; 16],
+                worker_key: &worker_verify,
+                signed_receipt: &receipt,
+                current_zone_revision: 1,
+                servable: true,
+                valid_until: 100,
+            }],
+        )
+        .unwrap();
+    assert_eq!(grants.len(), 1);
     let mut socket = TcpStream::connect(addr)?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -192,7 +250,7 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
         ClientConnection::new(client, ServerName::try_from("receiver.test").unwrap()).unwrap();
     conn.complete_io(&mut socket)?;
     assert_eq!(
-        download_grant.fetch(rustls::StreamOwned::new(conn, socket), &registry, 3)?,
+        grants[0].fetch(rustls::StreamOwned::new(conn, socket), &registry, 3)?,
         obj.bytes,
     );
     assert_eq!(receipt, worker.join().unwrap());

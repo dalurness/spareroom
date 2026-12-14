@@ -117,6 +117,17 @@ impl VerifiedHead {
         &self.head
     }
 
+    /// Bind a subsequently supplied inventory to this already verified head.
+    pub fn check_inventory(
+        &self,
+        dependencies: impl IntoIterator<Item = Dependency>,
+    ) -> Result<(), HeadError> {
+        if inventory(self.head.root, dependencies)? != self.head.inventory_digest {
+            return Err(HeadError::InventoryMismatch);
+        }
+        Ok(())
+    }
+
     /// Exact retries of the current tip are no-ops. A second child of a
     /// committed predecessor must never replace its sibling.
     pub fn check_after(&self, previous: Option<&Self>) -> Result<(), HeadError> {
