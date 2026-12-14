@@ -26,7 +26,7 @@ jobs:
         with:
           node-version: 24
       - run: npm --prefix web ci --ignore-scripts --no-audit --no-fund
-      - run: node --test web/assets/*.test.mjs tests/relay.test.cjs
+      - run: node --test web/assets/*.test.mjs tests/relay.test.cjs tests/recovery-proxy.test.mjs
   container:
     runs-on: ubuntu-24.04
     timeout-minutes: 35

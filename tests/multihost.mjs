@@ -6,6 +6,7 @@ import {mkdirSync, readFileSync, writeFileSync, unlinkSync} from 'node:fs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {resolve} from 'node:path';
 import {chromium} from 'playwright-core';
+import {recoveryProxy} from './recovery-proxy.mjs';
 
 const prefix = 'srhosts' + randomBytes(5).toString('hex');
 const hosts = ['alice','bob','carol','dan','eve'];
@@ -13,6 +14,7 @@ const all = hosts.map((_, i) => i);
 const others = all.slice(1);
 const initial = [0,1,2,3];
 let draining = false;
+let httpsRecovery;
 function live(i,args,input,fail) {
   return compose(i,['exec','-T','node','sh','/app/host.sh',...args],input,fail);
 }
@@ -42,7 +44,8 @@ const router = prefix + 'router';
 const project = i => prefix + i;
 const name = i => project(i) + '-node-1';
 const path = i => resolve('target',prefix,hosts[i]);
-const origin = (i,readOnly=false) => 'http://localhost:' + ((readOnly?18600:18400)+i);
+const origin = (i,readOnly=false) => readOnly&&i===3&&httpsRecovery ? httpsRecovery.origin
+  : 'http://localhost:' + ((readOnly?18600:18400)+i);
 const contents = i => Buffer.from('Private file on ' + hosts[i]);
 console.log('Testing',prefix);
 function docker(args, env = {}, input, fail = false) {
@@ -112,6 +115,7 @@ async function login(i, owner, setup=false, readOnly=false) {
   await page.addInitScript(()=>{delete window.showSaveFilePicker;});
   await page.goto(origin(i,readOnly));
   assert.equal(await page.locator('input').count(),0);
+  assert.equal(await page.locator('#origin').textContent(),origin(i,readOnly));
   await page.click('#continue');
   await page.waitForSelector('#user');
   if (setup) {
@@ -142,9 +146,10 @@ async function request(page,i,data,readOnly=false) {
 try {
   mkdirSync('target',{recursive:true});
   mkdirSync(resolve('target',prefix));
+  httpsRecovery=await recoveryProxy(18603);
   const genesis=enroll();
   network();
-  browser=await chromium.launch({channel:process.env.BROWSER_CHANNEL,headless:true});
+  browser=await chromium.launch({channel:process.env.BROWSER_CHANNEL,headless:true,args:httpsRecovery.chromiumArgs});
   await delay(5500);
   await expand(genesis);
   const alice=await login(0,0,true);
@@ -287,13 +292,32 @@ try {
   unlinkSync(path(0)+'/alice.txt');
   unlinkSync(path(0)+'/large.bin');
   compose(1,['stop','-t','1','node']);
+  // The public entry point must see the exact Host and Origin even
+  // behind TLS termination. Forwarded metadata cannot authorize a POST.
+  assert.equal((await httpsRecovery.probe({host:'other.invalid'})).status,403);
+  const invalidOrigin=await httpsRecovery.probe({path:'/api',method:'POST',
+    site:'https://other.invalid',data:{op:'consent'},
+    extra:{'x-forwarded-host':new URL(httpsRecovery.origin).host,
+      'x-forwarded-proto':'https'}});
+  assert.equal(invalidOrigin.status,403);
+  assert.equal(invalidOrigin.headers['set-cookie'],undefined);
   const fresh=await login(3,0,false,true);
+  const cookies=await fresh.context().cookies(httpsRecovery.origin);
+  assert.equal(cookies.length,1);
+  const [ticket]=cookies;
+  assert.match(ticket.name,/^__Host-sr-.*-read$/);
+  assert.equal(ticket.path,'/');
+  assert.equal(ticket.sameSite,'Strict');
+  assert.ok(ticket.secure&&ticket.httpOnly);
   await fresh.waitForFunction(n=>document.querySelectorAll('#versions option').length===n,newest);
   await download(fresh,0,postRetirement);
   const large=fresh.waitForEvent('download');
   await fresh.locator('.file').filter({hasText:'large.bin'}).getByRole('button').click();
   assert.deepEqual(readFileSync(await (await large).path()),Buffer.alloc(4194305,1));
-  console.log('Fresh browser restored both files after deleting the disposable source and state with a second host offline.');
+  await fresh.click('#logout');
+  await fresh.waitForSelector('#gate');
+  assert.equal((await fresh.context().cookies(httpsRecovery.origin)).length,0);
+  console.log('Fresh browser restored both files over HTTPS after source destruction; logout cleared the recovery ticket.');
   const deadline=Date.now()+110000;
   let copies=countCopies();
   while(copies.some(n=>n<2) && Date.now()<deadline){
@@ -313,6 +337,7 @@ try {
   throw error;
 } finally {
   await browser?.close();
+  await httpsRecovery?.close();
   spawnSync('docker',['rm','-f',router]);
   for (const i of all) compose(i,['down','--timeout','1','--volumes']);
 }

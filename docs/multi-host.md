@@ -124,6 +124,7 @@ SPAREROOM_RECOVERY_PORT=8001
 ```
 
 Use your actual lowercase HTTPS origin without a trailing slash. Reverse proxy that dedicated hostname to `http://127.0.0.1:8001` on the same machine. Preserve the original Host and Origin, disable caching and body logging, and apply request limits per client. Keep it private to trusted users. Never proxy port 8000. The listener uses separate tickets and a read-only route list. It omits the cluster dashboard and denies setup and backup commands even to the local owner. An exact `http://localhost:PORT` origin is also supported for local testing. Cookies can be sent across ports on the same hostname, so keep other local services trusted.
+The five-host CI drill uses an ephemeral loopback TLS certificate, distinct hostname and HTTP upstream. It tests fresh-browser HTTPS recovery without publishing any ports beyond loopback. Use a publicly trusted certificate for a real deployment, and do not copy the test proxy or browser flags.
 
 ## Failure behavior
 
