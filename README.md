@@ -4,6 +4,17 @@ SpareRoom is an in-development, self-hosted backup service for people who want t
 
 **Prototype only.** The placement engine uses synthetic byte counts. The local worker storage crate is tested separately and is not yet connected to a distributed backup or recovery path. Do not point it at real backups or expose it publicly.
 
+## Verify locally with Docker Desktop
+
+From the repository root, use the Linux engine and BuildKit. The verification stage uses the pinned Rust toolchain, Node 24, temporary TLS credentials and synthetic input. It needs no host data mounts or published ports.
+
+```sh
+docker build --target verify --progress=plain .
+docker build --tag spareroom:local .
+```
+
+The first command runs the workspace, browser, TLS and recovery interoperability tests, formatting and Clippy. The second builds the runtime image separately. Use `--no-cache-filter verify` with Docker Buildx to rerun the checks without cached test results.
+
 ## Run the prototype
 
 With [rustup](https://rustup.rs/) installed, run from the repository root:
