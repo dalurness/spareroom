@@ -2,18 +2,29 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { verifyHead } from './head.mjs';
 import { recovery } from './recover.mjs';
 
 const directory = process.argv[2];
 assert.ok(directory, 'Usage: node interop.mjs <synthetic-export-directory>');
 const index = JSON.parse(await readFile(join(directory, 'index.json'), 'utf8'));
+// Only the disposable example supplies its own trust anchor. Production
+// clients must resolve the device key independently from trusted enrollment.
+assert.match(index.head, /^[0-9a-f]{466}$/);
+const tip = await verifyHead(index, index.publicKey, Buffer.from(index.head, 'hex'), index.dependencies);
+assert.equal(tip.root, index.root.id);
+const objects = new Map(index.dependencies.map(dep => [dep.id, dep]));
 let chunks = 0;
 let retries = 0;
 const reader = recovery(index, async (kind, id, attempt) => {
   assert.match(id, /^[a-f0-9]{64}$/);
   if (kind === 'chunks') chunks++;
   if (attempt) retries++;
-  return readFile(join(directory, id));
+  const bytes = await readFile(join(directory, id));
+  const dep = objects.get(id);
+  assert.equal(dep?.kind, kind === 'chunks' ? 1 : 2);
+  assert.equal(dep.bytes, bytes.length);
+  return bytes;
 });
 
 function entry(entries, name, type) {

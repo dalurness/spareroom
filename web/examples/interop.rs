@@ -32,12 +32,29 @@ fn main() -> io::Result<()> {
         &candidate.signed,
         scope,
         &key.verifying_key(),
-        candidate.dependencies,
+        candidate.dependencies.iter().copied(),
     )
     .map_err(io::Error::other)?;
     verified.check_after(None).map_err(io::Error::other)?;
     assert_eq!(verified.head().root, candidate.root.id);
     fs::remove_dir_all(&input)?;
-    let index = serde_json::json!({"cluster":hex(&scope.cluster),"owner":hex(&scope.account),"source":hex(&scope.source),"root":{"id":hex(&candidate.root.id),"key":hex(&candidate.root.key)}});
+    let dependencies: Vec<_> = candidate
+        .dependencies
+        .iter()
+        .map(|dep| {
+            serde_json::json!({
+                "id":hex(&dep.id),"kind":dep.kind as u8,"bytes":dep.bytes
+            })
+        })
+        .collect();
+    let index = serde_json::json!({
+        "cluster":hex(&scope.cluster),
+        "owner":hex(&scope.account),
+        "source":hex(&scope.source),
+        "publicKey":hex(&key.verifying_key().to_bytes()),
+        "head":hex(&candidate.signed),
+        "dependencies":dependencies,
+        "root":{"id":hex(&candidate.root.id),"key":hex(&candidate.root.key)}
+    });
     fs::write(output.join("index.json"), index.to_string())
 }

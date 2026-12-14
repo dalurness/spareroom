@@ -1,0 +1,60 @@
+//! Only for connections built with this cluster's private trust store.
+//! Compare the enrolled certificate on every operation. Membership, device
+//! revocation and object-specific permissions are additional required checks.
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{ClientConfig, CommonState, RootCertStore, ServerConfig};
+use std::{io, sync::Arc};
+
+const PROTOCOL: &[u8] = b"spareroom-peer/1";
+
+pub fn identity(
+    ca: CertificateDer<'static>,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> io::Result<(Arc<ClientConfig>, Arc<ServerConfig>)> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = RootCertStore::empty();
+    roots.add(ca).map_err(io::Error::other)?;
+    let roots = Arc::new(roots);
+    let verifier = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
+        .build()
+        .map_err(io::Error::other)?;
+    let versions = &[&rustls::version::TLS13];
+    let mut client = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(versions)
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain.clone(), key.clone_key())
+        .map_err(io::Error::other)?;
+    client.alpn_protocols = vec![PROTOCOL.to_vec()];
+    client.resumption = rustls::client::Resumption::disabled();
+    let mut server = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .map_err(io::Error::other)?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain, key)
+        .map_err(io::Error::other)?;
+    server.alpn_protocols = vec![PROTOCOL.to_vec()];
+    server.send_tls13_tickets = 0;
+    Ok((Arc::new(client), Arc::new(server)))
+}
+
+/// The expected leaf must come from the currently committed pairing record,
+/// never from an identity asserted by the connecting peer.
+pub fn peer_leaf(connection: &CommonState, expected: &[u8]) -> io::Result<()> {
+    let leaf = connection
+        .peer_certificates()
+        .and_then(|chain| chain.first());
+    if connection.is_handshaking()
+        || connection.alpn_protocol() != Some(PROTOCOL)
+        || expected.is_empty()
+        || leaf.map(|cert| cert.as_ref()) != Some(expected)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unrecognized peer",
+        ));
+    }
+    Ok(())
+}
