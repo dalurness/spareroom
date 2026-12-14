@@ -52,7 +52,7 @@ volumes:
   cluster-state:
 ```
 
-Additional read-only mounts such as /backup/git and /backup/documents work independently. Reject overlapping source, storage and state paths. Check expected mounts on startup and before scans. Missing or unexpectedly empty sources pause publication and raise an alert. Never interpret a lost mount as intentional mass deletion. Restore into a browser download or a separately authorized empty destination, never through the read-only mount.
+Ordinary subdirectories such as /backup/git and /backup/documents work. Separately mounted subdirectories are rejected in the current pilot; independent mount registration and pinning remain planned. Reject overlapping source, storage and state paths. Check expected mounts on startup and before scans. Missing or unexpectedly empty sources pause publication and raise an alert. Never interpret a lost mount as intentional mass deletion. Restore into a browser download or a separately authorized empty destination, never through the read-only mount.
 
 - **/backup** is readable only by the local source process. Scan regular files and directories. Preserve empty directories and relative paths. Skip special files and symlinks in v1 with a visible report. Reject traversal and absolute paths on restore.
 - **/storage** holds only encrypted peer objects, temporary writes and rebuildable inventory. Shard paths by opaque object ID under metadata/ and chunks/. Never derive disk paths from user filenames.
@@ -121,7 +121,7 @@ Use the replicated membership log for invitation issuance, claims, approvals, re
 
 ### Write path
 
-1. Scan on startup, on a configurable schedule (hourly by default), and on demand. Debounce filesystem notifications. Recheck size and modification time after reading each file. Retry unstable files and mark incomplete scans explicitly. Use exporters for transactional consistency.
+1. Scan on startup, on a configurable schedule (hourly by default), and on demand. Debounce filesystem notifications. Recheck size and modification time after reading each file. Reject a capture if a file changes while it is read. Linux opens paths relative to a pinned root descriptor, refusing symlinks and filesystem crossings; it compares file identity, length, modification time and change time before signing. This is not an atomic filesystem snapshot. Use an immutable filesystem snapshot or an exporter for transactional consistency.
 2. Start with fixed 4 MiB chunks and a shorter final chunk. Reuse authenticated unchanged chunks within one source across snapshots. Compare content-defined chunking later using real Git and database workloads. Never publish plaintext hashes to peers.
 3. Encrypt new chunks locally with a vetted authenticated encryption library. Address immutable objects by the SHA-256 digest of the complete versioned ciphertext envelope. Use randomized encryption and a private local reuse index. Never reuse a nonce under the same key. Bind object type, format and owner context to authentication.
 4. Write encrypted directory pages and file manifests containing names, file sizes, times, ordered object references, decryption material and integrity information. Sign a per-device snapshot head with a sequence, predecessor and encrypted root reference. Publish an opaque list of required object IDs for repair and retention, without names or file boundaries.

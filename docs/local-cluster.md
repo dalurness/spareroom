@@ -36,3 +36,5 @@ between the two checks, and does not replace an immutable source snapshot.
 Ordinary nested directories are supported. A separate mount inside
 `/backup` is rejected, even if read-only, until every nested source has its
 own pinned identity. The Linux container drill checks refusal.
+
+On Linux, the source scanner uses [openat2](https://kernel.googlesource.com/pub/scm/docs/man-pages/man-pages/%2B/refs/tags/man-pages-6.12/man/man2/openat2.2) (Linux 5.6 or newer) to anchor reads to the preflighted source. Use a container profile that permits this syscall and keep the normal procfs mount; the source fails closed when the capability is unavailable. Ordinary nested folders work. Separate nested mounts and symbolic links are not followed. This prevents following a changed path outside the source; it does not make a live tree transactionally consistent.

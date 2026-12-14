@@ -1,7 +1,6 @@
 //! Metadata inventory for a stable, read-only source tree.
-//! Validate mount identity before calling. Path checks do not protect against
-//! a concurrent host replacing ancestors with links. Use an immutable source
-//! view or descriptor-relative traversal before scanning untrusted live trees.
+//! Linux capture anchors both traversal and reads to one source descriptor.
+//! This is not a filesystem snapshot: use immutable views for transactional exports.
 
 use std::{
     collections::BTreeMap,
@@ -51,49 +50,166 @@ fn link(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
-/// Preserve native relative paths and empty subdirectories. Never read file
-/// contents or return a partial inventory after an I/O failure.
-pub fn scan(root: impl AsRef<Path>) -> Result<Inventory, ScanError> {
-    let root = root.as_ref();
-    let mut pending = vec![PathBuf::new()];
-    let mut inventory = Inventory::default();
-    while let Some(relative) = pending.pop() {
-        let directory = if relative.as_os_str().is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(&relative)
-        };
-        let metadata = fs::symlink_metadata(&directory)?;
-        if link(&metadata) || !metadata.is_dir() {
-            return Err(ScanError::InvalidDirectory(directory));
-        }
-        for child in fs::read_dir(directory)? {
-            let child = child?;
-            let path = relative.join(child.file_name());
-            let metadata = fs::symlink_metadata(child.path())?;
-            if link(&metadata) {
-                inventory.skipped.insert(path, Skipped::Link);
-            } else if metadata.is_dir() {
-                pending.push(path.clone());
-                inventory.entries.insert(path, Entry::Directory);
-            } else if metadata.is_file() {
-                inventory.entries.insert(
-                    path,
-                    Entry::File {
-                        bytes: metadata.len(),
-                    },
-                );
+pub(crate) struct Source {
+    #[cfg(target_os = "linux")]
+    handle: fs::File,
+    root: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_open_root(path: &Path) -> io::Result<fs::File> {
+    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+    Ok(openat2(
+        CWD,
+        path,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?
+    .into())
+}
+
+#[cfg(target_os = "linux")]
+fn descriptor_path(file: &fs::File) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    Path::new("/proc/self/fd").join(file.as_raw_fd().to_string())
+}
+
+impl Source {
+    pub(crate) fn open(root: &Path) -> Result<Self, ScanError> {
+        #[cfg(target_os = "linux")]
+        let handle = linux_open_root(root).map_err(|error| {
+            if fs::symlink_metadata(root).is_ok_and(|m| link(&m)) {
+                ScanError::InvalidDirectory(root.to_owned())
             } else {
-                inventory.skipped.insert(path, Skipped::Special);
+                ScanError::Io(error)
+            }
+        })?;
+        #[cfg(target_os = "linux")]
+        let metadata = handle.metadata()?;
+        #[cfg(not(target_os = "linux"))]
+        let metadata = fs::symlink_metadata(root)?;
+        if link(&metadata) || !metadata.is_dir() {
+            return Err(ScanError::InvalidDirectory(root.to_owned()));
+        }
+        Ok(Self {
+            #[cfg(target_os = "linux")]
+            handle,
+            root: root.to_owned(),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pin(&self, relative: &Path) -> io::Result<fs::File> {
+        use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+        let relative = if relative.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            relative
+        };
+        Ok(openat2(
+            &self.handle,
+            relative,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )?
+        .into())
+    }
+
+    pub(crate) fn metadata(&self, relative: &Path) -> io::Result<fs::Metadata> {
+        #[cfg(target_os = "linux")]
+        {
+            self.pin(relative)?.metadata()
+        }
+        #[cfg(not(target_os = "linux"))]
+        fs::symlink_metadata(self.root.join(relative))
+    }
+
+    fn children(&self, relative: &Path) -> io::Result<fs::ReadDir> {
+        #[cfg(target_os = "linux")]
+        {
+            let directory = self.pin(relative)?;
+            if !directory.metadata()?.is_dir() {
+                return Err(io::Error::other("source directory changed"));
+            }
+            fs::read_dir(descriptor_path(&directory))
+        }
+        #[cfg(not(target_os = "linux"))]
+        fs::read_dir(self.root.join(relative))
+    }
+
+    pub(crate) fn open_file(&self, relative: &Path) -> io::Result<fs::File> {
+        #[cfg(target_os = "linux")]
+        {
+            let pinned = self.pin(relative)?;
+            // O_PATH does not open FIFOs or device drivers for I/O. Open
+            // for reading only after proving the pinned inode is a file.
+            if !pinned.metadata()?.is_file() {
+                return Err(io::Error::other("source is no longer a regular file"));
+            }
+            fs::File::open(descriptor_path(&pinned))
+        }
+        #[cfg(not(target_os = "linux"))]
+        fs::File::open(self.root.join(relative))
+    }
+
+    pub(crate) fn verify_root(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let before = self.handle.metadata()?;
+            let now = linux_open_root(&self.root)?.metadata()?;
+            if (before.dev(), before.ino()) != (now.dev(), now.ino()) {
+                return Err(io::Error::other("source root changed during capture"));
             }
         }
+        Ok(())
     }
-    if inventory.entries.is_empty() {
-        return Err(ScanError::Empty {
-            skipped: inventory.skipped,
-        });
+
+    /// Preserve relative names and empty directories. Do not read file
+    /// contents or return a partial inventory after an I/O failure.
+    pub(crate) fn inventory(&self) -> Result<Inventory, ScanError> {
+        let mut pending = vec![PathBuf::new()];
+        let mut inventory = Inventory::default();
+        while let Some(relative) = pending.pop() {
+            let metadata = self.metadata(&relative)?;
+            if link(&metadata) || !metadata.is_dir() {
+                return Err(ScanError::InvalidDirectory(self.root.join(&relative)));
+            }
+            for child in self.children(&relative)? {
+                let child = child?;
+                let path = relative.join(child.file_name());
+                let metadata = self.metadata(&path)?;
+                if link(&metadata) {
+                    inventory.skipped.insert(path, Skipped::Link);
+                } else if metadata.is_dir() {
+                    pending.push(path.clone());
+                    inventory.entries.insert(path, Entry::Directory);
+                } else if metadata.is_file() {
+                    inventory.entries.insert(
+                        path,
+                        Entry::File {
+                            bytes: metadata.len(),
+                        },
+                    );
+                } else {
+                    inventory.skipped.insert(path, Skipped::Special);
+                }
+            }
+        }
+        if inventory.entries.is_empty() {
+            return Err(ScanError::Empty {
+                skipped: inventory.skipped,
+            });
+        }
+        self.verify_root()?;
+        Ok(inventory)
     }
-    Ok(inventory)
+}
+
+pub fn scan(root: impl AsRef<Path>) -> Result<Inventory, ScanError> {
+    Source::open(root.as_ref())?.inventory()
 }
 
 #[cfg(test)]
@@ -139,6 +255,36 @@ mod tests {
             assert_eq!(scan(root).unwrap(), inventory);
             assert_eq!(fs::read(root.join("folder/file")).unwrap(), b"sample");
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_root_does_not_switch_to_a_replacement_directory() {
+        fixture("replacement", |root| {
+            let active = root.join("source");
+            fs::create_dir(&active).unwrap();
+            fs::write(active.join("file"), b"original").unwrap();
+            let source = Source::open(&active).unwrap();
+            fs::rename(&active, root.join("old")).unwrap();
+            fs::create_dir(&active).unwrap();
+            fs::write(active.join("file"), b"replacement").unwrap();
+            let mut file = source.open_file(Path::new("file")).unwrap();
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut file, &mut text).unwrap();
+            assert_eq!(text, "original");
+            assert!(source.verify_root().is_err());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn anchored_lookup_does_not_cross_the_proc_mount() {
+        let root = Source::open(Path::new("/")).unwrap();
+        let err = root.pin(Path::new("proc")).unwrap_err();
+        assert_eq!(
+            err.raw_os_error(),
+            Some(rustix::io::Errno::XDEV.raw_os_error())
+        );
     }
 
     #[cfg(unix)]

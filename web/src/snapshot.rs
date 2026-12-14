@@ -1,7 +1,7 @@
 //! Capture a stable, preflighted source into an unpublished candidate.
 //! The sink gets only opaque bytes. It must tolerate orphan objects after
 //! failure. Protect the root key in the recovery bundle before publication.
-use crate::source::{Entry, scan};
+use crate::source::{Entry, Source};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use spareroom_protocol::{
@@ -11,7 +11,7 @@ use spareroom_protocol::{
 };
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs::Metadata,
     io::{self, Read},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
@@ -115,9 +115,10 @@ impl<F: Target> Writer<F> {
         self.put(ObjectKind::Metadata, &serde_json::to_vec(&value)?)
     }
 
-    fn file(&mut self, path: &Path, size: u64) -> io::Result<Reference> {
+    fn file(&mut self, source: &Source, path: &Path, size: u64) -> io::Result<Reference> {
         let changed = || io::Error::other("source changed during capture");
-        let before = fs::symlink_metadata(path)?;
+        let mut file = source.open_file(path)?;
+        let before = file.metadata()?;
         if !before.is_file() || before.len() != size {
             return Err(changed());
         }
@@ -126,7 +127,6 @@ impl<F: Target> Writer<F> {
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_secs();
-        let mut file = File::open(path)?;
         let mut remaining = size;
         let mut chunks = Vec::new();
         let mut hash = Sha256::new();
@@ -141,17 +141,32 @@ impl<F: Target> Writer<F> {
                 return Err(io::Error::other("file needs paged metadata"));
             }
         }
-        let after = fs::symlink_metadata(path)?;
+        let after = source.metadata(path)?;
         if file.read(&mut [0])? != 0
-            || !after.is_file()
-            || after.len() != size
-            || after.modified()? != mtime
-            || file.metadata()?.modified()? != mtime
+            || !unchanged(&before, &after)?
+            || !unchanged(&before, &file.metadata()?)?
         {
             return Err(changed());
         }
         self.metadata(json!({"v":1,"type":"file","size":size,"modified":modified,"chunks":chunks,"sha256":hex(&hash.finalize())}))
     }
+}
+
+fn unchanged(before: &Metadata, after: &Metadata) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (
+            before.dev(),
+            before.ino(),
+            before.ctime(),
+            before.ctime_nsec(),
+        ) != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(after.is_file() && before.len() == after.len() && before.modified()? == after.modified()?)
 }
 
 pub fn capture(
@@ -171,7 +186,10 @@ pub fn capture_to(
     signing: &SigningKey,
     sink: impl Target,
 ) -> io::Result<Candidate> {
-    let inventory = scan(root).map_err(|_| io::Error::other("source unavailable or empty"))?;
+    let source = Source::open(root).map_err(|_| io::Error::other("source unavailable"))?;
+    let inventory = source
+        .inventory()
+        .map_err(|_| io::Error::other("source unavailable or empty"))?;
     let mut writer = Writer {
         scope,
         dependencies: Vec::new(),
@@ -187,7 +205,7 @@ pub fn capture_to(
             .filter(|n| !n.contains('\\') && !n.chars().any(|c| c < ' '))
             .ok_or_else(|| io::Error::other("unsupported filename"))?;
         let (kind, reference) = match entry {
-            Entry::File { bytes } => ("file", writer.file(&root.join(&path), bytes)?),
+            Entry::File { bytes } => ("file", writer.file(&source, &path, bytes)?),
             Entry::Directory => {
                 let mut entries = children.remove(&path).unwrap_or_default();
                 entries.reverse();
@@ -210,6 +228,7 @@ pub fn capture_to(
         .ok_or_else(|| io::Error::other("missing root"))?;
     entries.reverse();
     let root = writer.metadata(json!({"v":1,"type":"directory","entries":entries}))?;
+    source.verify_root()?;
     let signed = Head::next(
         scope,
         previous,
@@ -224,4 +243,72 @@ pub fn capture_to(
         dependencies: writer.dependencies,
         skipped: inventory.skipped.len(),
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn scope() -> Scope {
+        Scope {
+            cluster: [1; 16],
+            account: [2; 16],
+            source: [3; 16],
+        }
+    }
+
+    #[test]
+    fn never_reads_a_directory_symlink_swapped_in_after_inventory() {
+        use std::{fs, os::unix::fs::symlink};
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("source");
+        let outside = fixture.path().join("outside");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(root.join("z"), b"first").unwrap();
+        fs::write(root.join("a/file"), b"inside!").unwrap();
+        fs::write(outside.join("file"), b"outside").unwrap();
+        let mut chunks = 0;
+        let result = capture(
+            &root,
+            scope(),
+            None,
+            &SigningKey::from_bytes(&[8; 32]),
+            |dep, _| {
+                if dep.kind == ObjectKind::Chunk {
+                    chunks += 1;
+                    if chunks == 1 {
+                        fs::rename(root.join("a"), fixture.path().join("old")).unwrap();
+                        symlink(&outside, root.join("a")).unwrap();
+                    }
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(chunks, 1, "no bytes from outside the pinned source");
+    }
+
+    #[test]
+    fn rejects_a_same_size_file_replacement_during_streaming() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("a");
+        let replacement = root.path().join("replacement");
+        fs::write(&file, b"first").unwrap();
+        let result = capture(
+            root.path(),
+            scope(),
+            None,
+            &SigningKey::from_bytes(&[8; 32]),
+            |dep, _| {
+                if dep.kind == ObjectKind::Chunk {
+                    fs::write(&replacement, b"other").unwrap();
+                    fs::rename(&replacement, &file).unwrap();
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+    }
 }

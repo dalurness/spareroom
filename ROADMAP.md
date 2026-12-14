@@ -15,7 +15,7 @@ These tests cover one owner in a single physical zone.
 
 ## Multi-host evidence
 
-[Linux CI verified the full five-host Compose drill](https://github.com/dalurness/spareroom/actions/runs/49282051440), including the changed snapshot, source destruction, browser recovery and two-copy repair. These are simulated zones on one Docker machine.
+[Linux CI verified the full five-host Compose drill](https://github.com/dalurness/spareroom/actions/runs/49282051440), including the changed snapshot, source destruction, browser recovery and two-copy repair. The [TLS-terminated run](https://github.com/dalurness/spareroom/actions/runs/49305008730) repeated source-loss recovery through the dedicated HTTPS listener and verified cookie clearing on logout. These are simulated zones on one Docker machine.
 
 The [five-host drill](tests/multihost.mjs) uses separate Compose networks and persistent volumes on one Docker machine. It exercises the same [host image and enrollment commands](docs/multi-host.md) used across machines. The TCP forwarder has no TLS keys. Run `node tests/multihost.mjs` after building `spareroom:host` as in CI. The minority-publication test verifies that both non-voting storage peers remain reachable before attempting a backup.
 
@@ -42,7 +42,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 
 - [x] Verify [prototype container startup and persistent state](tests/container.sh) on Linux CI.
 - [x] Refuse to publish if the validated mount identity changes during capture.
-- [ ] Test nested read-only sources and host mount loss before enabling publication.
+- [ ] Support independent nested read-only source mounts and test live mount loss on physical hosts. The pilot rejects nested mounts rather than traversing them.
 - [x] Run one image per host with read-only sources, contributed storage and persistent state. [Mount checks](web/src/bin/preflight.rs) reject missing, nested, overlapping and incorrectly mounted paths.
 - [x] Implement and test local immutable ciphertext storage: bounded streaming, size and SHA-256 verification, atomic publication without replacement, and integrity checks after reopening.
 - [x] Define and test a versioned Ed25519 worker receipt with independent verification fixtures.
