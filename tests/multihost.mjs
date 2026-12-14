@@ -95,13 +95,9 @@ function enroll() {
 function network() {
   const relays = hosts.map((_,i)=>[9000+i,name(i)]);
   relays.push([9010,name(4)]);
-  const code = `const net=require('node:net');
-    for (const [port,host] of ${JSON.stringify(relays)}) net.createServer(down=>{
-      const up=net.connect(8443,host);
-      down.on('error',()=>up.destroy()); up.on('error',()=>down.destroy());
-      down.pipe(up).pipe(down);
-    }).listen(port);`;
-  docker(['run','--name',router,'--network',project(0)+'_default','-d','node:22-alpine','node','-e',code]);
+  const code = readFileSync(new URL('./relay.cjs',import.meta.url),'utf8')
+    + '\nmodule.exports.listen(JSON.parse(process.argv[1]));';
+  docker(['run','--name',router,'--network',project(0)+'_default','-d','node:22-alpine','node','-e',code,JSON.stringify(relays)]);
   for (const i of others) docker(['network','connect',project(i)+'_default',router]);
   for (const i of initial) compose(i,['up','-d','--no-build']);
 }
@@ -197,6 +193,16 @@ try {
   assert.equal((await request(restore,2,{op:'backup'},true)).status(),403);
   await restore.close();
   console.log('Recovered through a surviving host with source and two voters offline. Remote backup refused.');
+  // Show that the partition is a voting failure, not a storage failure.
+  const storageDeadline=Date.now()+30000;
+  let alive;
+  do {
+    const status=await (await request(carol,2,{op:'status'})).json();
+    alive=[3,4].filter(slot=>status.workers[slot]?.quota>0);
+    if(alive.length===2) break;
+    await delay(1000);
+  } while(Date.now()<storageDeadline);
+  assert.deepEqual(alive,[3,4],'Both eligible non-voting storage workers must be reachable');
   await carol.click('#backup');
   await carol.locator('#job').filter({hasText:'voting majority'}).waitFor({timeout:55000});
   assert.equal(await carol.locator('#versions option').count(),1);

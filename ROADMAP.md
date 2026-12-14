@@ -15,7 +15,7 @@ These tests cover one owner in a single physical zone.
 
 ## Multi-host evidence
 
-The [five-host drill](tests/multihost.mjs) uses separate Compose networks and persistent volumes on one Docker machine. It exercises the same [host image and enrollment commands](docs/multi-host.md) used across machines. The TCP forwarder has no TLS keys.
+The [five-host drill](tests/multihost.mjs) uses separate Compose networks and persistent volumes on one Docker machine. It exercises the same [host image and enrollment commands](docs/multi-host.md) used across machines. The TCP forwarder has no TLS keys. Run `node tests/multihost.mjs` after building `spareroom:host` as in CI. The minority-publication test verifies that both non-voting storage peers remain reachable before attempting a backup.
 
 - [x] Bootstrap four hosts, add a fifth under quorum, change its TLS identity and endpoint, reject incorrect fingerprints, revoked invitations, roster tampering and rollback. Refuse retirement of a voter.
 - [x] Replace the account login key and passphrase while retaining the original snapshot wrapping key. Restore from a remote gateway and reject the previous passphrase and session.
