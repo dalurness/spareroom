@@ -38,3 +38,10 @@ and per-client ingress rate limiting in addition to the global budget.
 Present the origin and warning before showing any credential field, and make
 unverified freshness visible before any restore. Browser unlock, HTTPS route
 wiring, and independent review remain release gates.
+
+The opt-in Laravel warning router is ready to mount on a dedicated recovery
+app. It shows the configured HTTPS origin, rejects mismatched Host and Origin
+headers before setting the consent cookie, and returns no credential fields.
+The proxy must terminate HTTPS, preserve the external Host and prevent direct
+access to the private upstream. The default SpareRoom prototype does not mount
+these routes. The browser unlock and proof/read HTTP routes remain disabled.

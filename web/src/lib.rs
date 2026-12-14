@@ -5,6 +5,7 @@ pub mod recovery_flow;
 pub mod recovery_gate;
 pub mod recovery_login;
 pub mod recovery_sync;
+pub mod recovery_warning;
 pub mod snapshot;
 pub mod source;
 pub mod transfer;
