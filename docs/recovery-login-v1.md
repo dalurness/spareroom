@@ -9,3 +9,32 @@ Challenges expire in 60 seconds and only allow one same-flow proof attempt. Requ
 The [browser proof helper](../web/assets/recovery-proof.mjs) checks the exact fields, protocol and expiry against the established flow, signs a private copy with WebCrypto, and returns only the nonce and signature. It never submits the proof itself.
 
 Before exposing a login endpoint, integrate the verified account lookup and sealed recovery bundle, the pinned browser flow and proof submission, session cookies and CSRF controls, rate limiting, safe error responses, and explicit stale-state and untrusted-gateway warnings. This component assumes a trusted source for current account state; it cannot detect revocations hidden by isolation.
+
+## Gateway state machine
+
+The recovery gateway now has a state machine that consults the durable,
+signed catalog for every step. A POST acknowledging the trust warning
+should create a random, two-minute pre-authentication cookie. That cookie
+allows one account lookup, including a miss; there is a prototype per-gateway
+budget of 32 lookups per rolling minute. The server returns a sealed bundle and
+a scoped Ed25519 challenge, never an unsealed account key. Unknown and revoked
+records both return denial. The flow ID in the signed challenge is independent
+from the private cookie. A proof attempt consumes the private flow, and a valid
+proof rotates it to a different, random read-only session cookie. Cookies and
+private keys are never part of a log or URL.
+
+The session expires two minutes after its last authorized read or ten minutes
+after login, whichever comes first. Logout and a process restart invalidate
+sessions. Before authorizing each request the gateway resolves the latest
+local signed account key again; known revocation or rotation ends the session.
+The account comes from the session, not request parameters. The prototype
+never reports that the catalog is fresh.
+
+Before adding public routes, bind this state machine to a dedicated HTTPS
+recovery origin separate from the admin interface. Use host-only Secure,
+HttpOnly, SameSite=Strict cookies without a Domain attribute, no-store caching, an
+exact trusted Origin check on state-changing requests, bounded request bodies,
+and per-client ingress rate limiting in addition to the global budget.
+Present the origin and warning before showing any credential field, and make
+unverified freshness visible before any restore. Browser unlock, HTTPS route
+wiring, and independent review remain release gates.
