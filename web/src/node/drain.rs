@@ -31,6 +31,7 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
         if !node.eligible(slot) {
             continue;
         }
+        node.rpc(slot, Request::Sync, &[])?;
         node.sync()?;
         for seq in 1..=node.count() as u64 {
             let page = node.page(seq)?;
@@ -113,6 +114,48 @@ pub fn protect(
             return Err(invalid());
         }
         history::verify_receipt(node, keeper, dep, &fresh)?;
+    }
+    Ok(())
+}
+
+// Every voter independently checks the proposed release before signing.
+// The sender is the outgoing worker. Historical page receipts do not
+// substitute for the two replacement signatures in this decision.
+#[derive(Deserialize)]
+struct Release(String, u64, usize, String, Vec<(usize, String)>);
+pub fn validate(nodes: &Nodes, slot: usize, sequence: u64, encoded: &str) -> io::Result<()> {
+    let Release(tag, revision, source, raw, survivors) = serde_json::from_str(encoded)?;
+    let node = nodes.get(source).ok_or_else(invalid)?;
+    let net = &node.net;
+    if tag != "SpareRoomRelease1"
+        || revision != net.revision
+        || net.voters.contains(&slot)
+        || !node.eligible(slot)
+        || survivors.len() != 2
+    {
+        return Err(invalid());
+    }
+    let claim = Receipt::decode_claim(&decode(&raw)?, net.cluster, net.members[slot].device)
+        .map_err(|_| invalid())?;
+    let dep = Dependency {
+        id: claim.digest,
+        kind: claim.kind,
+        bytes: claim.bytes,
+    };
+    if history::claim(node, slot, dep)? != claim
+        || u64::from_be_bytes(claim.transfer[..8].try_into().unwrap()).max(1) != sequence
+    {
+        return Err(invalid());
+    }
+    let mut zones = BTreeSet::new();
+    for (keeper, signed) in survivors {
+        if !net.voters.contains(&keeper)
+            || !node.eligible(keeper)
+            || !zones.insert(node.zone(keeper))
+        {
+            return Err(invalid());
+        }
+        history::verify_receipt(node, keeper, dep, &decode(&signed)?)?;
     }
     Ok(())
 }

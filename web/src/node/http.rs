@@ -422,6 +422,9 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
                 .map_err(|_| invalid())?;
         }
     }
+    if op == "start" || op == "rotate" {
+        rotation::refresh(node)?;
+    }
     let mut auth = a.auth.lock().map_err(|_| invalid())?;
     let Auth { flows, catalogs } = &mut *auth;
     let flow = &mut flows[surface];
@@ -461,7 +464,7 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
         start_job();
         return Ok(Json(json!({})).into_response());
     }
-    let current = rotation::view(node, catalog, op == "start" || op == "rotate")?;
+    let current = rotation::view(node, catalog)?;
     if op == "start" {
         let start = flow
             .start(token, text("login")?, &current, time)
@@ -518,7 +521,7 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
                     json!({
                         "name":m.name,"zone":if m.zone.is_empty(){&m.name}else{&m.zone},
                         "voter":net.voters.contains(&i),"eligible":node.eligible(i),
-                        "local":net.local==Some(i)
+                        "retired":net.retired.contains(&i),"local":net.local==Some(i)
                     })
                 })
                 .collect();

@@ -58,7 +58,7 @@
 <p class="muted" id="zones">All local workers share one host. Losing this machine can destroy every copy.</p></section>
 </aside>
 </div>
-<details class="card" id="security" hidden>
+<template id="securityForm"><details class="card" id="security">
 <summary>Change passphrase</summary>
 <p>Existing snapshots stay readable. An offline gateway may still accept your previous passphrase. Keep both until you verify the change on another host.</p>
 <form id="rotate">
@@ -67,7 +67,7 @@
 <label>Repeat new passphrase<input id="repeatPass" type="password" autocomplete="new-password" required></label>
 <button class="primary">Change passphrase and sign out</button>
 </form><p id="rotationResult" role="status"></p>
-</details>
+</details></template>
 <p class="muted">Record freshness is unverified. Check the snapshot date before restoring. Sign out when you finish.</p>
 </div>
 <p id="message" role="alert"></p>

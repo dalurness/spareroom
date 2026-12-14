@@ -17,6 +17,7 @@ pub(super) enum Request {
     Credential(u64),
     Cached(u64),
     Cache,
+    Sync,
     Copy(u64, String),
     Release(u64, String),
     Put(u8),
@@ -251,6 +252,17 @@ impl Worker {
         {
             return Err(invalid());
         }
+        // A returning voter can be behind the donor. Verify the complete
+        // committed prefix before accepting a replacement for a newer page.
+        if seq > node.count() as u64 {
+            let count = node.status(donor)?.count as u64;
+            if seq > count {
+                return Err(invalid());
+            }
+            for n in (node.count() as u64 + 1)..=seq {
+                node.append(&node.rpc(donor, Request::Page(n), &[])?)?;
+            }
+        }
         let dep = node.page(seq)?.object(&id)?.dep()?;
         let existing = self.resume(node, dep)?;
         if !existing.is_empty() {
@@ -351,7 +363,7 @@ impl Worker {
                 .consensus
                 .get()
                 .ok_or_else(invalid)?
-                .attest(node, &body)?,
+                .attest(&self.nodes, node, &body)?,
             Request::Credential(seq) if net.local.is_some() => net
                 .consensus
                 .get()
@@ -364,6 +376,10 @@ impl Worker {
             }
             Request::Release(seq, id) if sender == self.slot && net.local.is_some() => {
                 self.release(node, seq, id, &body)?
+            }
+            Request::Sync if sender == self.slot && net.local.is_some() => {
+                node.sync()?;
+                b"ok".to_vec()
             }
             Request::Status => {
                 let usage = self.volume.sample()?;

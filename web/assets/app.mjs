@@ -118,7 +118,10 @@ async function signIn(e) {
   }
   $('role').textContent = identity.role === 'source' ? 'Source' : 'Recovery gateway';
   $('who').textContent = login;
-  $('security').hidden = !identity.multi || identity.role !== 'source';
+  if (identity.multi && identity.role === 'source') {
+    $('securityForm').replaceWith($('securityForm').content.cloneNode(true));
+    $('rotate').onsubmit = changePassphrase;
+  }
   $('backup').hidden = identity.role !== 'source';
   $('auth').hidden = true;
   $('workspace').hidden = $('logout').hidden = false;
@@ -167,7 +170,7 @@ async function refresh() {
     const row = el('div', '');
     row.className = 'worker';
     const name = identity.multi ? peer.name + (peer.local ? ' · this host' : '') : 'Worker ' + (i + 1);
-    row.append(el('strong', name), el('small', worker ? 'Online' : 'Offline'));
+    row.append(el('strong', name), el('small', peer?.retired ? 'Retired' : worker ? 'Online' : 'Offline'));
     if (identity.multi) row.append(el('small', 'Zone ' + peer.zone + (peer.voter ? ' · voter' : '') +
       (peer.eligible ? '' : ' · excluded from this backup')));
     if (worker) {
@@ -279,7 +282,7 @@ $('versions').onchange = () => run(() => select(Number($('versions').value)));
 $('refresh').onclick = () => run(refresh);
 $('backup').onclick = () => run(async () => { await api('backup'); await refresh(); });
 
-$('rotate').onsubmit = e => {
+function changePassphrase(e) {
   e.preventDefault();
   const result = $('rotationResult');
   const current = $('oldPass').value, password = $('newPass').value;
@@ -298,12 +301,12 @@ $('rotate').onsubmit = e => {
     try {
       const {copies} = await api('rotate',{change});
       sessionStorage.setItem('rotation',String(copies));
-      await logout();
+      location.replace('/');
     } catch {
       result.textContent = 'Change unconfirmed. Keep both passphrases. Sign in again when a majority is available and check which passphrase works.';
     }
   });
-};
+}
 const copies = sessionStorage.getItem('rotation');
 if (copies !== null) {
   sessionStorage.removeItem('rotation');

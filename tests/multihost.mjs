@@ -115,6 +115,7 @@ async function login(i, owner, setup=false, readOnly=false) {
   page.on('response',r=>{if(!r.ok()) console.log(r.status(),r.request().postDataJSON()?.op)});
   await page.addInitScript(()=>{delete window.showSaveFilePicker;});
   await page.goto(origin(i,readOnly));
+  assert.equal(await page.locator('input').count(),0);
   await page.click('#continue');
   await page.waitForSelector('#user');
   if (setup) {
@@ -131,6 +132,7 @@ async function login(i, owner, setup=false, readOnly=false) {
   if (setup) await page.locator('#job').filter({hasText:'Complete'}).waitFor();
   await page.locator('.file').filter({hasText:hosts[owner]+'.txt'}).waitFor();
   assert.equal(await page.isVisible('#backup'),i===owner&&!readOnly);
+  assert.equal(await page.locator('#rotate').count(),i===owner&&!readOnly ? 1 : 0);
   return page;
 }
 async function download(page,owner) {
@@ -213,7 +215,7 @@ try {
   const chunks=second.dependencies.filter(dep=>dep.kind===1).map(dep=>dep.id);
   assert.equal(chunks.length,3);
   const countCopies=()=>{
-    const files=[2,3,4].map(i=>compose(i,['exec','-T','node','find','/storage/chunks','-type','f']).stdout);
+    const files=[2,3].map(i=>compose(i,['exec','-T','node','find','/storage/chunks','-type','f']).stdout);
     return chunks.map(id=>files.filter(paths=>paths.includes('/'+id+'\n')).length);
   };
   await returning.close();
@@ -228,6 +230,18 @@ try {
   assert.match(live(4,['drain','preview']).stdout,/^0 published/);
   console.log('Drain verified current voter copies and released the outgoing generations.',drain.trim());
   await carol.close();
+  const retired=live(0,['retire','eve']).stdout;
+  live(4,['update'],retired,true);
+  compose(4,['stop','-t','1','node']);
+  for (const i of [1,2,3]) live(i,['update'],retired);
+  for (const i of initial) compose(i,['restart','-t','1','node']);
+  await delay(7500);
+  const after=await login(0,0);
+  await after.locator('#workers').filter({hasText:'Retired'}).waitFor();
+  await after.locator('#job').filter({hasText:'Complete'}).waitFor();
+  await download(after,0);
+  await after.close();
+  console.log('Non-voter retirement preserved history and a new snapshot completed with the smaller group.');
   // Only this random project and these two files were created for the drill.
   compose(0,['stop','-t','1','node']);
   compose(0,['rm','-f','node']);
@@ -235,8 +249,8 @@ try {
   unlinkSync(path(0)+'/alice.txt');
   unlinkSync(path(0)+'/large.bin');
   compose(1,['stop','-t','1','node']);
-  const fresh=await login(4,0,false,true);
-  await fresh.waitForFunction(()=>document.querySelectorAll('#versions option').length===2);
+  const fresh=await login(3,0,false,true);
+  await fresh.waitForFunction(()=>document.querySelectorAll('#versions option').length>=2);
   await download(fresh,0);
   const large=fresh.waitForEvent('download');
   await fresh.locator('.file').filter({hasText:'large.bin'}).getByRole('button').click();

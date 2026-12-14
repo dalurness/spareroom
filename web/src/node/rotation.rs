@@ -165,7 +165,31 @@ fn pull(node: &Node, seq: u64, previous: [u8; 32]) -> io::Result<Option<Certifie
     }
     Ok(None)
 }
-pub fn view<'a>(node: &Node, catalog: &'a DurableCatalog, sync: bool) -> io::Result<View<'a>> {
+// Do not hold the shared authentication lock across network I/O.
+// The directory view validates every cached owner endorsement before use.
+pub fn refresh(node: &Node) -> io::Result<()> {
+    if node.net.local.is_none() {
+        return Ok(());
+    }
+    let mut previous = [0; 32];
+    for seq in 1u64.. {
+        let data = cached(node, seq)?;
+        let cert: Certified = if !data.is_empty() {
+            serde_json::from_slice(&data)?
+        } else if let Some(cert) = pull(node, seq, previous)? {
+            save(node, &cert, previous)?;
+            cert
+        } else {
+            break;
+        };
+        if cert.change.revision != seq + 1 {
+            return Err(invalid());
+        }
+        previous = decision(node, &cert.change, previous)?.hash();
+    }
+    Ok(())
+}
+pub fn view<'a>(node: &Node, catalog: &'a DurableCatalog) -> io::Result<View<'a>> {
     let mut view = View {
         catalog,
         key: catalog.current_key(node.scope.account),
@@ -177,19 +201,13 @@ pub fn view<'a>(node: &Node, catalog: &'a DurableCatalog, sync: bool) -> io::Res
     }
     while let Some(key) = view.key {
         let data = cached(node, key.revision)?;
-        let cert: Certified = if !data.is_empty() {
-            serde_json::from_slice(&data)?
-        } else if sync && let Some(cert) = pull(node, key.revision, view.previous)? {
-            cert
-        } else {
+        if data.is_empty() {
             break;
-        };
+        }
+        let cert: Certified = serde_json::from_slice(&data)?;
         let (next, bundle) = verify(&cert.change, key)?;
         let req = decision(node, &cert.change, view.previous)?;
         req.verify_certificate(&node.net, &cert.votes)?;
-        if data.is_empty() {
-            save(node, &cert, view.previous)?;
-        }
         view.previous = req.hash();
         view.key = Some(next);
         view.bundle = bundle;

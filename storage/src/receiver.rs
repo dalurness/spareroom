@@ -395,6 +395,20 @@ mod tests {
     }
 
     #[test]
+    fn v1_receipt_survives_journal_upgrade() -> Result<(), ReceiveError> {
+        let rig = Rig::new()?;
+        let receiver = rig.reopen()?;
+        let receipt = receiver.receive(rig.claim, DATA)?;
+        receiver
+            .db
+            .execute_batch("DROP TABLE released; PRAGMA user_version=1;")?;
+        drop(receiver);
+        let upgraded = rig.reopen()?;
+        assert_eq!(upgraded.resume(rig.claim)?, receipt);
+        upgraded.release(rig.claim)?;
+        Ok(())
+    }
+    #[test]
     fn release_fences_the_exact_generation_across_restart() -> Result<(), ReceiveError> {
         let rig = Rig::new()?;
         let receiver = rig.reopen()?;

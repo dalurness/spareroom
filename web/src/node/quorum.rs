@@ -231,10 +231,18 @@ impl Control {
         let sig = hex(&node.net.signing.sign(&value.message(true)?).to_bytes());
         Ok(serde_json::to_vec(&(value, sig))?)
     }
-    pub fn attest(&self, node: &Node, body: &[u8]) -> io::Result<Vec<u8>> {
+    pub fn attest(&self, nodes: &Nodes, node: &Node, body: &[u8]) -> io::Result<Vec<u8>> {
         let value = proposal(&node.net, body)?;
         if value.issuer()? != node.namespace {
             return Err(invalid());
+        }
+        if (65..97).contains(&value.source) {
+            drain::validate(
+                nodes,
+                node.namespace,
+                value.sequence,
+                value.data.as_deref().ok_or_else(invalid)?,
+            )?;
         }
         let log = self.applied.lock().map_err(|_| invalid())?;
         if (65..97).contains(&value.source)
@@ -457,6 +465,41 @@ pub fn start(net: &Arc<Network>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_snapshots_keep_their_signature_bytes_and_operations_are_scoped() {
+        let legacy = Decision {
+            cluster: [7; 16],
+            source: 1,
+            sequence: 1,
+            previous: [0; 32],
+            head: [1; 32],
+            page: [2; 32],
+            data: None,
+        };
+        let frame = serde_json::to_vec(&legacy).unwrap();
+        assert!(!String::from_utf8_lossy(&frame).contains("data"));
+        assert_eq!(serde_json::from_slice::<Decision>(&frame).unwrap(), legacy);
+        for (stream, issuer) in [
+            (32, 0),
+            (33, 0),
+            (64, 31),
+            (65, 0),
+            (96, 31),
+            (97, 0),
+            (98, 0),
+        ] {
+            let mut d = Decision::administrative([7; 16], stream, 1, [0; 32], &"test").unwrap();
+            assert_eq!(d.issuer().unwrap(), issuer);
+            d.data = Some("forged".into());
+            assert!(d.issuer().is_err());
+        }
+        assert!(
+            Decision::administrative([7; 16], 1, 1, [0; 32], &"test")
+                .unwrap()
+                .issuer()
+                .is_err()
+        );
+    }
     #[test]
     fn replay_never_replaces_a_committed_sibling_or_skips_a_parent() {
         let mut log = Log::new();
