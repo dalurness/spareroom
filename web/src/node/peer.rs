@@ -164,6 +164,38 @@ impl Node {
         Ok(data)
     }
 }
+// Bound history-driven scrub work between ticks. Pages are immutable and
+// numbered from one; finish the current sweep before adopting a newer tip.
+const REPAIR_OBJECTS_PER_TICK: usize = 64;
+const REPAIR_PAGES_PER_TICK: usize = 8;
+
+#[derive(Default)]
+struct RepairCursor {
+    sequence: u64,
+    offset: usize,
+}
+impl RepairCursor {
+    fn begin(&mut self, tip: u64) {
+        if self.sequence == 0 {
+            self.sequence = tip;
+        }
+    }
+
+    fn take(&mut self, len: usize, remaining: &mut usize) -> std::ops::Range<usize> {
+        let start = self.offset;
+        let count = (len - start).min(*remaining);
+        let end = start + count;
+        *remaining -= count;
+        if end == len {
+            self.sequence -= 1;
+            self.offset = 0;
+        } else {
+            self.offset = end;
+        }
+        start..end
+    }
+}
+
 struct Worker {
     nodes: Nodes,
     slot: usize,
@@ -183,7 +215,7 @@ impl Worker {
         Ok(signed)
     }
 
-    fn repair(&self, node: &Node) -> io::Result<()> {
+    fn repair(&self, node: &Node, cursor: &mut RepairCursor) -> io::Result<()> {
         if node.home() {
             return Ok(());
         }
@@ -191,54 +223,77 @@ impl Worker {
         if !node.eligible(self.slot) {
             return Ok(());
         }
+        cursor.begin(node.count() as u64);
+        let mut remaining = REPAIR_OBJECTS_PER_TICK;
         let mut seen = std::collections::BTreeSet::new();
-        for seq in (1..=node.count() as u64).rev() {
+        for _ in 0..REPAIR_PAGES_PER_TICK {
+            let seq = cursor.sequence;
+            if seq == 0 || remaining == 0 {
+                break;
+            }
             let page = node.page(seq)?;
-            for object in &page.index.dependencies {
+            let deps = &page.index.dependencies;
+            for object in &deps[cursor.take(deps.len(), &mut remaining)] {
                 let dep = object.dep()?;
-                if !seen.insert(dep.id) || !self.resume(node, dep)?.is_empty() {
-                    continue;
-                }
-                // Missing locally. Count only fresh verified copies elsewhere.
-                let mut good = std::collections::BTreeMap::new();
-                for slot in node.workers() {
-                    if slot == self.slot || !node.eligible(slot) {
-                        continue;
-                    }
-                    if let Ok(receipt) = node.rpc(slot, Request::Check(seq, object.id.clone()), &[])
-                        && history::verify_receipt(node, slot, dep, &receipt).is_ok()
-                    {
-                        good.insert(node.zone(slot), slot);
-                    }
-                }
-                if good.len() != 1 || good.contains_key(&node.zone(self.slot)) {
-                    continue;
-                }
-                let donor = *good.values().next().ok_or_else(invalid)?;
-                let Ok(bytes) = node.rpc(donor, Request::Get(seq, object.id.clone()), &[]) else {
-                    continue;
-                };
-                if bytes.len() as u64 != dep.bytes || hex(&Sha256::digest(&bytes)) != object.id {
-                    continue;
-                }
-                let claim = history::claim(node, self.slot, dep)?;
-                match self
-                    .receiver
-                    .lock()
-                    .map_err(|_| invalid())?
-                    .repair_admitted(claim, &bytes[..], &self.gate, 32768, || {
-                        self.volume.sample()
-                    }) {
-                    Ok(_) => {
-                        self.repaired.fetch_add(1, Ordering::Relaxed);
-                        eprintln!("Verified additive repair of {} bytes", dep.bytes);
-                    }
-                    Err(error) => eprintln!("Repair blocked: {error}"),
+                if seen.insert(dep.id)
+                    && let Err(error) = self.repair_object(node, seq, object, dep)
+                {
+                    eprintln!("Repair object check failed: {error}");
                 }
             }
         }
         Ok(())
     }
+
+    fn repair_object(
+        &self,
+        node: &Node,
+        seq: u64,
+        object: &history::Object,
+        dep: Dependency,
+    ) -> io::Result<()> {
+        if !self.resume(node, dep)?.is_empty() {
+            return Ok(());
+        }
+        // Missing locally. Count only fresh verified copies elsewhere.
+        let mut good = std::collections::BTreeMap::new();
+        for slot in node.workers() {
+            if slot == self.slot || !node.eligible(slot) {
+                continue;
+            }
+            if let Ok(receipt) = node.rpc(slot, Request::Check(seq, object.id.clone()), &[])
+                && history::verify_receipt(node, slot, dep, &receipt).is_ok()
+            {
+                good.insert(node.zone(slot), slot);
+            }
+        }
+        if good.len() != 1 || good.contains_key(&node.zone(self.slot)) {
+            return Ok(());
+        }
+        let donor = *good.values().next().ok_or_else(invalid)?;
+        let Ok(bytes) = node.rpc(donor, Request::Get(seq, object.id.clone()), &[]) else {
+            return Ok(());
+        };
+        if bytes.len() as u64 != dep.bytes || hex(&Sha256::digest(&bytes)) != object.id {
+            return Ok(());
+        }
+        let claim = history::claim(node, self.slot, dep)?;
+        match self
+            .receiver
+            .lock()
+            .map_err(|_| invalid())?
+            .repair_admitted(claim, &bytes[..], &self.gate, 32768, || {
+                self.volume.sample()
+            }) {
+            Ok(_) => {
+                self.repaired.fetch_add(1, Ordering::Relaxed);
+                eprintln!("Verified additive repair of {} bytes", dep.bytes);
+            }
+            Err(error) => eprintln!("Repair blocked: {error}"),
+        }
+        Ok(())
+    }
+
     fn copy_for_drain(
         &self,
         node: &Node,
@@ -494,10 +549,15 @@ pub(super) fn serve(nodes: Nodes) -> io::Result<()> {
     std::thread::spawn(move || {
         std::thread::scope(|scope| {
             scope.spawn(|| {
+                let mut cursors: Vec<_> = worker
+                    .nodes
+                    .iter()
+                    .map(|_| RepairCursor::default())
+                    .collect();
                 loop {
                     std::thread::sleep(Duration::from_secs(45));
-                    for node in worker.nodes.iter() {
-                        if let Err(e) = worker.repair(node) {
+                    for (node, cursor) in worker.nodes.iter().zip(&mut cursors) {
+                        if let Err(e) = worker.repair(node, cursor) {
                             eprintln!("Repair scan failed: {e}");
                         }
                     }
@@ -520,6 +580,29 @@ pub(super) fn serve(nodes: Nodes) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repair_cursor_finishes_old_history_even_if_new_pages_arrive() {
+        let mut cursor = RepairCursor::default();
+        cursor.begin(0);
+        assert_eq!(cursor.sequence, 0);
+        cursor.begin(3);
+        let mut budget = 64;
+        assert_eq!(cursor.take(67, &mut budget), 0..64);
+        assert_eq!((cursor.sequence, cursor.offset, budget), (3, 64, 0));
+
+        cursor.begin(5);
+        let mut budget = 64;
+        assert_eq!(cursor.take(67, &mut budget), 64..67);
+        assert_eq!(cursor.sequence, 2);
+        assert_eq!(cursor.take(0, &mut budget), 0..0);
+        assert_eq!(cursor.sequence, 1);
+        assert_eq!(cursor.take(9, &mut budget), 0..9);
+        assert_eq!((cursor.sequence, cursor.offset, budget), (0, 0, 52));
+
+        cursor.begin(5);
+        assert_eq!(cursor.sequence, 5);
+    }
+
     #[test]
     fn frames_reject_overflow_and_short_payloads_before_dispatch() {
         assert!(receive(&[255; 4][..], MAX_INDEX).is_err());
