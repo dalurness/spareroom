@@ -37,7 +37,13 @@ expected_chunks=4
 if [[ ${SPAREROOM_PRESSURE:-0} == 1 ]]; then
     export SPAREROOM_PRESSURE_SHA
     SPAREROOM_PRESSURE_SHA=$(python3 tests/pressure-fixture.py "$SPAREROOM_SOURCE/pressure.bin")
-    expected_chunks=21 # 4 ordinary + 17 pressure chunks
+    # Each small file adds one chunk. Keep the count a multiple of three
+    # so rotating through the fixture leaves ordinary replica pairs intact.
+    mkdir -m 755 "$SPAREROOM_SOURCE/zz-scrub"
+    for n in {1..84}; do
+        printf 'Distinct scrub fixture %03d\n' "$n" > "$SPAREROOM_SOURCE/zz-scrub/$n.txt"
+    done
+    expected_chunks=105 # 4 ordinary + 17 pressure chunks + 84 scrub chunks
 fi
 # Ordinary nested folders are fine. A separately mounted directory must
 # fail closed until per-mount source identity tracking exists.
@@ -87,6 +93,13 @@ awk -v expected="$expected_chunks" '
 ' "$root/replicas"
 awk '{print $2}' "$root/replicas" > "$root/expected"
 echo "Verified two copies of each of $expected_chunks chunks split across three workers."
+if [[ ${SPAREROOM_PRESSURE:-0} == 1 ]]; then
+    # Both survivors must discover these deficits in the same latest
+    # snapshot. More than 64 unique deficits cannot fit in a single tick.
+    lost=$(wc -l < "$root/worker1.initial")
+    test "$lost" -gt 64 || { echo "Fixture only needs $lost repairs" >&2; exit 1; }
+    echo "The offline worker held $lost distinct chunks; repair must span multiple ticks."
+fi
 
 # Recovery has only its own /state mount and a read-only root. Assert it
 # never stores chunk files, including after the first fresh-browser restore.
@@ -115,7 +128,7 @@ repaired() {
     cmp -s "$root/expected" "$root/worker2.current" &&
         cmp -s "$root/expected" "$root/worker3.current"
 }
-for _ in {1..150}; do
+for _ in {1..260}; do
     if repaired; then
         break
     fi
@@ -125,6 +138,14 @@ if ! repaired; then
     echo 'Automatic repair did not restore the exact inventory on both workers' >&2
     exit 1
 fi
+for service in worker2 worker3; do
+    docker compose exec -T "$service" find /storage/chunks -type f -exec sha256sum '{}' + |
+        awk -v expected="$expected_chunks" '{
+            n=split($2, path, "/")
+            if ($1 != path[n]) bad=1
+        } END { exit (bad || NR != expected) }'
+done
+echo "Verified ciphertext digests for all $expected_chunks chunks on both repaired workers."
 
 if [[ ${SPAREROOM_PRESSURE:-0} == 1 ]]; then
     restarts=$(docker inspect --format '{{.RestartCount}}' "$gateway")
@@ -157,7 +178,7 @@ damaged=$(docker compose exec -T worker2 sh -ec '
 [[ $damaged =~ ^[0-9a-f]{64}$ && $damaged != "$digest" ]]
 SPAREROOM_CORRUPT_OBJECT="$digest" SPAREROOM_THROTTLE_READ=1 node tests/browser.mjs recovery
 profile after_throttled_recovery 0 recovery worker2 worker3
-for _ in {1..100}; do
+for _ in {1..260}; do
     if docker compose exec -T worker2 sh -c '
         test "$(sha256sum "$1" | cut -d" " -f1)" = "$2" &&
         test -d /storage/quarantine &&

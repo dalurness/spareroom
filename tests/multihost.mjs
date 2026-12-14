@@ -106,6 +106,23 @@ function network() {
   for (const i of initial) compose(i,['up','-d','--no-build']);
 }
 
+async function waitForNode(i) {
+  const url=origin(i)+'/healthz';
+  const deadline=Date.now()+30000;
+  let detail='not ready';
+  do {
+    try {
+      const response=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(1500)});
+      if (response.ok && (await response.text()).trim()==='ok') return;
+      detail='HTTP '+response.status();
+    } catch (error) {
+      detail=error.cause?.code??error.message;
+    }
+    await delay(300);
+  } while (Date.now()<deadline);
+  throw Error('Node did not start at '+url+': '+detail);
+}
+
 const credentials = hosts.map(()=>randomBytes(32).toString('hex'));
 let browser;
 async function login(i, owner, setup=false, readOnly=false) {
@@ -330,6 +347,9 @@ try {
   chmodSync(resolve(vaultDirectory,'vault.srvault.json'),0o644);
   for (const i of [1,2,3]) compose(i,['restart','-t','1','node']);
   compose(0,['start','node']);
+  // Docker start can return while the application is still reopening its
+  // inventory. Wait for the real dashboard listener, not a fixed sleep.
+  await waitForNode(0);
   const after=await login(0,0);
   await after.locator('#workers').filter({hasText:'Retired'}).waitFor();
   // A startup attempt can legitimately pause while peers reconnect. Wait
