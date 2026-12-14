@@ -1,5 +1,7 @@
 # Signed recovery catalog prototype
 
+The running group retains the signed founding record in each snapshot. [Login revisions](recovery-login-v1.md#running-application) form a separate quorum-certified chain above it. The local catalog preserves the original authority signature.
+
 The gateway projects trusted account state by stable account ID and canonical
 login. A login is 1–32 ASCII characters, starts with a lowercase letter, and
 contains only lowercase letters, digits and hyphens. Active records carry a

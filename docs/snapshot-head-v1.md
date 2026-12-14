@@ -1,5 +1,7 @@
 # Signed snapshot head v1
 
+The [multi-host runtime](multi-host.md#protocol-and-compatibility) preserves these bytes when hosts are added, moved or retired. Login changes and replica releases are separate decisions. Neither operation modifies signed history.
+
 A device signs the first 169 bytes with Ed25519. The complete 233-byte record, including the signature, is identified by its SHA-256 digest. All ranges are half open. Integers are unsigned big endian.
 
 | Bytes | Value |

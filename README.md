@@ -4,7 +4,9 @@ SpareRoom backs up a read-only folder to encrypted storage on friends' servers. 
 
 **[Set up a multi-host group](docs/multi-host.md)** with [one container per machine](compose.host.yaml). Use 3–32 hosts across at least three independent zones, reachable on a private network. Enrollment requires signed invitations and fingerprint checks. The first three distinct zones supply Raft voters. New snapshots need a voting majority. Existing certified backups can be read without the source or a leader if the objects survive.
 
-**Early release for disposable data.** Keep independent backups. Each host has one owner and one device. The roster is fixed after enrollment. Member replacement, live credential rotation, space reclamation and independent security review remain open.
+**[Manage an existing group](docs/operations.md)** to add a host, move an intact device to new hardware, renew its TLS certificate, change a passphrase, drain contributed storage or retire a non-voter. Membership updates use signed roster files and a restart. The three voter identities stay fixed.
+
+**Early release for disposable data.** Keep independent backups. Each host has one owner and one device. Lost voter state cannot be replaced. Snapshot expiration, migration after key compromise and independent security review remain open.
 
 ## Try it on one machine
 
@@ -63,7 +65,7 @@ tests/node_modules/.bin/playwright-core install --with-deps chromium
 bash tests/container.sh
 ```
 
-For the [five-host drill](tests/multihost.mjs), use the same browser dependencies, Docker and free loopback ports 18400–18404, 18500–18504 and 18600–18604. Five independent Compose projects communicate through a TCP forwarder on separate bridges. The test creates disposable data and removes the test containers and volumes.
+For the [five-host drill](tests/multihost.mjs), use the same browser dependencies, Docker and free loopback ports 18400–18404, 18500–18504 and 18600–18604. The drill enrolls four hosts, adds a fifth, exercises signed changes and tests recovery under failure. Independent Compose projects communicate through a TCP forwarder on separate bridges. The test creates disposable data and removes the test containers and volumes.
 
 ```sh
 docker build -t spareroom:host .
@@ -74,4 +76,4 @@ See [local formats and limitations](docs/local-cluster.md), the [design](DESIGN.
 
 ## License
 
-[MIT](LICENSE). The self-hosted Argon2id and streaming SHA-256 modules are from hash-wasm 4.12.0. See its [license](web/assets/vendor/hash-wasm.LICENSE) and [notices](web/assets/vendor/NOTICES).
+[MIT](LICENSE). The [separate recovery bundle prototype](docs/recovery-bundle-v1.md) uses the npm version in the web lockfile. The self-hosted Argon2id and streaming SHA-256 modules are from hash-wasm 4.12.0. See its [license](web/assets/vendor/hash-wasm.LICENSE) and [notices](web/assets/vendor/NOTICES).

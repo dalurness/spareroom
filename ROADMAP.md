@@ -1,8 +1,8 @@
 # SpareRoom implementation roadmap
 
-[Design and acceptance criteria](DESIGN.md) · Status: runnable fixed-membership multi-host deployment
+[Design and acceptance criteria](DESIGN.md) · Status: multi-host deployment with signed changes and three fixed voters
 
-Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placement.rs) and [receiver checks](src/tests.rs). The simulator assumes verified writes and uses synthetic byte counts. It prefers diverse owners and uses capacity-weighted rendezvous ranking with a synthetic cluster ID and stable quota and disk limits. Cluster-wide receipt reconciliation and safe release remain open.
+Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placement.rs) and [receiver checks](src/tests.rs). The simulator assumes verified writes and uses synthetic byte counts. It prefers diverse owners and uses capacity-weighted rendezvous ranking with a synthetic cluster ID and stable quota and disk limits. Cluster-wide receipt reconciliation, general rebalancing and retention remain open. Explicit drains use a narrower release policy described in [group operations](docs/operations.md).
 
 ## Local pilot evidence
 
@@ -17,7 +17,10 @@ These tests cover one owner in a single physical zone.
 
 The [five-host drill](tests/multihost.mjs) uses separate Compose networks and persistent volumes on one Docker machine. It exercises the same [host image and enrollment commands](docs/multi-host.md) used across machines. The TCP forwarder has no TLS keys.
 
-- [x] Enroll five hosts and reject incorrect fingerprints, revoked invitations and a modified roster.
+- [x] Bootstrap four hosts, add a fifth under quorum, change its TLS identity and endpoint, reject incorrect fingerprints, revoked invitations, roster tampering and rollback. Refuse retirement of a voter.
+- [x] Replace the account login key and passphrase while retaining the original snapshot wrapping key. Restore from a remote gateway and reject the previous passphrase and session.
+- [x] Drain published replicas on a zero-quota non-voter to two distinct eligible voters. Recheck signed replacements, commit generation-specific releases and prevent replay across worker restart. Retire the drained host, verify prior history and publish a new snapshot.
+- [ ] Recover from permanent voter loss, migrate compromised wrapping keys, pair multiple devices under one owner and distribute membership changes automatically.
 - [x] Back up three independent accounts. Deny a known object ID from another account. Keep the read-only listener separate from setup, private cookies and local backup controls.
 - [x] Stop two voters including the original source, recover a file through a surviving gateway and block a new publication despite two eligible storage zones. Restart the voters, elect a leader and complete the pending snapshot.
 - [x] Delete the disposable source files, private state and worker volume. Take another voter offline, restore a small file and a multi-chunk file byte for byte in a fresh browser and verify two surviving copies of every chunk.
@@ -36,7 +39,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 
 - [x] Verify [prototype container startup and persistent state](tests/container.sh) on Linux CI.
 - [ ] Test nested read-only sources and host mount loss before enabling publication.
-- [ ] Build the single-image deployment with read-only sources, contributed storage and persistent state. Detect missing mounts.
+- [x] Run one image per host with read-only sources, contributed storage and persistent state. [Mount checks](web/src/bin/preflight.rs) reject missing, nested, overlapping and incorrectly mounted paths.
 - [x] Implement and test local immutable ciphertext storage: bounded streaming, size and SHA-256 verification, atomic publication without replacement, and integrity checks after reopening.
 - [x] Define and test a versioned Ed25519 worker receipt with independent verification fixtures.
 - [x] Persist local pending transfers and signed receipts, and verify idempotent replay across restart.
@@ -56,7 +59,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Verify bounded Laravel challenge, proof, session and logout routes against a synthetic signed catalog.
 - [x] Connect same-origin browser challenge and proof calls without transmitting a passphrase or key.
 - [x] Verify local [Argon2id recovery bundle unlock](docs/recovery-bundle-v1.md) and separate non-extractable browser keys.
-- [ ] Replicate account recovery records. Implement the gateway warning, challenge authentication, session expiry and account isolation.
+- [x] Replicate signed account records and login revisions. Exercise the gateway warning, challenge authentication, [session expiry](web/src/recovery_flow.rs) and account isolation.
 - [x] Fetch bounded, digest-verified objects over authenticated peer sessions given an exact trusted read grant.
 - [x] Resolve recovery read grants against a published head inventory, a scoped session, and current signed worker receipts.
 - [ ] Browse encrypted metadata without content reads. Stream and verify only the selected file, including retry on corruption.
@@ -65,7 +68,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 ## 3. Repair and rebalance
 
 - [ ] Implement peer loss detection, additive repair, periodic scrubbing and reconciliation without owner keys.
-- [ ] Support quota changes, draining, zone changes and bounded bandwidth. Report blocked migrations.
+- [ ] Extend explicit non-voter drains to quota-driven rebalancing, zone changes, voter migration and bounded bandwidth. Report blocked migrations in the dashboard.
 - [ ] Gate releases on committed placement decisions. Exercise partitions, lost voting majority, stale releases, interrupted writes and returning peers.
 
 ## 4. Operate the cluster

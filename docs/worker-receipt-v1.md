@@ -1,5 +1,7 @@
 # Worker receipt v1
 
+Receipt encoding stays unchanged in the [version 2 worker journal](worker-transfer-journal.md#generation-fences-in-schema-2). The multi-host release decision binds the complete outgoing claim and both surviving signed receipts.
+
 A receipt attests that a specific enrolled worker published a verified ciphertext envelope. Sign with the worker device's Ed25519 signing key. The receiver of a receipt obtains the expected cluster ID, worker ID, and public key from trusted enrollment state. Never trust a key carried by an upload response.
 
 ## Canonical encoding

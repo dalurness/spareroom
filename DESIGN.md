@@ -1,6 +1,6 @@
 # SpareRoom — encrypted off-site backups with friends
 
-**Opensource Cluster · DESIGN.md · Draft 0.1 · 14 December 2026 · Fixed-membership multi-host build**
+**Opensource Cluster · DESIGN.md · Draft 0.1 · 14 December 2026 · Multi-host build with signed roster changes**
 
 A group of friends contributes disk space on home servers. Each member chooses what to protect by mounting directories. Each server stores encrypted pieces for other members. A member who loses every device should be able to borrow a computer, call a friend for their domain, and recover a file in a browser using a simple username and one remembered passphrase.
 
@@ -8,7 +8,7 @@ A group of friends contributes disk space on home servers. Each member chooses w
 
 **Implementation boundary, 14 December 2026.** The [running local cluster](docs/local-cluster.md) provisions one owner, one source, three fixed workers and a gateway on a single Docker host. It uses real disk writes, signed receipts, mutual TLS, a sealed account bundle and client-side selective restore. It keeps two chunk copies and targets three metadata copies. All local containers share a failure domain, so they provide zero independent off-site zones. Each role mounts only its required paths. Explicit initialization prepares the private roster and a one-time local setup code. The warning precedes the credential form. A missing or empty source blocks capture while leaving existing recovery available. Worker repair is additive and never authorizes a release. The remaining sections describe the target distributed contract.
 
-The [multi-host deployment](docs/multi-host.md) runs one container per machine with one account and one device. A signed offline roster fixes endpoints, identities, zones and TLS pins. The first three distinct zones vote. A three-voter Raft group serializes source-signed snapshot decisions. Recovery verifies two voter signatures on each index without contacting a leader. A separate opt-in listener handles read-only browser access. Post-bootstrap membership changes, online account pairing, quorum replacement and destructive releases remain design targets.
+The [multi-host deployment](docs/multi-host.md) runs one container per machine with one account and one device. A signed founding roster fixes the initial identities and zones. A sequence of certified edits admits new non-voters, moves existing devices to new TLS pins and endpoints and retires non-voters while retaining their history. The first three distinct zones vote. A three-voter Raft group serializes source-signed snapshot decisions. Recovery verifies two voter signatures on each index without contacting a leader. A separate opt-in listener handles read-only browser access. [Group operations](docs/operations.md) cover signed roster rollout, planned hardware moves using intact state, browser login-key rotation and explicit drains. Multiple devices per account, online pairing, lost voter replacement, compromise migration and snapshot expiration remain design targets.
 
 ## 1. Contract with the user
 
@@ -106,6 +106,8 @@ A device has one active physical zone. Treat a zone change as a placement event 
 
 ### Invitation-only membership
 
+The current interface uses private CLI files for invitations and claims. After bootstrap the founder requests quorum approval for issue, cancellation, claim acceptance and the roster edit. A signed update must be applied on remaining hosts and services restarted. The voter set stays fixed. Login and device creation are paired for one host per account. The following browser enrollment flow is the target for future releases.
+
 There is no open registration, including on the private network. Only an explicit local initialization on a fresh node can create a new cluster and its founding administrator. Missing state never triggers initialization or a public first-user setup page. Rejoining an existing cluster requires enrollment.
 
 1. **Invite.** From private administration, an administrator or a member explicitly granted invite permission creates a revocable invitation for one ordinary account. Record issuer, cluster, expiry (24 hours by default), status and a digest of a cryptographically random 32-byte secret. Show the secret once as a link or pasteable code. Never log it or replicate it in plaintext. The invite conveys no administrative, voting or invitation rights.
@@ -179,6 +181,8 @@ Example: split 60 GB into three illustrative 20 GB groups. Alex holds A+C, Jake 
 
 **Safe release.** Serialize releases per object. Require current verified receipts from at least two distinct eligible remaining zones, a current placement revision and a majority-committed decision. Remove the outgoing receipt from the counted set before authorizing deletion. Bind the release to its exact allocation generation. Never count a pending release as a survivor or reuse its generation. Revalidate before execution and reject stale, replayed or conflicting instructions. If uncertain, retain the bytes. A voluntary drain may skip the stability delay after verified migration, never the safety checks.
 
+**Implemented release policy.** A zero-quota non-voter can explicitly drain published replicas. The original three voters cannot release their copies. Two eligible voters must verify surviving copies in distinct zones. Each attesting voter checks the exact generation, signed receipts and roster revision. The draining worker rechecks both copies after commit, fences the outgoing generation in [journal schema 2](docs/worker-transfer-journal.md) and syncs the directory after removal. This leaves general retention, voter migration and automatic rebalancing for later releases.
+
 **Retention is separate.** Keep all snapshots during the pilot and warn before exhaustion. Before general use, support a configurable retention window, preview and grace period. Retiring a snapshot requires owner authorization and a committed tombstone. Reclaim a chunk only after verifying no retained or in-flight snapshot references it. Ordinary upload credentials cannot authorize history deletion. Do not promise protection against colluding hosts or physical disk destruction.
 
 ## 7. Browser-only recovery and trust
@@ -192,7 +196,7 @@ Design the login so an honest gateway never receives the passphrase. Recommended
 - The public recovery lookup creates offline guessing risk. Require a strong memorable passphrase, benchmark memory cost on modest browsers, rate-limit attempts and minimize account enumeration. A leaked bundle remains guessable despite online limits. Evaluate OPAQUE separately if it preserves recovery after loss of the authentication host.
 - Give source agents only device-scoped secrets and the account public wrapping key. Wrap each snapshot's data keys for the account. A locked browser must not stop scheduled backups. Keep signing, encryption and peer transport keys separate.
 - Cache signed recovery records on multiple gateways. On login compare reachable signed versions and use the newest consistent view. If a majority is unavailable, allow read-only recovery with a stale-state warning. Conflicting signed heads require explicit resolution. An isolated gateway cannot guarantee immediate revocation or prove freshness to a brand-new browser. Never allow a known revoked key.
-- Changing a passphrase rewraps the bundle. Old offline copies cannot be recalled. Suspected key compromise requires rotation and a migration plan. Forgotten credentials with no optional recovery code mean permanent loss. Friends cannot reset encryption.
+- Changing a passphrase on a multi-host source [rotates the login key](docs/recovery-login-v1.md#running-application) and rewraps the retained snapshot key. Old offline copies cannot be recalled. Suspected key compromise requires rotation and a migration plan. Forgotten credentials with no optional recovery code mean permanent loss. Friends cannot reset encryption.
 - Use HTTPS, self-hosted assets, restrictive content security policy, short idle expiry, scoped sessions and no persistent plaintext keys. Clear application state on logout. Warn that downloads remain on a borrowed computer. No native app is required.
 
 **Release gate.** Review identity bootstrap, challenge binding, recovery bundle format, nonce handling, key rotation and stale-record risks independently before using real vaults. Use synthetic fixtures until then. Password-only recovery is conditional on a trusted browser and gateway, surviving recovery records, and reachable copies of all requested objects.

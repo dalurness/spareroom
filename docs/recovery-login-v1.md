@@ -1,6 +1,6 @@
 # Local recovery proof v1
 
-The [local cluster](local-cluster.md) integrates the protocol below with browser unlock, consent, scoped reads and logout on loopback. The public HTTPS router remains a separate, incomplete adapter.
+The [local cluster](local-cluster.md) integrates the protocol below with browser unlock, consent, scoped reads and logout on loopback. The [multi-host deployment](multi-host.md) uses the same proof with a dedicated optional recovery listener behind an HTTPS proxy.
 
 The gateway challenges a browser that has unlocked its recovery signing key locally. The server-side component never needs a password or account private key. This is proof of possession only, not a public login endpoint or a completed password-recovery implementation.
 
@@ -9,8 +9,6 @@ Pure Ed25519 signs 162 bytes: ASCII `SpareRoomReadAuth` (17), version `1` (1), c
 Challenges expire in 60 seconds and only allow one same-flow proof attempt. Requests from another flow cannot consume them. Browser read authorization lasts at most ten minutes and is tied to the gateway and active recovery-key revision. Revocation or rotation must invalidate an existing authorization as soon as it is known by that gateway. Times before issuance are rejected; deployment must supply a trusted clock for lifetimes. Neither an invitation nor an enrolled peer certificate substitutes for this account proof.
 
 The [browser proof helper](../web/assets/recovery-proof.mjs) checks the exact fields, protocol and expiry against the established flow, signs a private copy with WebCrypto, and returns only the nonce and signature. It never submits the proof itself.
-
-Before exposing a login endpoint, integrate the verified account lookup and sealed recovery bundle, the pinned browser flow and proof submission, session cookies and CSRF controls, rate limiting, safe error responses, and explicit stale-state and untrusted-gateway warnings. This component assumes a trusted source for current account state; it cannot detect revocations hidden by isolation.
 
 ## Gateway state machine
 
@@ -32,21 +30,13 @@ local signed account key again; known revocation or rotation ends the session.
 The account comes from the session, not request parameters. The prototype
 never reports that the catalog is fresh.
 
-Before adding public routes, bind this state machine to a dedicated HTTPS
-recovery origin separate from the admin interface. Use host-only Secure,
-HttpOnly, SameSite=Strict cookies without a Domain attribute, no-store caching, an
-exact trusted Origin check on state-changing requests, bounded request bodies,
-and per-client ingress rate limiting in addition to the global budget.
-Present the origin and warning before showing any credential field, and make
-unverified freshness visible before any restore. Browser unlock, HTTPS route
-wiring, and independent review remain release gates.
+## Running application
 
-The opt-in Laravel warning router is ready to mount on a dedicated recovery
-app. It shows the configured HTTPS origin, rejects mismatched Host and Origin
-headers before setting the consent cookie, and returns no credential fields.
-The proxy must terminate HTTPS, preserve the external Host and prevent direct
-access to the private upstream. The default SpareRoom prototype does not mount
-these routes. The browser unlock and proof/read HTTP routes remain disabled.
+The dashboard and optional recovery listener use separate cookie names and session maps. Both use POST `/api` with a bounded JSON body and exact Host, Origin and content type checks. Cookies are Secure, HttpOnly, host-only and SameSite Strict. The recovery listener allows only consent, challenge start, proof completion, status, index, object and logout. The private multi-host dashboard also permits an authenticated local owner to rotate credentials. The [proxy setup](multi-host.md#optional-separate-recovery-listener) requires per-client limits. Offline guesses against leaked bundles and untrusted gateways remain risks.
+
+The browser opens the [deployed P-256 bundle](local-cluster.md#browser) locally with the current passphrase, retains its snapshot wrapping key and creates a new Ed25519 login key. It seals both private keys under the new phrase with fresh salt and IV. The old Ed25519 key signs the UTF-8 concatenation `SpareRoomRotate1:`, cluster and account in lowercase hex without a separator, `:`, decimal next revision, `:`, new public key hex, `:` and new bundle hex. The server checks this proof and the current account session before proposing the change. The browser submits no passphrase or plaintext private key.
+
+The sequence begins at revision 1 in the signed account record. Each subsequent revision is linked to the previous decision hash, certified by at least two voters and cached separately from snapshot pages. A gateway checks the local chain on every authorization and pulls newer certified changes during login. It refuses a superseded key if it learns of a newer committed record but cannot validate its certificate. An isolated stale gateway may continue accepting the previous credential. Old bundles cannot be recalled. This procedure cannot repair a compromised file-decryption key.
 
 ## Opt-in prototype HTTP contract
 
@@ -65,10 +55,7 @@ proof requests take only bounded JSON (`Content-Type: application/json`,
 | `/recover/logout` | Existing cookies, if any | Revokes referenced sessions and expires both cookies. |
 
 Denied, missing and revoked accounts share a generic denial; a valid
-challenge response still reveals that an account exists. Before release,
-add per-client ingress rate limiting, a reviewed account-discovery mitigation,
-browser bundle unlock, runtime enrollment/replication and authenticated object
-routes. Use only synthetic bundles before these gates are met.
+challenge response still reveals that an account exists. This standalone adapter still needs per-client ingress rate limiting, a reviewed account-discovery mitigation and integration with the runtime object routes. Use only synthetic bundles before these gates are met.
 
 The prototype browser client in `web/assets/recovery-client.mjs` sends only
 the login, proof and logout requests to the pinned HTTPS origin. It rejects

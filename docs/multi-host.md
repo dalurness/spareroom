@@ -2,7 +2,7 @@
 
 Use a fresh group of 3–32 hosts in at least three independent locations. Each runs one Linux container with a read-only source, an encrypted store for other people and a private Docker state volume. Each host has one login and one device. Every participant can recover through a surviving host with access to the required objects.
 
-**Use disposable data and keep independent backups.** This build uses fixed membership. Agree on names, permanent peer endpoints, shared physical zones and voters before sealing. You cannot yet replace a lost host, change the list, migrate a single-machine pilot or rotate credentials in place. Loss of two of the three voting states permanently blocks new snapshots. The recovery path can still read previously certified history. Do not use this for real vaults.
+**Use disposable data and keep independent backups.** Choose the founder, initial voters and physical zones before sealing. Use [group operations](operations.md) for later additions, planned host moves, TLS renewal, login changes, voluntary drains and non-voter retirement. A single-machine pilot cannot migrate in place. Loss of two of the three voting states permanently blocks new snapshots. The recovery path can still read previously certified history. Do not use this for real vaults.
 
 ## Prepare each machine
 
@@ -93,7 +93,7 @@ sr_node approve CAROL_DEVICE_FINGERPRINT < carol.claim
 sr_node seal > friends.roster
 ```
 
-Include every additional participant **before** sealing. The first three distinct zones supply voters, starting with the founder, then members in login order. Approval therefore can confer voting power. The founder installs the signed roster at seal time. Recover the public file with `sr_node export > friends.roster`. Send it privately to the other participants. Each non-founder runs
+Include all initial voters **before** sealing. Hosts added later cannot vote. The first three distinct zones supply voters, starting with the founder, then members in login order. Approval therefore can confer voting power. The founder installs the signed roster at seal time. Recover the public file with `sr_node export > friends.roster`. Send it privately to the other participants. Each non-founder runs
 
 ```sh
 sr_node install < friends.roster
@@ -131,12 +131,26 @@ Use your actual lowercase HTTPS origin without a trailing slash. Reverse proxy t
 - A minority cannot publish. Keep the pending state and bring back the **original** voters. Retry **Back up now** to finish the pending snapshot, then run again to capture subsequent changes. A completed snapshot still depends on surviving readable ciphertext. Metadata targets three copies when available.
 - Repairs copy verified ciphertext without owner credentials, including during a partition. Excess replicas can remain. Lowering a quota limits new writes. There is no automatic drain, cleanup or retention expiration. Monitor free space on the separate state volume too. History and the consensus log grow without compaction.
 - Use `sr_compose stop` and `sr_compose start` to pause and resume. Keep the state volume and storage together. Never clone a voter, delete its journal, rerun initialization to recover, or use `down -v`. Protect local state like the original files. It contains identity keys and local reuse keys.
-- TLS leaf certificates expire after 825 days. There is no automatic renewal. Plan a fresh enrollment and verified independent archive before expiry. Voters and the founder must be trusted to follow the protocol. Raft assumes crash failures and partitions. Malicious voters are outside its threat model.
+- TLS leaf certificates expire after 825 days. There is no automatic renewal. Use [the signed move procedure](operations.md#move-a-host-or-renew-its-tls-certificate) to renew a pin before expiry. Voters and the founder must be trusted to follow the protocol. Raft assumes crash failures and partitions. Malicious voters are outside its threat model.
 
 ## Protocol and compatibility
 
-This deployment has a distinct on-disk roster and network protocol. Never mix it with legacy single-machine volumes. Each connection authenticates both peers against the enrolled CA certificates and exact leaf pins. The request starts with ASCII `SRP2`, the 16-byte cluster ID and a one-byte source slot in the signed roster. It then uses the [length-prefixed frames](local-cluster.md#worker-operations). Only the source for that slot can upload, replay a transfer, request publication votes or publish an index. Pinned members can read published encrypted objects for recovery and repair. Treat account names, object sizes, timing and the membership list as visible to peers.
+This deployment has a distinct on-disk roster and network protocol. Never mix it with legacy single-machine volumes. The original signed roster remains the trust anchor. [Administrative decisions](operations.md#apply-the-roster) extend it in order. Each connection authenticates both peers against the enrolled CA certificates and exact leaf pins. The request starts with ASCII `SRP2`, the 16-byte cluster ID and a one-byte source slot in the signed roster. It then uses the [length-prefixed frames](local-cluster.md#worker-operations). Only the source for that slot can upload, replay a transfer, request publication votes or publish an index. The founder proposes membership changes. Device-specific decisions use the signing key for their own slot. Retired slots remain reserved, with their signing keys retained for historical verification. Pinned members can read published encrypted objects for recovery and repair. Treat account names, object sizes, timing and the membership list as visible to peers.
 
 Allocation identifiers derive from SHA-256 over ASCII `SpareRoomAllocation`, byte 1, the account and device IDs and the ciphertext digest. The transfer uses the first 16 bytes and the generation uses the next eight in big-endian order. The index retains its source signature and adds a map from voter slots to Ed25519 signatures. Each attestation covers ASCII `SpareRoomPublication`, bytes 1 and 1 and the compact JSON decision in [quorum.rs](../web/src/node/quorum.rs). Source proposals use bytes 1 and 0. The decision binds the cluster, source slot, sequence, predecessor, head and hash of the source's signed index message. Each voter stores the log and hard state in SQLite before sending replies. Restart replays committed entries. The browser trusts the gateway to provide the correct public keys and verify the majority certificate.
+
+### Administrative decision streams
+
+Existing snapshot decisions omit `data` and use source slots 0 through 31. Administrative decisions use the same signed framing with a compact JSON string in `data`. Both digest fields contain SHA-256 of the UTF-8 bytes of that string. The original three voters stay fixed. A decision needs two distinct voter signatures. The Raft projection rejects a sibling at a previously committed sequence.
+
+| Stream | Signer | Meaning |
+| --- | --- | --- |
+| 32 | Founder | Ordered, hash-linked roster edits bound to the founding roster fingerprint |
+| 33–64 | Account's source | Ordered [login changes](recovery-login-v1.md#running-application), starting with sequence 1 for revision 2 |
+| 65–96 | Outgoing worker | A [drain release](operations.md#drain-contributed-storage) for one exact allocation and roster revision |
+| 97 | Founder | Issuance of a signed invitation containing a challenge public key |
+| 98 | Founder | Acceptance of one signed device claim or cancellation of that invitation |
+
+The independent release and invitation decisions use the first eight bytes of the transfer ID or challenge public key as an unsigned big-endian sequence, mapping zero to one. A collision blocks a conflicting change. Complete identities and signature checks remain mandatory. The old on-disk roster has no edits. Later versions append signed changes and voter certificates. The roster size limit is 1 MiB. Keep a current copy, including after TLS moves.
 
 See [the five-host drill](../tests/multihost.mjs) and [the roadmap](../ROADMAP.md) for tested behavior and remaining work.

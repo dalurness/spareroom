@@ -1,12 +1,14 @@
 # Prototype browser recovery bundle v1
 
-The application uses the pinned hash-wasm Argon2id implementation and WebCrypto
+The standalone `recovery-bundle.mjs` prototype uses the pinned hash-wasm Argon2id implementation and WebCrypto
 AES-256-GCM. Parameters are the memory-constrained profile in
 [RFC 9106 §4](https://www.rfc-editor.org/rfc/rfc9106.html#section-4):
 Argon2id v1.3, 64 MiB, three passes, four lanes, a 16-byte salt and a
 32-byte output. The frame cannot supply arbitrary KDF costs. The passphrase
 is UTF-8 without normalization; use only synthetic phrases until review.
 Do not treat this prototype as reviewed account authentication.
+
+The [deployed browser account](local-cluster.md#browser) predates this prototype. It uses P-256 for wrapping, a different bundle header and one Argon2id lane. Existing deployments continue using that format, including during [passphrase changes](recovery-login-v1.md#running-application). This X25519 fixture is tested separately. The two formats are incompatible and there is no automatic conversion.
 
 ## Byte layout
 

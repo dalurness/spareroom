@@ -1,5 +1,7 @@
 # Peer download v1
 
+This document describes the standalone SRD1 resolver. The [multi-host runtime](multi-host.md#protocol-and-compatibility) uses SRP2, verifies account-scoped signed inventories and tries eligible replicas including newly repaired copies.
+
 One connection carries one request under the private, pinned TLS 1.3 peer session. There is no public listener. Before invoking this component, the caller must obtain a current read grant for the exact object from trusted cluster state, check its allocation and authorize the requester's access. Knowing a digest or presenting an enrolled certificate by itself permits no object reads. Both endpoints check the expected enrolled certificate on every operation; use socket deadlines.
 
 The request is 45 bytes: ASCII `SRD1`, one-byte kind (1 chunk, 2 metadata), SHA-256 digest (32 bytes) and the exact object length (unsigned 64-bit big-endian). The worker compares the complete frame with its grant before reading storage. On success it writes byte 1 and exactly the granted number of bytes. Any failure closes the connection without an acknowledgment.
