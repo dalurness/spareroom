@@ -66,7 +66,12 @@ fn contains(parent: &str, child: &str) -> bool {
 
 fn main() -> io::Result<()> {
     let table = fs::read("/proc/self/mountinfo")?;
-    let role = fs::read_to_string("/state/role")?;
+    let bootstrap = std::env::args().nth(1).as_deref() == Some("--bootstrap");
+    let role = if bootstrap {
+        "host".to_owned()
+    } else {
+        fs::read_to_string("/state/role")?
+    };
     let paths: &[&str] = match role.as_str() {
         "host" => &PATHS,
         "source" => &["/backup", "/state"],
@@ -77,7 +82,7 @@ fn main() -> io::Result<()> {
     let table = String::from_utf8_lossy(&table);
     let mounts = validate_for(&table, paths).map_err(io::Error::other)?;
     let option = std::env::args().nth(1);
-    let startup = option.as_deref() == Some("--startup");
+    let startup = bootstrap || option.as_deref() == Some("--startup");
     for &dir in paths {
         let path = Path::new(dir);
         if !fs::symlink_metadata(path)?.is_dir() {

@@ -1,0 +1,312 @@
+// Served only on the private listener. Never store codes or signed transfers in browser storage.
+const $ = id => document.getElementById(id);
+const wizard = !!$('setup');
+let code, state, touch, timer, tab = 'overview';
+const escape = value => String(value).replace(/[&<>"']/g, c =>
+  ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[c]);
+const card = (title, body) => '<section class="card"><h2>' + title + '</h2>' + body + '</section>';
+const note = text => '<p class="muted">' + text + '</p>';
+const field = (name, title, extra = '') => '<label>' + title + '<input required name="' + name + '" ' + extra + '></label>';
+const label = 'maxlength="32" pattern="[a-z]([a-z0-9\\-]{0,30}[a-z0-9])?" title="Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit."';
+const login = field('name', 'Username', label);
+const address = field('address', 'Peer address with port', 'placeholder="nas.example.org:8443"');
+const form = (action, title, contents = '', style = 'primary') =>
+  '<form id="do-' + action + '" data-action="' + action + '" autocomplete="off">' + contents +
+  '<button class="' + style + '">' + title + '</button></form>';
+const transfer = (kind, fingerprint) => '<label>' + kind + ' JSON<textarea name="payload" required spellcheck="false" rows="3" placeholder="Paste here or choose a file below"></textarea></label>' +
+  '<input type="file" aria-label="Import ' + kind + '" accept=".json,application/json">' +
+  (fingerprint ? field('pin', fingerprint + ' fingerprint', 'pattern="[a-f0-9]{64}" maxlength="64" spellcheck="false"') +
+    note('Check all 64 characters with the sender using a separate trusted channel.') : '');
+const fingerprint = (type, value) => '<p>' + type + ' fingerprint</p><code id="' + type.toLowerCase() + '-pin">' + escape(value) + '</code>';
+const bytes = n => n < 1048576 ? n.toLocaleString() + ' B' : n < 1073741824 ?
+  (n / 1048576).toFixed(1) + ' MiB' : (n / 1073741824).toFixed(2) + ' GiB';
+
+async function request(action, data = {}) {
+  const response = await fetch(wizard ? '/setup' : '/api', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({op:'admin', action, code, ...data}), signal: AbortSignal.timeout(120000),
+  });
+  if (response.status === 403) {
+    if (!wizard) location.replace('/');
+    throw Error('Access denied. Check the installation code and dashboard address.');
+  }
+  const result = await response.json();
+  if (!response.ok) throw Error(result.error || 'Request failed.');
+  touch();
+  return result;
+}
+
+function identity() {
+  const {me, root, pin} = state;
+  return card('This host', '<p><strong>' + escape(me.name) + '</strong> · ' + escape(me.address) + '</p>' +
+    note(me.zone ? 'Zone ' + escape(me.zone) : 'Uses its own account zone') +
+    fingerprint('Device', pin) + (root ? fingerprint('Cluster', root) : ''));
+}
+function invitations() {
+  const tickets = state.tickets.map(t =>
+    '<div class="worker"><span>' + escape(t.name) + '<br><small>' +
+    (t.approved ? 'Approved' : 'Expires ' + new Date(t.expires * 1000).toLocaleString()) +
+    '</small></span><button data-revoke="' + escape(t.id) + '">Revoke</button></div>').join('');
+  return card('Invite a member', note('Send each invitation privately. It expires in 24 hours and is shown once. Share the cluster fingerprint separately.') +
+    form('invite', 'Create invitation', login) + tickets) +
+    card('Approve a device', form('approve', 'Approve claim', transfer('Claim', 'Device')));
+}
+function setup() {
+  if (state.phase === 'new') return '<section class="panel"><div class="eyebrow">Host identity</div><h1>Name this host</h1>' +
+    note('Choose a permanent username. Other hosts must be able to reach this peer address.') +
+    form('init', 'Create host keys', login + address +
+      '<label>Shared zone (optional)<input name="zone" ' + label + '></label>' +
+      note('Hosts in the same building should use the same zone. Leave blank for a separate site.')) + '</section>';
+  let main = '';
+  switch (state.phase) {
+    case 'ready':
+      main = card('Start a new cluster', note('Only one host creates the cluster. It will issue invitations and manage membership.') +
+        form('found', 'Create cluster')) +
+        card('Join a cluster', form('claim', 'Create signed claim', transfer('Invitation', 'Cluster')));
+      break;
+    case 'claimed':
+      main = card('Join with the signed roster', note('Send your claim to the founder. Verify your device fingerprint separately. After approval, import the signed roster here.') +
+        form('install', 'Install roster', transfer('Roster'))) +
+        card('Replace a lost claim', note('Use the same cluster and an unexpired invitation.') +
+          form('claim', 'Create claim again', transfer('Invitation', 'Cluster'), ''));
+      break;
+    case 'founder':
+      main = invitations() + card('Choose three voters', note('Select three reliable hosts in separate zones. Two must agree to publish changes. This choice is permanent for this cluster.') +
+        form('seal', 'Seal initial roster', state.members.map(m =>
+          '<label class="choice"><input type="checkbox" name="voters" value="' + escape(m.name) + '">' +
+          escape(m.name) + ' · ' + escape(m.zone || 'own zone') + '</label>').join('')));
+      break;
+    case 'active':
+      main = card('Ready to start', note('Give the signed roster to every approved host. Start all voters before creating accounts. Enter this same installation code again at account creation.') +
+        form('export', 'Get signed roster', '', '') + form('activate', 'Start host'));
+  }
+  return title('Host setup') + '<div class="columns"><div class="stack">' + main + '</div>' + identity() + '</div>';
+}
+function title(heading) {
+  return '<div class="heading"><div><div class="eyebrow">' + escape(state.me.name) +
+    (state.founder ? ' · Founder' : '') + '</div><h1>' + heading +
+    '</h1></div><button data-refresh>Refresh</button></div>';
+}
+function overview() {
+  const {members, workers, voters, retired, local} = state;
+  const online = voters.filter(i => workers[i]).length;
+  const nodes = members.map((m, i) => {
+    const w = workers[i];
+    const status = retired.includes(i) ? 'Retired' : w ? 'Online' : 'Unavailable';
+    return '<div class="host-row"><div><strong>' + escape(m.name) + (i === local ? ' · you' : '') +
+      '</strong><small>' + escape(m.address) + ' · ' + escape(m.zone || 'own zone') +
+      '</small></div><span>' + (voters.includes(i) ? 'Voter' : 'Member') +
+      '</span><span>' + status + '</span><div>' + (w ? '<small>' + bytes(w.occupied + w.temporary) + ' / ' + bytes(w.quota) +
+        '</small><progress aria-label="Storage used" max="' + Math.max(w.quota, 1) + '" value="' + (w.occupied + w.temporary) + '"></progress>' : '—') + '</div></div>';
+  }).join('');
+  const versions = $('versions').cloneNode(true);
+  versions.id = 'check-version';
+  versions.name = 'sequence';
+  for (const option of versions.options) option.defaultSelected = option.value === $('versions').value;
+  return '<div class="stack">' + card('Cluster hosts', '<p class="badge">' + online + ' of 3 voters reachable</p>' +
+    note('Two voters must agree to commit a change. Reachability alone cannot confirm agreement. Verify that zones correspond to separate sites.') + nodes) +
+    card('Check snapshot copies', note('Verify signed receipts for up to 16 encrypted objects at a time. Offline hosts may have further copies.') +
+      (versions.options.length ? form('coverage', 'Check copies', versions.outerHTML) : 'No published snapshots yet.') +
+      '<div id="coverage" aria-live="polite"></div>') + '</div>';
+}
+function membership() {
+  const {members, voters, retired, founder, pending} = state;
+  const candidates = members.filter((_, i) => i && !voters.includes(i) && !retired.includes(i));
+  return '<div class="columns"><div class="stack">' +
+    card('Signed roster', note('The running host uses revision ' + state.loaded + '. The saved roster is revision ' + state.revision + '.') +
+      (founder ? note('Give new hosts the signed file. Send it to existing hosts before reloading here. Updated hosts restart and sign users out.') +
+        form('send', 'Send to existing hosts') : '') + form('export', 'Get signed roster', '', '') +
+      (state.revision !== state.loaded ? form('activate', 'Reload this host') : '') +
+      '<details><summary>Import a signed update</summary>' + form('update', 'Save roster', transfer('Roster')) + '</details>') +
+    (founder ? (pending ? card('Unfinished roster change', form('retry', 'Retry change')) : invitations() +
+      card('Approve a relocation', form('move', 'Approve move', transfer('Move', 'Move'))) +
+      (candidates.length ? card('Retire a member', note('Drain storage and verify restores first. Retirement blocks peer access once updates reach each host. It does not erase copies.') +
+        form('retire', 'Retire member', '<label>Member <select name="name">' + candidates.map(m =>
+          '<option>' + escape(m.name) + '</option>').join('') + '</select></label>' + field('confirm', 'Type the member name to confirm'), 'danger')) : '')) : '') +
+    '</div><aside>' + identity() + card('Move this host', note('Stage a new address and TLS certificate. Give the signed request and fingerprint to the founder. Keep the old endpoint reachable during the change.') +
+      form('prepare', 'Prepare move', address, '')) + '</aside></div>';
+}
+function storage() {
+  const {me, interval, maximum, quota, custom, local, voters, drain} = state;
+  return '<div class="columns"><div class="stack">' + card('Storage and backups',
+    note('This host can offer up to ' + bytes(maximum) + ' under its Docker configuration. A lower quota limits new writes. Existing data stays in place.') +
+    form('save', 'Save settings', field('quota', 'Storage quota in bytes', 'type="number" min="0" max="' + maximum + '" value="' + quota + '"') +
+      field('interval', 'Backup interval in seconds', 'type="number" min="0" max="31536000" value="' + interval + '"') +
+      note('Use 60 seconds to one year, or 0 for startup and manual backups only.')) +
+    (custom ? form('defaults', 'Use Docker defaults', '', '') : '')) +
+    (voters.includes(local) ? card('Protected voter', note('Voters keep replacement copies and cannot drain or retire.')) :
+      card('Drain storage', note('Set quota to zero first. A drain can remove local allocations only after verifying replacement copies on two eligible voters and committing each release. Unverified data stays here.') +
+        form('preview', 'Preview drain', '', '') +
+        (quota === 0 ? form('drain', 'Drain this host', field('confirm', 'Type ' + escape(me.name) + ' to confirm'), 'danger') : '') +
+        (drain ? '<p id="drain-result">' + escape(drain) + '</p>' + note('Refresh for the latest result.') : ''))) +
+    '</div>' + identity() + '</div>';
+}
+
+function render() {
+  const nav = ['overview','membership','storage'].map(name =>
+    '<button data-tab="' + name + '" aria-pressed="' + (tab === name) + '">' +
+    name[0].toUpperCase() + name.slice(1) + '</button>').join('');
+  $('admin').innerHTML = '<div id="notice" role="status"></div><div id="transfer" hidden></div>' +
+    (wizard ? setup() : title('Manage cluster') + '<nav aria-label="Cluster administration">' + nav + '</nav>' +
+      (state.loaded !== state.revision ? '<p class="badge">New roster saved. Open Membership to distribute and reload it.</p>' : '') +
+      ({overview, membership, storage})[tab]());
+}
+function output(action, result) {
+  const kind = ({invite:'Invitation', claim:'Claim', prepare:'Move'})[action] || 'Roster';
+  const box = $('transfer');
+  box.hidden = false;
+  box.className = 'card';
+  box.innerHTML = '<div class="tools"><h2>' + kind + '</h2><button data-dismiss>Dismiss</button></div>' +
+    (action === 'invite' ? note('Save this invitation before continuing. Anyone with a copy can claim it.') : '') +
+    (result.pin ? fingerprint('Move', result.pin) : '') +
+    '<textarea readonly id="transfer-text" aria-label="Signed transfer" rows="4"></textarea>' +
+    '<div class="actions"><button data-copy>Copy</button><button data-download>Download JSON</button></div>';
+  $('transfer-text').value = result.output;
+  box.querySelector('[data-download]').onclick = () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([result.output], {type:'application/json'}));
+    a.download = 'spareroom-' + kind.toLowerCase() + '.json';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+  };
+  box.querySelector('[data-copy]').onclick = async e => {
+    const button = e.currentTarget;
+    try {
+      await navigator.clipboard.writeText(result.output);
+      button.textContent = 'Copied';
+    } catch { $('transfer-text').select(); }
+  };
+  box.querySelector('[data-dismiss]').onclick = () => { box.replaceChildren(); box.hidden = true; };
+  box.scrollIntoView({block:'start'});
+}
+async function check(offset) {
+  const sequence = Number($('check-version').value);
+  const {objects, total} = await request('coverage', {sequence, offset});
+  const end = offset + objects.length;
+  $('coverage').innerHTML = note('Snapshot #' + sequence + ' · Objects ' + (offset + 1) + '–' + end + ' of ' + total) +
+    objects.map(o => '<div class="worker"><code title="' + escape(o.id) + '">' + escape(o.id.slice(0, 12)) +
+      '…</code> ' + bytes(o.bytes) + '<span>' + escape(o.copies.join(', ') || 'No verified copies') +
+      '</span><strong>' + o.zones + ' zones</strong></div>').join('') +
+    (end < total ? '<button data-next="' + end + '">Check next objects</button>' : '');
+}
+async function restart() {
+  $('admin').innerHTML = '<section class="panel"><h1>Starting host…</h1><p>Sign in again when the dashboard opens.</p></section>';
+  await new Promise(resolve => setTimeout(resolve, 1800));
+  for (let i = 0; i < 30; i++) {
+    try {
+      const response = await fetch('/healthz', {cache:'no-store', signal:AbortSignal.timeout(2000)});
+      if ((await response.text()).trim() === 'ok') return location.replace('/');
+    } catch { /* The listener is restarting. */ }
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+  throw Error('Host has not restarted yet. Check its Docker logs and reload the page.');
+}
+async function perform(fn) {
+  if ($('admin').inert) return;
+  $('admin').inert = true;
+  $('admin').setAttribute('aria-busy', 'true');
+  $('message').textContent = '';
+  try { await fn(); }
+  catch (e) {
+    $('message').textContent = e.message;
+    $('message').scrollIntoView({block:'center'});
+  } finally {
+    $('admin').inert = false;
+    $('admin').removeAttribute('aria-busy');
+  }
+}
+async function refresh() {
+  state = await request('info');
+  render();
+}
+async function apply(action, data) {
+  if (action === 'unlock') {
+    code = data.code;
+    await refresh();
+    $('logout').hidden = false;
+    return;
+  }
+  if (action === 'coverage') return check(0);
+  if (action === 'seal') {
+    if (data.voters.length !== 3) throw Error('Choose exactly three voters.');
+    const zones = state.members.filter(m => data.voters.includes(m.name)).map(m => m.zone || '@' + m.name);
+    if (new Set(zones).size !== 3) throw Error('Choose voters in three distinct zones.');
+  }
+  if (action === 'save') {
+    data.quota = Number(data.quota);
+    data.interval = Number(data.interval);
+    if (!Number.isSafeInteger(data.quota)) throw Error('Enter a whole number of bytes.');
+    if (data.interval && data.interval < 60) throw Error('Choose 0 or at least 60 seconds.');
+  }
+  const result = action === 'defaults' ? await request('save', {defaults:true}) : await request(action, data);
+  if (action === 'activate') return restart();
+  if (result.output) output(action, result);
+  if (action === 'send') {
+    $('notice').textContent = result.failed.length ? 'Give the roster manually or retry for ' + result.failed.join(', ') :
+      'Existing hosts accepted the roster. Reload this host if its revision changed.';
+  } else {
+    // Preserve one-time outputs even if the subsequent status request fails.
+    const transfer = $('transfer');
+    await refresh();
+    if (result.output) $('transfer').replaceWith(transfer);
+    else $('notice').textContent = ({save:'Settings saved.', defaults:'Docker defaults restored.',
+      approve:'Device approved.', revoke:'Invitation revoked.', update:'Roster saved.',
+      preview:'Preview started.', drain:'Drain started.'})[action] || '';
+  }
+  window.scrollTo(0,0);
+}
+$('admin').onsubmit = event => {
+  event.preventDefault();
+  const action = event.target.dataset.action;
+  const fields = new FormData(event.target);
+  const data = Object.fromEntries(fields);
+  if (action === 'seal') data.voters = fields.getAll('voters');
+  perform(() => apply(action, data));
+};
+$('admin').onchange = event => {
+  const input = event.target;
+  if (input.id === 'check-version') $('coverage').replaceChildren();
+  if (input.type !== 'file' || !input.files.length) return;
+  perform(async () => {
+    const file = input.files[0];
+    if (file.size > 1048576) throw Error('Signed files must be at most 1 MiB.');
+    input.form.elements.payload.value = await file.text();
+  });
+};
+$('admin').onclick = e => {
+  const data = e.target.dataset;
+  if (data.tab) { tab = data.tab; render(); }
+  if (data.next) perform(() => check(Number(data.next)));
+  if (data.revoke) perform(() => apply('revoke', {pin:data.revoke}));
+  if ('refresh' in data) perform(refresh);
+};
+if (wizard) {
+  touch = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => location.reload(), 600000);
+  };
+  $('origin').textContent = location.origin;
+  $('logout').onclick = () => location.reload();
+  window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
+  $('continue').onclick = () => {
+    $('gate').hidden = true;
+    $('admin').innerHTML = '<section class="panel"><div class="eyebrow">Private setup</div><h1>Unlock installation</h1>' +
+      note('Use the unique code you set for this host in Docker.') +
+      form('unlock', 'Continue', field('code', 'Installation code', 'type="password" minlength="24" maxlength="128"')) + '</section>';
+    $('admin').querySelector('input').focus();
+  };
+}
+export function mount(expire, refreshBackups) {
+  touch = expire;
+  $('manage').hidden = false;
+  $('manage').onclick = () => {
+    if ($('admin').inert) return;
+    const open = $('admin').hidden;
+    $('workspace').hidden = open;
+    $('admin').hidden = !open;
+    $('manage').textContent = open ? 'My backups' : 'Manage';
+    $('admin').replaceChildren();
+    if (open) perform(refresh);
+    else refreshBackups();
+  };
+}

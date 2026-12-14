@@ -1,5 +1,6 @@
 //! Each source gets its own history and account scope. All sources on a
 //! physical host share one pinned transport, storage gate and Raft instance.
+mod admin;
 mod drain;
 mod enroll;
 mod quorum;
@@ -119,16 +120,26 @@ fn legacy(name: &str) -> io::Result<Member> {
 impl Network {
     fn open() -> io::Result<Nodes> {
         let role = fs::read_to_string("/state/role")?;
-        let (cluster, members, extra, me, local, retired, revision) = if role == "host" {
+        let (cluster, members, extra, me, local, retired, revision, voters) = if role == "host" {
             let enroll::Group {
                 cluster,
                 members,
                 local,
                 retired,
                 revision,
+                voters,
             } = enroll::roster()?;
             let me = members[local].clone();
-            (cluster, members, vec![], me, Some(local), retired, revision)
+            (
+                cluster,
+                members,
+                vec![],
+                me,
+                Some(local),
+                retired,
+                revision,
+                voters,
+            )
         } else {
             (
                 read("/state/public/cluster")?,
@@ -141,6 +152,7 @@ impl Network {
                 None,
                 Default::default(),
                 0,
+                vec![],
             )
         };
         let signing = SigningKey::from_bytes(&read("/state/signing")?);
@@ -161,14 +173,6 @@ impl Network {
             })?)
             .into(),
         )?;
-        let mut zones = std::collections::BTreeSet::new();
-        let voters = members
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| zones.insert(m.zone_id()))
-            .take(3)
-            .map(|(i, _)| i)
-            .collect();
         let retry_after = (0..members.len()).map(|_| AtomicU64::new(0)).collect();
         let net = Arc::new(Self {
             cluster,
@@ -251,9 +255,13 @@ pub fn run() -> io::Result<ExitCode> {
         }
         return enroll::cli(&args);
     }
+    if std::env::var_os("SR_WIZARD").is_some() && !Path::new("/state/roster.json").try_exists()? {
+        return http::wizard();
+    }
     let nodes = Network::open()?;
     let net = &nodes[0].net;
     if net.local.is_some() {
+        admin::load_preferences()?;
         quorum::start(net)?;
     }
     if net.slot().is_some() {

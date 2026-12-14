@@ -31,7 +31,34 @@ sudo install -d -o 10001 -g 10001 -m 0700 storage-data
 
 The source must be readable by UID 10001. Alternatively use an empty source directory on a storage-only host and skip creating its browser account. To contribute zero space set the quota to 0. Every backup still needs two eligible remote storage zones.
 
-Define these functions on each machine for the current shell. On Docker Desktop or to use Docker-managed storage, include `-f compose.volume.yaml` after `-f compose.host.yaml` in the function and skip creating `storage-data`. Keep the same files for every command on that machine.
+## Set up in the browser
+
+On each new host, use a password manager to generate **a different random 64-character hexadecimal code**. Set `SPAREROOM_SETUP_CODE` to that value in the private local `.env`. Keep the code out of the source folder, shared files, shell history and Git. Anyone with the code and access to the private dashboard can configure the host until you create the account. Docker administrators can read environment values. Use only a trusted machine.
+
+Start the service once. On Linux with a dedicated storage directory run
+
+```sh
+docker compose -f compose.host.yaml up -d --build
+```
+
+On Docker Desktop, or to let Docker manage storage instead, use
+
+```sh
+docker compose -f compose.host.yaml -f compose.volume.yaml up -d --build
+```
+
+1. Open [the private dashboard](http://localhost:8000) on each host using its configured port. Check the origin, acknowledge the warning and enter the code. Choose a permanent lowercase username, the reachable peer address including its port and an optional shared zone. Hosts in the same failure domain must enter the same zone. Blank means an independent owner zone.
+2. On exactly one host choose **Create cluster**. Make one invitation per username. Save each immediately and send it privately to the intended friend. Send the cluster fingerprint through a separate authenticated channel. Invitations expire after 24 hours. Revoke a lost invitation and issue another.
+3. On each joining host, import the invitation JSON, check the cluster fingerprint and create a signed claim. Send that claim back. Confirm the device fingerprint with the founder independently. The founder enters it when approving the claim.
+4. The founder chooses exactly three reliable machines in distinct zones and seals the roster. The founder can be a non-voter. The chosen voters stay fixed. Two of the three machines must agree to commit new decisions. Keep the founder available for membership changes.
+5. Send the signed roster to every approved host. Each joining host imports it. Click **Start host** on each machine. Once the hosts are online, accept the warning again, use the **same local installation code** and choose a separate strong passphrase. Finish the [backup and recovery check](#start-back-up-and-recover).
+6. Remove the setup variable from each local `.env` after account creation. The saved roster disables browser enrollment and creating the account consumes the setup file. Recreating the container at the next maintenance window removes the old variable from its environment. Keep state intact. Use **Manage** on your own private dashboard for [ongoing operations](operations.md#manage-in-the-browser).
+
+Setup locks after ten minutes without a successful action. Unlock again to resume. A lost roster can be exported again. A lost claim can be recreated from the original valid invitation. Never share a code, passphrase or private state. Use the CLI below instead if you prefer to keep setup disabled or operate a storage-only host without a browser account.
+
+## Command-line setup
+
+Leave `SPAREROOM_SETUP_CODE` unset for this workflow. Define these functions on each machine for the current shell. On Docker Desktop or to use Docker-managed storage, include `-f compose.volume.yaml` after `-f compose.host.yaml` in the function and skip creating `storage-data`. Keep the same files for every command on that machine.
 
 ```sh
 umask 077
@@ -93,7 +120,7 @@ sr_node approve CAROL_DEVICE_FINGERPRINT < carol.claim
 sr_node seal > friends.roster
 ```
 
-Include all initial voters **before** sealing. Hosts added later cannot vote. The first three distinct zones supply voters, starting with the founder, then members in login order. Approval therefore can confer voting power. The founder installs the signed roster at seal time. Recover the public file with `sr_node export > friends.roster`. Send it privately to the other participants. Each non-founder runs
+Include all initial voters **before** sealing. Hosts added later cannot vote. To choose three voters explicitly, replace the last command with `sr_node seal alice bob carol > friends.roster` using your preferred names from three distinct zones. Without names, the CLI chooses the first three distinct zones, starting with the founder and continuing in login order. Existing rosters keep their original voters. The founder installs the signed roster at seal time. Recover the public file with `sr_node export > friends.roster`. Send it privately to the other participants. Each non-founder runs
 
 ```sh
 sr_node install < friends.roster
@@ -101,7 +128,7 @@ sr_node install < friends.roster
 
 ## Start, back up and recover
 
-Start every enrolled host before setting up the first account.
+Start every enrolled host before setting up the first account. Browser installations can skip this command block.
 
 ```sh
 sr_compose up -d --no-build
@@ -136,7 +163,7 @@ The [five-host CI drill](https://github.com/dalurness/spareroom/actions/runs/493
 
 ## Protocol and compatibility
 
-This deployment has a distinct on-disk roster and network protocol. Never mix it with legacy single-machine volumes. The original signed roster remains the trust anchor. [Administrative decisions](operations.md#apply-the-roster) extend it in order. Each connection authenticates both peers against the enrolled CA certificates and exact leaf pins. The request starts with ASCII `SRP2`, the 16-byte cluster ID and a one-byte source slot in the signed roster. It then uses the [length-prefixed frames](local-cluster.md#worker-operations). Only the source for that slot can upload, replay a transfer, request publication votes or publish an index. The founder proposes membership changes. Device-specific decisions use the signing key for their own slot. Retired slots remain reserved, with their signing keys retained for historical verification. Pinned members can read published encrypted objects for recovery and repair. Treat account names, object sizes, timing and the membership list as visible to peers.
+This deployment has a distinct on-disk roster and network protocol. Never mix it with legacy single-machine volumes. The original signed roster remains the trust anchor. [Administrative decisions](operations.md#apply-the-roster) extend it in order. Each connection authenticates both peers against the enrolled CA certificates and exact leaf pins. The request starts with ASCII `SRP2`, the 16-byte cluster ID and a one-byte source slot in the signed roster. It then uses the [length-prefixed frames](local-cluster.md#worker-operations). Only the source for that slot can upload, replay a transfer, request publication votes or publish an index. The founder proposes membership changes. Only the founder can send an `Update` request with a signed roster of at most 1 MiB. The receiver validates the entire signed chain against its own root, genesis, edit prefix and device identity, then persists the new revision atomically. The `ok` acknowledgement precedes restart. Repeating a current revision is safe. Device-specific decisions use the signing key for their own slot. Retired slots remain reserved, with their signing keys retained for historical verification. Pinned members can read published encrypted objects for recovery and repair. Treat account names, object sizes, timing and the membership list as visible to peers.
 
 Allocation identifiers derive from SHA-256 over ASCII `SpareRoomAllocation`, byte 1, the account and device IDs and the ciphertext digest. The transfer uses the first 16 bytes and the generation uses the next eight in big-endian order. The index retains its source signature and adds a map from voter slots to Ed25519 signatures. Each attestation covers ASCII `SpareRoomPublication`, bytes 1 and 1 and the compact JSON decision in [quorum.rs](../web/src/node/quorum.rs). Source proposals use bytes 1 and 0. The decision binds the cluster, source slot, sequence, predecessor, head and hash of the source's signed index message. Each voter stores the log and hard state in SQLite before sending replies. Restart replays committed entries. The browser trusts the gateway to provide the correct public keys and verify the majority certificate.
 
@@ -152,6 +179,6 @@ Existing snapshot decisions omit `data` and use source slots 0 through 31. Admin
 | 97 | Founder | Issuance of a signed invitation containing a challenge public key |
 | 98 | Founder | Acceptance of one signed device claim or cancellation of that invitation |
 
-The independent release and invitation decisions use the first eight bytes of the transfer ID or challenge public key as an unsigned big-endian sequence, mapping zero to one. A collision blocks a conflicting change. Complete identities and signature checks remain mandatory. The old on-disk roster has no edits. Later versions append signed changes and voter certificates. The roster size limit is 1 MiB. Keep a current copy, including after TLS moves.
+The independent release and invitation decisions use the first eight bytes of the transfer ID or challenge public key as an unsigned big-endian sequence, mapping zero to one. A collision blocks a conflicting change. Complete identities and signature checks remain mandatory. With explicit selection, the signed founding data contains `voters`, an array of three zero-based member slots in different zones. Omitting it preserves the original signed representation and deterministic selection. Upgrade every host before using explicit selection. The old on-disk roster has no edits. Later versions append signed changes and voter certificates. The roster size limit is 1 MiB. Keep a current copy, including after TLS moves.
 
-See [the five-host drill](../tests/multihost.mjs) and [the roadmap](../ROADMAP.md) for tested behavior and remaining work.
+See [the browser setup drill](../tests/dashboard.mjs), [the five-host drill](../tests/multihost.mjs) and [the roadmap](../ROADMAP.md) for tested behavior and remaining work.

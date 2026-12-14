@@ -2,6 +2,10 @@
 set -eu
 umask 077
 if [ "$#" -eq 0 ]; then
+    if [ ! -f /state/roster.json ] && [ -n "${SPAREROOM_SETUP_CODE:-}" ]; then
+        preflight --bootstrap
+        SR_WIZARD=1 exec spareroom-web
+    fi
     preflight --startup
     exec spareroom-web
 fi
@@ -30,7 +34,11 @@ if [ "$1" = init ]; then
         for key in signing authority cache-key; do openssl rand -out "/state/$key" 32; done
         for id in device account; do openssl rand -out "/state/$id" 16; done
         mkdir /state/invites /state/history
-        openssl rand -hex 32 > /state/setup
+        if [ "${SR_WIZARD_INIT:-}" = 1 ]; then
+            printf '%s' "$SPAREROOM_SETUP_CODE" > /state/setup
+        else
+            openssl rand -hex 32 > /state/setup
+        fi
         printf host > /state/role
     fi
 fi

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SpareRoom • Host setup</title>
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/manage.mjs"></script>
+</head>
+<body id="setup">
+<header><div class="bar">
+  <span class="brand"><svg width="35" height="37" viewBox="0 0 36 38" aria-hidden="true"><path fill="#b7ed41" d="M1 9 18 0l17 9-17 9z"/><path fill="#89c229" d="m1 13 15 8v16L1 29z"/><path fill="#d7fa87" d="m35 13-15 8v16l15-8z"/></svg>SpareRoom</span>
+  <span id="role">Host setup</span><button id="logout" hidden>Lock</button>
+</div></header>
+<main>
+<section class="panel" id="gate">
+<div class="eyebrow">Private setup</div>
+<h1>Set up this host</h1>
+<p>Check the address and make sure you trust this computer. Anyone with your installation code can configure this host.</p>
+<strong id="origin"></strong>
+<p>The server can change this page and capture your code. Only continue on your own trusted machine.</p>
+<button class="primary" id="continue">I understand. Continue <span aria-hidden="true">→</span></button>
+</section>
+<div id="admin"></div>
+<p id="message" role="alert"></p>
+<noscript>Enable JavaScript to set up this host.</noscript>
+</main>
+</body>
+</html>

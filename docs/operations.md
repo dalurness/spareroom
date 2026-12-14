@@ -2,11 +2,31 @@
 
 Start with [multi-host setup](multi-host.md). Use the same checkout and Compose files on every machine. These procedures apply to the multi-host service only. Protect state and maintain an independent backup. Run commands locally on the indicated host. Never send private keys, setup codes or passphrases to the founder.
 
+## Manage in the browser
+
+Open your own private dashboard, unlock your local account and choose **Manage**. A remote account on the same host and the separate recovery listener have read-only access to their backups. Each machine controls its own storage and schedule. Only the founder manages group membership. To change the files being backed up, change the read-only Docker bind mount during maintenance.
+
+- **Overview** shows host addresses, zones, roles, observed reachability and worker usage. Reachability does not prove a majority has agreed. Select a snapshot and choose **Check copies**. Each page checks up to 16 encrypted objects against eligible remote hosts and reports verified receipts and distinct zones. Offline copies can be missing from this result. Verify a real restore as well.
+- **Storage** lets you set the local quota in bytes up to `SPAREROOM_QUOTA_BYTES` and the backup interval in seconds. Choose 60–31536000 seconds or 0 for startup and manual backups only. Changes apply to new admissions and future schedules. In-flight writes keep their reservations. Overrides persist in the private state volume. **Use Docker defaults** clears both. Reducing the quota never authorizes deletion.
+- **Storage → Preview drain** lists totals for a non-voter. Set the quota to zero, save it, type the local username and select **Drain this host**. Refresh for progress. Verify the preview again before retirement. See [drain guarantees and retries](#drain-contributed-storage).
+- **Membership** issues or revokes invitations and accepts [signed claims](multi-host.md#set-up-in-the-browser). Save a one-time invitation immediately. Use **Get signed roster** to retrieve the current roster. An existing host can prepare a TLS move. The founder verifies the move fingerprint separately and approves the signed request. Follow [the hardware cutover steps](#move-a-host-or-renew-its-tls-certificate) for physical moves. To retire a drained non-voter, verify recovery, stop that host, select it on the founder and type its username. The founder and voters cannot retire.
+
+### Roll out a signed change
+
+Finish running backups and drains before editing membership. Change one thing at a time. If an edit awaits quorum, restore voter connectivity and use **Retry change**. Refresh after an interrupted request before repeating it.
+
+1. Save the new roster. Give any newly enrolled host the signed file for **Install roster**.
+2. On the founder choose **Send to existing hosts** before reloading the founder. The founder sends the file over the current authenticated peer connections. Each recipient checks the founder signature, voting certificates, previous edits, local identity and staged key. An accepted newer roster triggers a service restart and ends browser sessions. Acknowledgement means the recipient accepted the file. Verify reachability after restart.
+3. Retry for busy or offline hosts, or transfer the file privately and use **Import a signed update** on each affected machine, then **Reload this host**. An offline host can retain old permissions. Block obsolete endpoints and update offline hosts before reconnecting them. Keep the old address reachable until cutover.
+4. **Reload this host** on the founder. Sign in and verify the saved and running revisions, then test backup and recovery before another edit.
+
+Docker installation, network access, mount changes, moving volumes, upgrading the image and recovery from a failed startup still require access to the machine. The command-line alternatives follow.
+
 ## Before making changes
 
 The original three voters remain fixed. A majority must be reachable to approve changes. The founder handles the roster. Keep its state safe. If two voters permanently lose state, preserve the remaining copies and recover files through a surviving gateway. This release cannot reconstruct the voting group.
 
-Use the shell functions from the setup guide. Add this helper for commands inside the running node. The distinction matters because a one-off container cannot reach the running process through its own loopback interface.
+For CLI operations use the shell functions from the setup guide. Add this helper for commands inside the running node. The distinction matters because a one-off container cannot reach the running process through its own loopback interface.
 
 ```sh
 sr_live() { sr_compose exec -T node sh /app/host.sh "$@"; }
@@ -36,7 +56,7 @@ sr_live update < next.roster
 
 If the node is stopped, use `sr_node update < next.roster`. The installer checks the original issuer and genesis, the complete signed prefix and two voter signatures per extension. Rollbacks, altered entries and roster forks are rejected. Restart the updated services, including the founder, with `sr_compose restart node`. Do this one voter at a time. A relocated host needs the cutover procedure below. Bring offline hosts up to date before letting them reconnect. Check the peer list and complete a backup and a restore before the next edit.
 
-The update is a manual rollout. A voter aware of a committed roster edit pauses other approvals until it loads the new roster. An isolated machine can still trust old pins. Block obsolete endpoints at the private network boundary. Never assume an offline peer has received a revocation.
+The CLI sequence rolls the change out manually. A voter aware of a committed roster edit pauses other approvals until it loads the new roster. An isolated machine can still trust old pins. Block obsolete endpoints at the private network boundary. Never assume an offline peer has received a revocation.
 
 If a command lost its output after committing, recover the current roster on the founder with `sr_live export > next.roster`. If an edit was staged and awaiting a majority, bring back the original voters and run `sr_live retry > next.roster`. Do not discard pending state or issue a conflicting edit. If approval was interrupted before staging, repeat the same claim with the same verified fingerprint while the ticket is valid.
 

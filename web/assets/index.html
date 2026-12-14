@@ -10,7 +10,7 @@
 <body>
 <header><div class="bar">
   <span class="brand"><svg width="35" height="37" viewBox="0 0 36 38" aria-hidden="true"><path fill="#b7ed41" d="M1 9 18 0l17 9-17 9z"/><path fill="#89c229" d="m1 13 15 8v16L1 29z"/><path fill="#d7fa87" d="m35 13-15 8v16l15-8z"/></svg>SpareRoom</span>
-  <span id="role">Encrypted backups</span><button id="logout" hidden>Sign out</button>
+  <span id="role">Encrypted backups</span><button id="manage" hidden>Manage</button><button id="logout" hidden>Sign out</button>
 </div></header>
 <main>
 <section class="panel" id="gate">
@@ -27,8 +27,8 @@
 <h1 id="title">Unlock backups</h1>
 <template id="credentials"><form id="login">
   <div id="first" hidden>
-    <p>Run <code id="setupCommand">docker compose exec source cat /state/setup</code> in your project folder to get the one-time code.</p>
-    <label>Setup code<input id="code" autocomplete="off" spellcheck="false"></label>
+    <p>If you used browser setup, enter the same code. Otherwise run <code id="setupCommand">docker compose exec source cat /state/setup</code> in your project folder to get the one-time code.</p>
+    <label>Setup code<input type="password" id="code" autocomplete="off" spellcheck="false"></label>
   </div>
   <label>Username<input id="user" autocomplete="username" required pattern="[a-z][a-z0-9\-]{0,31}" maxlength="32" title="Start with a lowercase letter. Use lowercase letters, numbers and hyphens."></label>
   <label>Passphrase<input type="password" id="pass" required autocomplete="current-password"></label>
@@ -70,6 +70,7 @@
 </details></template>
 <p class="muted">Record freshness is unverified. Check the snapshot date before restoring. Sign out when you finish.</p>
 </div>
+<div id="admin" hidden></div>
 <p id="message" role="alert"></p>
 <noscript>Enable JavaScript to unlock and verify your backup in this browser.</noscript>
 </main>

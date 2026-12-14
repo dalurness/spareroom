@@ -1,0 +1,345 @@
+//! Private node administration. All live calls require an authenticated
+//! local owner. Before enrollment the installer uses an explicit local secret.
+use super::*;
+use enroll::dashboard;
+use serde_json::{Value, json};
+use std::{
+    process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+};
+static CONTROL: Mutex<()> = Mutex::new(());
+static RELOADING: AtomicBool = AtomicBool::new(false);
+static DRAIN: Mutex<Option<String>> = Mutex::new(None);
+const CONFIG: &str = "/state/preferences-v1";
+static PREFS: OnceLock<Mutex<Preferences>> = OnceLock::new();
+#[derive(Serialize, Deserialize, Default, Clone, Copy)]
+struct Preferences {
+    quota: Option<u64>,
+    interval: Option<u64>,
+}
+fn env_number(key: &str) -> io::Result<u64> {
+    std::env::var(key)
+        .map_err(|_| invalid())?
+        .parse()
+        .map_err(|_| invalid())
+}
+pub fn load_preferences() -> io::Result<()> {
+    let prefs = if Path::new(CONFIG).try_exists()? {
+        serde_json::from_slice(&fs::read(CONFIG)?)?
+    } else {
+        Preferences::default()
+    };
+    PREFS.set(Mutex::new(prefs)).map_err(|_| invalid())
+}
+pub fn interval() -> io::Result<u64> {
+    let seconds = PREFS
+        .get()
+        .and_then(|p| p.lock().ok()?.interval)
+        .unwrap_or(env_number("BACKUP_INTERVAL")?);
+    Ok(if seconds == 0 { 0 } else { seconds.max(60) })
+}
+pub fn quota() -> io::Result<u64> {
+    let max = env_number("QUOTA_BYTES")?;
+    Ok(PREFS
+        .get()
+        .and_then(|p| p.lock().ok()?.quota)
+        .unwrap_or(max)
+        .min(max))
+}
+fn configure(v: &Value) -> io::Result<()> {
+    let next = if v["defaults"] == true {
+        Preferences::default()
+    } else {
+        let quota = v["quota"].as_u64().ok_or_else(invalid)?;
+        let interval = v["interval"].as_u64().ok_or_else(invalid)?;
+        if quota > env_number("QUOTA_BYTES")?
+            || interval != 0 && !(60..=31_536_000).contains(&interval)
+        {
+            return Err(invalid());
+        }
+        Preferences {
+            quota: Some(quota),
+            interval: Some(interval),
+        }
+    };
+    let mut current = PREFS
+        .get()
+        .ok_or_else(invalid)?
+        .lock()
+        .map_err(|_| invalid())?;
+    let mut tmp = tempfile::NamedTempFile::new_in("/state")?;
+    serde_json::to_writer(&mut tmp, &next)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(CONFIG).map_err(|e| e.error)?;
+    *current = next;
+    peer::set_quota(next.quota.unwrap_or(env_number("QUOTA_BYTES")?))?;
+    fs::File::open("/state")?.sync_all()
+}
+pub fn reloading() -> bool {
+    RELOADING.load(Ordering::Acquire)
+}
+// Serialize edits, credential changes and peer-initiated restarts. Never
+// wait on a peer while it holds a connection awaiting this same lock.
+pub fn exclusive() -> io::Result<std::sync::MutexGuard<'static, ()>> {
+    let guard = CONTROL
+        .try_lock()
+        .map_err(|_| io::Error::other("Another management action is running."))?;
+    if reloading() {
+        return Err(io::Error::other("This host is restarting."));
+    }
+    Ok(guard)
+}
+pub fn receive_roster(data: &[u8], loaded: u64) -> io::Result<()> {
+    let _guard = exclusive()?;
+    if dashboard::receive(data)? > loaded {
+        reload()?;
+    }
+    Ok(())
+}
+fn reload() -> io::Result<()> {
+    RELOADING.store(true, Ordering::Release);
+    if DRAIN.lock().map_err(|_| invalid())?.as_deref() == Some("Running") || !http::idle() {
+        RELOADING.store(false, Ordering::Release);
+        return Err(io::Error::other(
+            "Host busy. Wait for the current operation.",
+        ));
+    }
+    std::thread::spawn(|| {
+        use std::os::unix::process::CommandExt;
+        std::thread::sleep(Duration::from_millis(800));
+        let error = Command::new("/bin/sh").arg("/app/host.sh").exec();
+        eprintln!("Cannot reload node: {error}");
+        RELOADING.store(false, Ordering::Release);
+    });
+    Ok(())
+}
+// No shell command text, user-controlled program or arbitrary flags.
+// Secrets travel through stdin, never through arguments or server logs.
+fn invoke(args: &[&str], payload: Option<&str>) -> io::Result<String> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("/app/host.sh")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if args.first() == Some(&"init") {
+        cmd.env("SR_WIZARD_INIT", "1");
+    }
+    let mut child = cmd.spawn()?;
+    let mut stdin = child.stdin.take().ok_or_else(invalid)?;
+    let sent = stdin.write_all(payload.unwrap_or_default().as_bytes());
+    drop(stdin);
+    let result = child.wait_with_output()?;
+    if !result.status.success() {
+        let message = String::from_utf8_lossy(&result.stderr);
+        let reason = if message.contains("majority") {
+            "Waiting for a voting majority. Check that the voters have the latest roster."
+        } else if message.contains("fingerprint") {
+            "Fingerprint mismatch. Verify the fingerprint independently."
+        } else if message.contains("drain incomplete") {
+            "Drain incomplete. Check voter capacity and preview again."
+        } else if message.contains("duplicate") {
+            "Duplicate login, key or endpoint."
+        } else if message.contains("invitation") {
+            "This invitation is invalid, expired, used or revoked."
+        } else {
+            "Request rejected. Check the signed file, stage and host logs."
+        };
+        return Err(io::Error::other(reason));
+    }
+    sent?;
+    String::from_utf8(result.stdout).map_err(|_| invalid())
+}
+fn detail(node: Option<&Node>) -> io::Result<Value> {
+    let mut info = dashboard::describe()?;
+    if let Some(node) = node {
+        let net = &node.net;
+        let prefs = *PREFS
+            .get()
+            .ok_or_else(invalid)?
+            .lock()
+            .map_err(|_| invalid())?;
+        let workers: Vec<_> = node.workers().map(|i| node.status(i).ok()).collect();
+        info["workers"] = json!(workers);
+        info["local"] = json!(net.local);
+        info["loaded"] = json!(net.revision);
+        info["quota"] = json!(quota()?);
+        info["maximum"] = json!(env_number("QUOTA_BYTES")?);
+        info["interval"] = json!(interval()?);
+        info["custom"] = json!(prefs.interval.is_some());
+        info["drain"] = json!(*DRAIN.lock().map_err(|_| invalid())?);
+    }
+    Ok(info)
+}
+fn coverage(node: &Node, v: &Value) -> io::Result<Value> {
+    let seq = v["sequence"].as_u64().ok_or_else(invalid)?;
+    if seq > node.visible_count() as u64 {
+        return Err(invalid());
+    }
+    let page = node.page(seq)?;
+    let offset = v["offset"].as_u64().ok_or_else(invalid)? as usize;
+    let mut checks = vec![];
+    for object in page.index.dependencies.iter().skip(offset).take(16) {
+        let dep = object.dep()?;
+        let mut copies = vec![];
+        let mut zones = std::collections::BTreeSet::new();
+        for i in node.workers().filter(|&i| node.eligible(i)) {
+            if let Ok(receipt) = node.rpc(i, peer::Request::Check(seq, object.id.clone()), &[])
+                && history::verify_receipt(node, i, dep, &receipt).is_ok()
+            {
+                copies.push(node.net.members[i].name.clone());
+                zones.insert(node.zone(i));
+            }
+        }
+        checks.push(json!({"id":object.id,"bytes":dep.bytes,"kind":object.kind,"copies":copies,"zones":zones.len()}))
+    }
+    Ok(json!({"total":page.index.dependencies.len(),"objects":checks}))
+}
+fn send_roster(node: &Node) -> io::Result<Value> {
+    let data = dashboard::export()?;
+    let group = enroll::roster()?;
+    let mut failed = vec![];
+    for i in node
+        .workers()
+        .filter(|&i| i != 0 && !group.retired.contains(&i))
+    {
+        if !node
+            .rpc(i, peer::Request::Update, &data)
+            .is_ok_and(|r| r == b"ok")
+        {
+            failed.push(node.net.members[i].name.clone())
+        }
+    }
+    Ok(json!({"failed":failed}))
+}
+pub fn operate(node: Option<&Node>, v: &Value) -> io::Result<Value> {
+    let _guard = exclusive()?;
+    let text = |field: &str| v[field].as_str().ok_or_else(invalid);
+    let action = text("action")?;
+    if action == "info" {
+        return detail(node);
+    }
+    let phase = dashboard::describe()?;
+    let live = node.is_some();
+    let founder = phase["founder"] == true;
+    let sealed = phase["phase"] == "active";
+    let building = !live && !sealed;
+    if live
+        && phase["revision"] != json!(node.ok_or_else(invalid)?.net.revision)
+        && !matches!(action, "send" | "export" | "activate" | "update")
+    {
+        return Err(io::Error::other(
+            "Distribute the saved roster and reload this host first.",
+        ));
+    }
+    if DRAIN.lock().map_err(|_| invalid())?.as_deref() == Some("Running")
+        && !matches!(action, "coverage" | "export")
+    {
+        return Err(io::Error::other(
+            "Wait for the storage operation to finish.",
+        ));
+    }
+    let name = || -> io::Result<&str> {
+        let s = text("name")?;
+        if !enroll::label(s) {
+            return Err(invalid());
+        }
+        Ok(s)
+    };
+    let pin = || -> io::Result<&str> {
+        let s = text("pin")?;
+        fixed::<32>(s)?;
+        Ok(s)
+    };
+    let data = || -> io::Result<&str> {
+        let s = text("payload")?;
+        if s.len() > 1024 * 1024 {
+            return Err(invalid());
+        }
+        Ok(s)
+    };
+    let result = match action {
+        "init" if building && phase["phase"] == "new" => {
+            let address = text("address")?;
+            let zone = text("zone")?;
+            dashboard::check(name()?, address, zone)?;
+            invoke(&["init", name()?, address, zone], None)?
+        }
+        "found" if building && phase["phase"] == "ready" => invoke(&["found"], None)?,
+        "claim" if building && !founder => invoke(&["claim", pin()?], Some(data()?))?,
+        "install" if building && phase["phase"] == "claimed" => {
+            invoke(&["install"], Some(data()?))?
+        }
+        "invite" if founder && (live || building) => invoke(&["invite", name()?], None)?,
+        "revoke" if founder && (live || building) => invoke(&["revoke", pin()?], None)?,
+        "approve" if founder && (live || building) => invoke(&["approve", pin()?], Some(data()?))?,
+        "seal" if building && founder => {
+            let voters = v["voters"].as_array().ok_or_else(invalid)?;
+            let mut args = vec!["seal"];
+            for voter in voters {
+                args.push(
+                    voter
+                        .as_str()
+                        .filter(|s| enroll::label(s))
+                        .ok_or_else(invalid)?,
+                )
+            }
+            if args.len() != 4 {
+                return Err(io::Error::other("Choose three voters."));
+            }
+            invoke(&args, None)?
+        }
+        "export" if sealed => invoke(&["export"], None)?,
+        "activate" if sealed => {
+            enroll::roster()?;
+            reload()?;
+            String::new()
+        }
+        _ => {
+            let home = node.ok_or_else(invalid)?;
+            match action {
+                "send" if founder => return send_roster(home),
+                "update" => {
+                    dashboard::receive(data()?.as_bytes())?;
+                    String::new()
+                }
+                "retire" if founder && text("confirm")? == name()? => {
+                    invoke(&["retire", name()?], None)?
+                }
+                "retry" if founder => invoke(&["retry"], None)?,
+                "move" if founder => invoke(&["move", pin()?], Some(data()?))?,
+                "prepare" => {
+                    let me = &home.net.me;
+                    dashboard::check(&me.name, text("address")?, &me.zone)?;
+                    let raw = invoke(&["prepare-move", text("address")?, &me.name], None)?;
+                    return Ok(json!({"pin":dashboard::move_pin(&raw)?,"output":raw}));
+                }
+                "save" => {
+                    configure(v)?;
+                    String::new()
+                }
+                "coverage" => return coverage(home, v),
+                "preview" | "drain" if !home.net.voters.contains(&home.namespace) => {
+                    let apply = action == "drain";
+                    if apply && (quota()? != 0 || text("confirm")? != home.source.name) {
+                        return Err(invalid());
+                    }
+                    let mut state = DRAIN.lock().map_err(|_| invalid())?;
+                    if state.as_deref() == Some("Running") {
+                        return Err(invalid());
+                    }
+                    *state = Some("Running".into());
+                    std::thread::spawn(move || {
+                        let result =
+                            invoke(&["drain", if apply { "apply" } else { "preview" }], None)
+                                .unwrap_or_else(|e| e.to_string());
+                        *DRAIN.lock().unwrap() = Some(result);
+                    });
+                    String::new()
+                }
+                _ => return Err(invalid()),
+            }
+        }
+    };
+    Ok(json!({"output":result}))
+}

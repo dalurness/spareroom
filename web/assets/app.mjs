@@ -22,7 +22,8 @@ function expire() {
 async function logout() {
   clearTimeout(poll);
   wrapping = reader = path = null;
-  $('workspace').hidden = true;
+  $('admin').replaceChildren();
+  $('manage').hidden = $('admin').hidden = $('workspace').hidden = true;
   $('entries').replaceChildren();
   try { await api('logout'); } finally { location.replace('/'); }
 }
@@ -121,6 +122,8 @@ async function signIn(e) {
   if (identity.multi && identity.role === 'source') {
     $('securityForm').replaceWith($('securityForm').content.cloneNode(true));
     $('rotate').onsubmit = changePassphrase;
+    import('./manage.mjs').then(({mount}) => mount(expire, () => run(refresh)))
+      .catch(() => { $('message').textContent = 'Reload this page to access host management.'; });
   }
   $('backup').hidden = identity.role !== 'source';
   $('auth').hidden = true;

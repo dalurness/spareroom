@@ -2,9 +2,9 @@
 
 SpareRoom backs up a read-only folder to encrypted storage on friends' servers. Each host can protect its own files, store ciphertext for others and restore a selected file through a browser. The private UI runs on Laravel Rust 0.3.0. The optional recovery-only listener uses its Axum integration.
 
-**[Set up a multi-host group](docs/multi-host.md)** with [one container per machine](compose.host.yaml). Use 3–32 hosts across at least three independent zones, reachable on a private network. Enrollment requires signed invitations and fingerprint checks. The first three distinct zones supply Raft voters. New snapshots need a voting majority. Existing certified backups can be read without the source or a leader if the objects survive.
+**[Set up a multi-host group](docs/multi-host.md)** with [one container per machine](compose.host.yaml). Use 3–32 hosts across at least three independent zones, reachable on a private network. Enrollment requires signed invitations and fingerprint checks. Use [browser setup](docs/multi-host.md#set-up-in-the-browser) to choose three Raft voters in distinct zones before sealing. New snapshots need a voting majority. Existing certified backups can be read without the source or a leader if the objects survive.
 
-**[Manage an existing group](docs/operations.md)** to add a host, move an intact device to new hardware, renew its TLS certificate, change a passphrase, drain contributed storage or retire a non-voter. Membership updates use signed roster files and a restart. The three voter identities stay fixed.
+**[Manage an existing group](docs/operations.md)** to add a host, move an intact device to new hardware, renew its TLS certificate, change a passphrase, drain contributed storage or retire a non-voter. Open **Manage** on your private host to invite members, distribute signed updates, check snapshot copies and change your storage quota and backup schedule. Applying a roster update restarts the service. The three voter identities stay fixed.
 
 **Early release for disposable data.** Keep independent backups. Each host has one owner and one device. Lost voter state cannot be replaced. Snapshot expiration, migration after key compromise and independent security review remain open.
 
@@ -71,6 +71,8 @@ For the [five-host drill](tests/multihost.mjs), use the same browser dependencie
 docker build -t spareroom:host .
 node tests/multihost.mjs
 ```
+
+Run `node tests/dashboard.mjs` against the same image to [set up four separate hosts through the browser](tests/dashboard.mjs), select voters, test both recovery boundaries, check receipts, drain storage, roll out a TLS change and add a fifth host. Reserve loopback ports 18700–18704, 18800–18804 and 18900–18904.
 
 See [local formats and limitations](docs/local-cluster.md), the [design](DESIGN.md), [roadmap](ROADMAP.md) and [development checks](AGENTS.md). The placement simulator remains a test and research tool. The running services use real files, sockets and receipts.
 

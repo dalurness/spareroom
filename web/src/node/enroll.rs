@@ -1,5 +1,6 @@
 //! Offline genesis. Export only a signed invitation, signed public claim or
 //! signed public roster. The host keeps its device and transport private keys.
+pub(super) mod dashboard;
 use super::*;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
@@ -67,6 +68,29 @@ struct Signed<T> {
 struct Roster {
     root: Root,
     members: Vec<Member>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voters: Option<[usize; 3]>,
+}
+fn select_voters<T: Ord>(zones: &[T], explicit: Option<[usize; 3]>) -> io::Result<Vec<usize>> {
+    let mut seen = BTreeSet::new();
+    let selected = explicit.map(Vec::from).unwrap_or_else(|| {
+        zones
+            .iter()
+            .enumerate()
+            .filter(|(_, z)| seen.insert(*z))
+            .take(3)
+            .map(|(i, _)| i)
+            .collect()
+    });
+    seen.clear();
+    require(
+        selected.len() == 3
+            && selected
+                .iter()
+                .all(|&i| zones.get(i).is_some_and(|z| seen.insert(z))),
+        "choose three voters in different zones",
+    )?;
+    Ok(selected)
 }
 
 fn key(data: [u8; 32]) -> io::Result<VerifyingKey> {
@@ -222,6 +246,7 @@ pub(super) struct Group {
     pub local: usize,
     pub revision: u64,
     pub retired: BTreeSet<usize>,
+    pub voters: Vec<usize>,
 }
 fn apply_edit(
     members: &mut Vec<Member>,
@@ -235,8 +260,11 @@ fn apply_edit(
         Edit::Add(m) => members.push(m.clone()),
         Edit::Retire(slot) => {
             require(
-                *slot < members.len() && !voters.contains(slot) && retired.insert(*slot),
-                "cannot retire a voter or inactive host",
+                *slot != 0
+                    && *slot < members.len()
+                    && !voters.contains(slot)
+                    && retired.insert(*slot),
+                "cannot retire the founder, a voter or an inactive host",
             )?;
         }
         Edit::Move(request) => {
@@ -273,14 +301,10 @@ impl Package {
             self.genesis.data.root == *root && members[0].signing == root.issuer,
             "foreign roster",
         )?;
-        let mut zones = BTreeSet::new();
-        let voters: Vec<_> = members
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| zones.insert(m.zone_id()))
-            .take(3)
-            .map(|(i, _)| i)
-            .collect();
+        let voters = select_voters(
+            &members.iter().map(Member::zone_id).collect::<Vec<_>>(),
+            self.genesis.data.voters,
+        )?;
         let mut retired = BTreeSet::new();
         let mut previous = [0; 32];
         for (i, step) in self.edits.iter().enumerate() {
@@ -311,6 +335,7 @@ impl Package {
                 local: 0,
                 revision: self.edits.len() as u64,
                 retired,
+                voters,
             },
             previous,
         ))
@@ -445,6 +470,10 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
         emit(&load::<Package>(ACTIVE)?)?;
         return Ok(ExitCode::SUCCESS);
     }
+    if cmd == "update" {
+        dashboard::apply_package(input()?)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let _lock = fs::File::open("/state")?;
     _lock.try_lock().map_err(io::Error::other)?;
     let active = Path::new(ACTIVE).try_exists()?;
@@ -453,23 +482,6 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
         let root: Root = load(ROOT)?;
         let group = package.local(&root, &me)?;
         match cmd {
-            "update" => {
-                let next: Package = input()?;
-                let updated = next.local(&root, &me)?;
-                require(
-                    updated.revision >= group.revision
-                        && fingerprint(&next.genesis)? == fingerprint(&package.genesis)?,
-                    "roster rollback",
-                )?;
-                for (a, b) in package.edits.iter().zip(&next.edits) {
-                    require(
-                        fingerprint(&a.change)? == fingerprint(&b.change)?,
-                        "roster conflict",
-                    )?;
-                }
-                next.replace()?;
-                return Ok(ExitCode::SUCCESS);
-            }
             "prepare-move" => {
                 let mut member = group.members[group.local].clone();
                 member.address = get(1)?.into();
@@ -643,7 +655,28 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
                     }
                     members[1..].sort_by(|a, b| a.name.cmp(&b.name));
                     validate_group(&members)?;
-                    let roster = sign(Roster { root, members })?;
+                    let voters = if args.len() == 1 {
+                        None
+                    } else {
+                        require(args.len() == 4, "supply three voter names")?;
+                        let mut slots = [0; 3];
+                        for (slot, name) in slots.iter_mut().zip(&args[1..]) {
+                            *slot = members
+                                .iter()
+                                .position(|m| &m.name == name)
+                                .ok_or_else(invalid)?;
+                        }
+                        select_voters(
+                            &members.iter().map(Member::zone_id).collect::<Vec<_>>(),
+                            Some(slots),
+                        )?;
+                        Some(slots)
+                    };
+                    let roster = sign(Roster {
+                        root,
+                        members,
+                        voters,
+                    })?;
                     quorum::initialize(roster.data.root.cluster)?;
                     save(ACTIVE, &roster)?;
                     emit(&roster)?;
@@ -657,6 +690,15 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn voters_must_be_three_distinct_slots_and_zones() {
+        let zones = ["north", "north", "east", "west"];
+        assert_eq!(select_voters(&zones, None).unwrap(), [0, 2, 3]);
+        assert_eq!(select_voters(&zones, Some([3, 1, 2])).unwrap(), [3, 1, 2]);
+        for slots in [[0, 1, 2], [0, 0, 3], [1, 2, 4]] {
+            assert!(select_voters(&zones, Some(slots)).is_err());
+        }
+    }
     #[test]
     fn peer_address_and_login_are_independent_of_local_dns() {
         for a in ["nas.example:8443", "10.12.4.7:9443", "[fd00::1]:8443"] {

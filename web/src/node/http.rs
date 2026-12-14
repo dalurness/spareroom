@@ -110,21 +110,26 @@ pub(super) fn run(nodes: Nodes) -> io::Result<ExitCode> {
         serve_recovery()?;
     }
     if source {
-        let interval = std::env::var("BACKUP_INTERVAL")
-            .unwrap_or_else(|_| "3600".into())
-            .parse::<u64>()
-            .map_err(|_| invalid())?;
+        let mut interval = admin::interval()?;
         std::thread::spawn(move || {
             if Path::new(ACCOUNT).exists() {
                 start_job();
             }
-            if interval == 0 {
-                return;
-            }
+            let mut last = std::time::Instant::now();
             loop {
-                std::thread::sleep(Duration::from_secs(interval.max(60)));
-                if Path::new(ACCOUNT).exists() {
-                    start_job();
+                std::thread::sleep(Duration::from_secs(2));
+                let Ok(next) = admin::interval() else {
+                    continue;
+                };
+                if interval != next {
+                    interval = next;
+                    last = std::time::Instant::now();
+                }
+                if interval != 0 && last.elapsed() >= Duration::from_secs(interval) {
+                    if Path::new(ACCOUNT).exists() {
+                        start_job();
+                    }
+                    last = std::time::Instant::now();
                 }
             }
         });
@@ -136,9 +141,13 @@ pub(super) fn run(nodes: Nodes) -> io::Result<ExitCode> {
         .run())
 }
 
+pub fn idle() -> bool {
+    APP.get()
+        .is_none_or(|a| a.job.lock().is_ok_and(|s| *s != "Backing up"))
+}
 fn start_job() {
     let mut job = app().job.lock().unwrap();
-    if *job == "Backing up" {
+    if admin::reloading() || *job == "Backing up" {
         return;
     }
     *job = "Backing up".into();
@@ -219,6 +228,9 @@ fn routes(router: &mut Router) {
     for &(path, mime, data) in ASSETS {
         router.get(path, move || async move { asset(mime, data) });
     }
+    router.get("/manage.mjs", async || {
+        asset("text/javascript", include_str!("../../assets/manage.mjs"))
+    });
     router.post("/api", |req: Request| api(req, false));
 }
 fn recovery_host(url: &str) -> io::Result<&str> {
@@ -290,12 +302,15 @@ async fn api(req: Request, public: bool) -> Response {
     {
         return protected(StatusCode::FORBIDDEN.into_response());
     }
-    let Ok(data) = to_bytes(body, 40000).await else {
+    let Ok(data) = to_bytes(body, if public { 40000 } else { 2 * 1024 * 1024 }).await else {
         return protected(StatusCode::PAYLOAD_TOO_LARGE.into_response());
     };
     let Ok(input) = serde_json::from_slice::<Value>(&data) else {
         return protected(StatusCode::BAD_REQUEST.into_response());
     };
+    if data.len() > 40000 && input["op"] != "admin" {
+        return protected(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+    }
     if public
         && !matches!(
             input["op"].as_str(),
@@ -431,6 +446,7 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
     let catalog = &mut catalogs[slot];
     let time = now()?;
     if op == "setup" && setup && flow.awaiting_lookup(token, time) {
+        let _guard = admin::exclusive()?;
         if net.local.is_some() && text("login")? != net.me.name {
             return Err(invalid());
         }
@@ -490,6 +506,7 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
         return Err(invalid());
     }
     if op == "rotate" && source && !public && net.local.is_some() {
+        let _guard = admin::exclusive()?;
         let prepared = current.prepare(node, serde_json::from_value(input["change"].clone())?)?;
         drop(auth);
         return Ok(match prepared.commit(node) {
@@ -498,6 +515,9 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
         });
     }
     drop(auth);
+    if op == "admin" && !public && source && net.local.is_some() {
+        return Ok(admin_response(Some(node), &input));
+    }
     match op {
         "backup" if source && !public => {
             start_job();
@@ -507,7 +527,7 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
             if !source {
                 node.sync()?;
             }
-            let workers: Vec<_> = if public {
+            let workers: Vec<_> = if public || !source && net.local.is_some() {
                 vec![]
             } else {
                 node.workers().map(|slot| node.status(slot).ok()).collect()
@@ -578,4 +598,100 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
         }
         _ => Err(invalid()),
     }
+}
+
+fn admin_response(node: Option<&Node>, input: &Value) -> Response {
+    match admin::operate(node, input) {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+pub fn wizard() -> io::Result<ExitCode> {
+    let code = std::env::var("SPAREROOM_SETUP_CODE").map_err(|_| invalid())?;
+    if !(24..=128).contains(&code.len())
+        || !code.bytes().all(|b| b.is_ascii_graphic())
+        || Path::new("/state/roster.json").try_exists()?
+        || Path::new(ACCOUNT).try_exists()?
+    {
+        return Err(io::Error::other(
+            "Setup requires a fresh host and a unique 24–128 character installation code",
+        ));
+    }
+    if Path::new("/state/role").try_exists()?
+        && (fs::read_to_string("/state/role")? != "host"
+            || fs::read_to_string("/state/setup")?.trim() != code)
+    {
+        return Err(invalid());
+    }
+    let origin = std::env::var("APP_URL").map_err(|_| invalid())?;
+    let port = origin
+        .strip_prefix("http://localhost:")
+        .ok_or_else(invalid)?
+        .parse::<u16>()
+        .map_err(|_| invalid())?;
+    if port == 0 || origin != format!("http://localhost:{port}") {
+        return Err(invalid());
+    }
+    Ok(Application::configure()
+        .with_routing(|routes, _| {
+            routes.routes(|r| {
+                r.get("/healthz", async || "setup");
+                r.get("/", async || {
+                    asset(
+                        "text/html; charset=utf-8",
+                        include_str!("../../assets/setup.html"),
+                    )
+                });
+                r.get("/manage.mjs", async || {
+                    asset("text/javascript", include_str!("../../assets/manage.mjs"))
+                });
+                r.get("/app.css", async || {
+                    asset("text/css", include_str!("../../assets/app.css"))
+                });
+                r.post("/setup", setup_request);
+            });
+        })
+        .run())
+}
+async fn setup_request(req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let origin = std::env::var("APP_URL").unwrap();
+    let h = &parts.headers;
+    let denied = || protected(StatusCode::FORBIDDEN.into_response());
+    if !single(h, header::HOST, &origin[7..])
+        || !single(h, header::ORIGIN, &origin)
+        || !single(h, header::CONTENT_TYPE, "application/json")
+    {
+        return denied();
+    }
+    static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let Ok(_permit) = LIMIT.try_acquire() else {
+        return denied();
+    };
+    let Ok(bytes) = to_bytes(body, 2 * 1024 * 1024).await else {
+        return denied();
+    };
+    let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) else {
+        return denied();
+    };
+    let Some(input) = v.as_object_mut() else {
+        return denied();
+    };
+    if input
+        .remove("code")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        != std::env::var("SPAREROOM_SETUP_CODE").ok()
+    {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        return denied();
+    }
+    protected(
+        tokio::task::spawn_blocking(move || admin_response(None, &v))
+            .await
+            .unwrap_or_else(|_| denied()),
+    )
 }

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Serialize, Deserialize)]
 pub(super) enum Request {
     Status,
+    Update,
     Page(u64),
     Publish,
     Raft,
@@ -169,7 +170,7 @@ struct Worker {
     repaired: AtomicU64,
     receiver: Mutex<Receiver>,
     volume: Volume,
-    quota: u64,
+    quota: AtomicU64,
     gate: Admission,
 }
 impl Worker {
@@ -284,7 +285,7 @@ impl Worker {
     }
 
     fn release(&self, node: &Node, seq: u64, id: String, body: &[u8]) -> io::Result<Vec<u8>> {
-        if self.quota != 0 || !body.is_empty() {
+        if self.quota.load(Ordering::Acquire) != 0 || !body.is_empty() {
             return Err(invalid());
         }
         let page = node.page(seq)?;
@@ -343,6 +344,7 @@ impl Worker {
         };
         let request: Request = serde_json::from_slice(&receive(&mut stream, 256)?)?;
         let bound = match request {
+            Request::Update if sender == 0 && net.local.is_some() => 1024 * 1024,
             Request::Raft if net.voters.contains(&sender) && net.local.is_some() => 2 * 1024 * 1024,
             Request::Attest | Request::Cache if source && net.local.is_some() => 65536,
             Request::Release(..) if sender == self.slot && net.local.is_some() => 65536,
@@ -381,6 +383,10 @@ impl Worker {
                 node.sync()?;
                 b"ok".to_vec()
             }
+            Request::Update if sender == 0 && net.local.is_some() => {
+                admin::receive_roster(&body, net.revision)?;
+                b"ok".to_vec()
+            }
             Request::Status => {
                 let usage = self.volume.sample()?;
                 let history = node.history.lock().unwrap();
@@ -394,7 +400,7 @@ impl Worker {
                     occupied: usage.occupied,
                     temporary: usage.temporary,
                     free: usage.free,
-                    quota: self.quota,
+                    quota: self.quota.load(Ordering::Acquire),
                 })?
             }
             Request::Page(seq) => node.page(seq)?.encode()?,
@@ -446,13 +452,17 @@ impl Worker {
     }
 }
 
+static ACTIVE_WORKER: OnceLock<Arc<Worker>> = OnceLock::new();
+pub fn set_quota(value: u64) -> io::Result<()> {
+    let worker = ACTIVE_WORKER.get().ok_or_else(invalid)?;
+    worker.gate.set_quota(value).map_err(|_| invalid())?;
+    worker.quota.store(value, Ordering::Release);
+    Ok(())
+}
 pub(super) fn serve(nodes: Nodes) -> io::Result<()> {
     let net = &nodes[0].net;
     let slot = net.slot().ok_or_else(invalid)?;
-    let quota = std::env::var("QUOTA_BYTES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(invalid)?;
+    let quota = admin::quota()?;
     let receiver = Receiver::open(
         Store::open("/storage")?,
         "/state",
@@ -475,9 +485,10 @@ pub(super) fn serve(nodes: Nodes) -> io::Result<()> {
         repaired: AtomicU64::new(0),
         receiver: Mutex::new(receiver),
         volume: Volume::open("/storage")?,
-        quota,
+        quota: AtomicU64::new(quota),
         gate: Admission::new(quota),
     });
+    ACTIVE_WORKER.set(worker.clone()).map_err(|_| invalid())?;
     let listener = TcpListener::bind("0.0.0.0:8443")?;
     // Bound concurrent frames and filesystem work, including unauthenticated handshakes.
     std::thread::spawn(move || {

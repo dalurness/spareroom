@@ -40,3 +40,4 @@ jobs:
       - run: bash tests/container.sh
       - run: docker build -t spareroom:host .
       - run: node tests/multihost.mjs
+      - run: node tests/dashboard.mjs
