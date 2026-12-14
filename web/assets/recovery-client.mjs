@@ -93,6 +93,7 @@ export function recoveryClient(origin, gateway, {
 
       return {
         sealedBundle,
+        bundleScope: Object.freeze({cluster: pin.cluster, account: scope.account, revision}),
         // This prototype has no path to prove a fresh quorum checkpoint.
         freshnessVerified: false,
         async finish(account, privateKey) {

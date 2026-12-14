@@ -40,6 +40,7 @@ test('posts only lookup and local proof to the recovery origin, then logs out', 
   });
   const challenge = await api.begin('demo');
   assert.deepEqual([...challenge.sealedBundle], [0x11, 0x22, 0x33]);
+  assert.deepEqual(challenge.bundleScope, {cluster: pin.cluster, account: scope.account, revision: 1n});
   assert.equal(challenge.freshnessVerified, false);
   await assert.rejects(challenge.finish('09'.repeat(16), key.privateKey));
   const extractable = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
