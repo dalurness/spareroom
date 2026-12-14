@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SpareRoom • Encrypted backups</title>
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/app.mjs"></script>
+</head>
+<body>
+<header><div class="bar">
+  <span class="brand"><svg width="35" height="37" viewBox="0 0 36 38" aria-hidden="true"><path fill="#b7ed41" d="M1 9 18 0l17 9-17 9z"/><path fill="#89c229" d="m1 13 15 8v16L1 29z"/><path fill="#d7fa87" d="m35 13-15 8v16l15-8z"/></svg>SpareRoom</span>
+  <span id="role">Encrypted backups</span><button id="logout" hidden>Sign out</button>
+</div></header>
+<main>
+<section class="panel" id="gate">
+<div class="eyebrow">Gateway check</div>
+<h1>Before you sign in</h1>
+<p>Check the address and make sure you trust this computer.</p>
+<strong id="origin"></strong>
+<p>The operator of this server, or someone who compromised it, could change this page and capture your passphrase or files.</p>
+<p class="muted">This gateway cannot confirm that its records are current. Downloads stay on this computer after you sign out.</p>
+<button class="primary" id="continue">I understand. Continue <span aria-hidden="true">→</span></button>
+</section>
+<section class="panel" id="auth" hidden>
+<div class="eyebrow">Private access</div>
+<h1 id="title">Unlock backups</h1>
+<template id="credentials"><form id="login">
+  <div id="first" hidden>
+    <p>Run <code id="setupCommand">docker compose exec source cat /state/setup</code> in your project folder to get the one-time code.</p>
+    <label>Setup code<input id="code" autocomplete="off" spellcheck="false"></label>
+  </div>
+  <label>Username<input id="user" autocomplete="username" required pattern="[a-z][a-z0-9\-]{0,31}" maxlength="32" title="Start with a lowercase letter. Use lowercase letters, numbers and hyphens."></label>
+  <label>Passphrase<input type="password" id="pass" required autocomplete="current-password"></label>
+  <div id="confirmRow" hidden>
+    <label>Repeat passphrase<input id="confirm" type="password" autocomplete="new-password"></label>
+    <p class="muted">Use at least 16 characters. Save your passphrase somewhere safe. Losing it means losing access to every snapshot.</p>
+  </div>
+  <button class="primary" id="submit">Unlock</button>
+</form><button id="existing" hidden>Recover a different account</button></template>
+</section>
+<div id="workspace" hidden>
+<div class="heading">
+  <div><div class="eyebrow" id="who"></div><h1>My backups</h1></div>
+  <div class="actions"><button id="refresh">Refresh</button><button class="primary" id="backup" hidden>Back up now</button></div>
+</div>
+<p id="job" role="status"></p>
+<div class="columns">
+<section class="card files">
+<div class="tools"><h2>Files</h2><select id="versions" aria-label="Snapshot"></select></div>
+<nav id="crumbs" aria-label="Folder path"></nav>
+<div id="entries"></div>
+<p id="result" role="status"></p>
+</section>
+<aside>
+<section class="card"><h2>Snapshot</h2><strong id="size"></strong><p id="summary" class="muted"></p></section>
+<section class="card"><h2 id="peersTitle">Storage workers</h2><div id="workers"></div>
+<p class="muted" id="zones">All local workers share one host. Losing this machine can destroy every copy.</p></section>
+</aside>
+</div>
+<details class="card" id="security" hidden>
+<summary>Change passphrase</summary>
+<p>Existing snapshots stay readable. An offline gateway may still accept your previous passphrase. Keep both until you verify the change on another host.</p>
+<form id="rotate">
+<label>Current passphrase<input id="oldPass" type="password" autocomplete="current-password" required></label>
+<label>New passphrase<input id="newPass" type="password" autocomplete="new-password" minlength="16" required></label>
+<label>Repeat new passphrase<input id="repeatPass" type="password" autocomplete="new-password" required></label>
+<button class="primary">Change passphrase and sign out</button>
+</form><p id="rotationResult" role="status"></p>
+</details>
+<p class="muted">Record freshness is unverified. Check the snapshot date before restoring. Sign out when you finish.</p>
+</div>
+<p id="message" role="alert"></p>
+<noscript>Enable JavaScript to unlock and verify your backup in this browser.</noscript>
+</main>
+</body>
+</html>

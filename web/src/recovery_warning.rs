@@ -32,6 +32,15 @@ impl RecoveryWarning {
     /// TLS termination must preserve Host, and only this dedicated recovery
     /// router may be exposed there. Forwarded headers are not trusted.
     pub fn new(origin: &str, flow: Arc<Mutex<RecoveryFlow>>) -> Result<Self, InvalidOrigin> {
+        let authority = Self::authority(origin)?;
+        Ok(Self {
+            origin: origin.into(),
+            authority: authority.into(),
+            flow,
+        })
+    }
+
+    pub fn authority(origin: &str) -> Result<&str, InvalidOrigin> {
         let authority = origin.strip_prefix("https://").ok_or(InvalidOrigin)?;
         let host = if let Some((host, port)) = authority.split_once(':') {
             let numeric: u16 = port.parse().map_err(|_| InvalidOrigin)?;
@@ -54,11 +63,7 @@ impl RecoveryWarning {
         {
             return Err(InvalidOrigin);
         }
-        Ok(Self {
-            origin: origin.into(),
-            authority: authority.into(),
-            flow,
-        })
+        Ok(authority)
     }
 
     pub fn routes(&self, router: &mut Router) {

@@ -1,0 +1,492 @@
+//! Three zone-separated voters. SQLite stores Raft hard state and log before
+//! replies leave the machine. The applied projection can be replayed in full.
+//! A gateway validates a majority certificate offline, even without a leader.
+use super::*;
+use protobuf::Message as Proto;
+use raft::{
+    Config, RawNode, StateRole,
+    eraftpb::{Entry, EntryType, HardState, Message, MessageType},
+    storage::MemStorage,
+};
+use rusqlite::{Connection, OpenFlags, params};
+use sha2::{Digest, Sha256};
+use spareroom_protocol::receipt::{Signature, Signer};
+use std::{
+    collections::BTreeMap,
+    sync::mpsc::{self, SyncSender},
+    time::Instant,
+};
+const DB: &str = "/state/consensus.sqlite";
+type Log = BTreeMap<(usize, u64), Decision>;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Decision {
+    cluster: [u8; 16],
+    source: usize,
+    sequence: u64,
+    previous: [u8; 32],
+    head: [u8; 32],
+    page: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) data: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+struct Proposal {
+    value: Decision,
+    signature: String,
+}
+impl Decision {
+    pub fn new(node: &Node, page: &history::Page, head: VerifiedHead) -> io::Result<Self> {
+        Ok(Self {
+            cluster: node.scope.cluster,
+            source: node.namespace,
+            sequence: head.head().sequence,
+            previous: head.head().previous,
+            head: head.id(),
+            data: None,
+            page: Sha256::digest(page.message()?).into(),
+        })
+    }
+    // 0..32 remain the original snapshot streams. Roster edits, login
+    // changes and generation fences cannot consume snapshot sequence numbers.
+    pub fn administrative(
+        cluster: [u8; 16],
+        source: usize,
+        sequence: u64,
+        previous: [u8; 32],
+        data: &impl Serialize,
+    ) -> io::Result<Self> {
+        let encoded = serde_json::to_string(data)?;
+        let head = Sha256::digest(encoded.as_bytes()).into();
+        Ok(Self {
+            cluster,
+            source,
+            sequence,
+            previous,
+            head,
+            page: head,
+            data: Some(encoded),
+        })
+    }
+    fn issuer(&self) -> io::Result<usize> {
+        match (self.source, &self.data) {
+            (0..=31, None) => Ok(self.source),
+            (32..=98, Some(s))
+                if <[u8; 32]>::from(Sha256::digest(s.as_bytes())) == self.head
+                    && self.head == self.page =>
+            {
+                Ok(match self.source {
+                    32 | 97 | 98 => 0,
+                    33..=64 => self.source - 33,
+                    _ => self.source - 65,
+                })
+            }
+            _ => Err(invalid()),
+        }
+    }
+    pub fn hash(&self) -> [u8; 32] {
+        self.head
+    }
+    fn message(&self, witness: bool) -> io::Result<Vec<u8>> {
+        let mut data = b"SpareRoomPublication\x01".to_vec();
+        data.push(u8::from(witness));
+        serde_json::to_writer(&mut data, self)?;
+        Ok(data)
+    }
+    pub fn verify_vote(&self, net: &Network, slot: usize, sig: &str) -> io::Result<()> {
+        self.witness(net, slot, &fixed(sig)?)
+    }
+    fn witness(&self, net: &Network, slot: usize, sig: &[u8; 64]) -> io::Result<()> {
+        if !net.voters.contains(&slot) {
+            return Err(invalid());
+        }
+        net.members[slot]
+            .key()?
+            .verify_strict(&self.message(true)?, &Signature::from_bytes(sig))
+            .map_err(|_| invalid())
+    }
+    pub fn verify_certificate(
+        &self,
+        net: &Network,
+        cert: &BTreeMap<usize, String>,
+    ) -> io::Result<()> {
+        self.verify_members(&net.members, &net.voters, cert)
+    }
+    pub fn verify_members(
+        &self,
+        members: &[Member],
+        voters: &[usize],
+        cert: &BTreeMap<usize, String>,
+    ) -> io::Result<()> {
+        if cert.len() < 2 {
+            return Err(invalid());
+        }
+        for (&slot, sig) in cert {
+            if !voters.contains(&slot) {
+                return Err(invalid());
+            }
+            members
+                .get(slot)
+                .ok_or_else(invalid)?
+                .key()?
+                .verify_strict(&self.message(true)?, &Signature::from_bytes(&fixed(sig)?))
+                .map_err(|_| invalid())?;
+        }
+        Ok(())
+    }
+    pub fn certify(&self, node: &Node) -> io::Result<BTreeMap<usize, String>> {
+        let net = &node.net;
+        if self.issuer()? != node.namespace || !node.home() {
+            return Err(invalid());
+        }
+        let signature = hex(&net.signing.sign(&self.message(false)?).to_bytes());
+        let bytes = serde_json::to_vec(&Proposal {
+            value: self.clone(),
+            signature,
+        })?;
+        let mut votes = BTreeMap::new();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(15) {
+            for &slot in &net.voters {
+                if !votes.contains_key(&slot)
+                    && let Ok(answer) = node.rpc(slot, peer::Request::Attest, &bytes)
+                    && let Ok(sig) = <&[u8; 64]>::try_from(answer.as_slice())
+                    && self.witness(net, slot, sig).is_ok()
+                {
+                    votes.insert(slot, hex(sig));
+                    if votes.len() >= 2 {
+                        return Ok(votes);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        Err(io::Error::other("snapshot pending a voting majority"))
+    }
+}
+fn proposal(net: &Network, bytes: &[u8]) -> io::Result<Decision> {
+    let p: Proposal = serde_json::from_slice(bytes)?;
+    if p.value.cluster != net.cluster || p.value.sequence == 0 {
+        return Err(invalid());
+    }
+    let source = net.members.get(p.value.issuer()?).ok_or_else(invalid)?;
+    source
+        .key()?
+        .verify_strict(
+            &p.value.message(false)?,
+            &Signature::from_bytes(&fixed(&p.signature)?),
+        )
+        .map_err(|_| invalid())?;
+    Ok(p.value)
+}
+fn apply(log: &mut Log, value: Decision) {
+    let prev = if value.sequence == 1 || value.source >= 65 {
+        Some([0; 32])
+    } else {
+        log.get(&(value.source, value.sequence - 1)).map(|d| d.head)
+    };
+    if prev == Some(value.previous) {
+        log.entry((value.source, value.sequence)).or_insert(value);
+    }
+}
+
+enum Event {
+    Wire(Message),
+    Propose(Vec<u8>),
+}
+pub(super) struct Control {
+    tx: SyncSender<Event>,
+    applied: Arc<Mutex<Log>>,
+}
+impl Control {
+    pub fn receive(&self, sender: usize, wire: &[u8], net: &Network) -> io::Result<()> {
+        use MessageType::*;
+        let msg = Message::parse_from_bytes(wire).map_err(io::Error::other)?;
+        if msg.from != sender as u64 + 1
+            || msg.to != net.local.ok_or_else(invalid)? as u64 + 1
+            || !matches!(
+                msg.get_msg_type(),
+                MsgAppend
+                    | MsgAppendResponse
+                    | MsgRequestVote
+                    | MsgRequestVoteResponse
+                    | MsgRequestPreVote
+                    | MsgRequestPreVoteResponse
+                    | MsgHeartbeat
+                    | MsgHeartbeatResponse
+            )
+            || msg.entries.iter().any(|entry| {
+                entry.get_entry_type() != EntryType::EntryNormal || entry.data.len() > 65536
+            })
+        {
+            return Err(invalid());
+        }
+        self.tx.try_send(Event::Wire(msg)).map_err(|_| invalid())
+    }
+    pub fn credential(&self, node: &Node, seq: u64) -> io::Result<Vec<u8>> {
+        let log = self.applied.lock().map_err(|_| invalid())?;
+        let Some(value) = log.get(&(33 + node.namespace, seq)) else {
+            return Ok(vec![]);
+        };
+        let sig = hex(&node.net.signing.sign(&value.message(true)?).to_bytes());
+        Ok(serde_json::to_vec(&(value, sig))?)
+    }
+    pub fn attest(&self, node: &Node, body: &[u8]) -> io::Result<Vec<u8>> {
+        let value = proposal(&node.net, body)?;
+        if value.issuer()? != node.namespace {
+            return Err(invalid());
+        }
+        let log = self.applied.lock().map_err(|_| invalid())?;
+        if (65..97).contains(&value.source)
+            && (node.net.voters.contains(&node.namespace) || value.previous != [0; 32])
+        {
+            return Err(invalid());
+        }
+        if value.source != 32 && log.contains_key(&(32, node.net.revision + 1)) {
+            return Err(invalid());
+        }
+        match log.get(&(value.source, value.sequence)) {
+            Some(known) if *known == value => Ok(node
+                .net
+                .signing
+                .sign(&value.message(true)?)
+                .to_bytes()
+                .to_vec()),
+            Some(_) => Err(invalid()),
+            None => {
+                self.tx
+                    .try_send(Event::Propose(body.to_vec()))
+                    .map_err(|_| invalid())?;
+                Ok(vec![])
+            }
+        }
+    }
+}
+
+pub fn initialize(cluster: [u8; 16]) -> io::Result<()> {
+    let db = Connection::open(DB).map_err(io::Error::other)?;
+    db.execute_batch("PRAGMA synchronous=EXTRA;
+        CREATE TABLE IF NOT EXISTS raft_state (id INTEGER PRIMARY KEY CHECK(id=1),cluster BLOB NOT NULL, hard BLOB NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS raft_log (idx INTEGER PRIMARY KEY, entry BLOB NOT NULL) STRICT;
+        PRAGMA user_version=1;").map_err(io::Error::other)?;
+    db.execute(
+        "INSERT OR IGNORE INTO raft_state VALUES(1,?1,x'')",
+        [cluster],
+    )
+    .map_err(io::Error::other)?;
+    Ok(())
+}
+fn restore(net: &Network) -> io::Result<(Connection, MemStorage)> {
+    let db = Connection::open_with_flags(DB, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(io::Error::other)?;
+    db.execute_batch(
+        "PRAGMA synchronous=EXTRA; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;",
+    )
+    .map_err(io::Error::other)?;
+    let hard:Vec<u8>=db.query_row("SELECT hard FROM raft_state WHERE id=1 AND cluster=?1 AND (SELECT user_version FROM pragma_user_version)=1",[net.cluster],|r|r.get(0)).map_err(io::Error::other)?;
+    let hs = HardState::parse_from_bytes(&hard).map_err(io::Error::other)?;
+    let mut log = vec![];
+    {
+        let mut stmt = db
+            .prepare("SELECT idx,entry FROM raft_log ORDER BY idx")
+            .map_err(io::Error::other)?;
+        let mut rows = stmt.query([]).map_err(io::Error::other)?;
+        while let Some(row) = rows.next().map_err(io::Error::other)? {
+            let idx = row.get::<_, i64>(0).map_err(io::Error::other)? as u64;
+            let wire: Vec<u8> = row.get(1).map_err(io::Error::other)?;
+            let entry = Entry::parse_from_bytes(&wire).map_err(io::Error::other)?;
+            if entry.index != idx || idx != log.len() as u64 + 1 || entry.term > hs.term {
+                return Err(invalid());
+            }
+            log.push(entry);
+        }
+    }
+    if hs.commit > log.len() as u64 {
+        return Err(invalid());
+    }
+    let voters = net.voters.iter().map(|s| *s as u64 + 1).collect::<Vec<_>>();
+    let store = MemStorage::new_with_conf_state((voters, vec![]));
+    store.wl().append(&log).map_err(io::Error::other)?;
+    store.wl().set_hardstate(hs);
+    Ok((db, store))
+}
+fn persist(db: &mut Connection, entries: &[Entry], hard: Option<&HardState>) -> io::Result<()> {
+    if entries.is_empty() && hard.is_none() {
+        return Ok(());
+    }
+    let tx = db.transaction().map_err(io::Error::other)?;
+    if let Some(first) = entries.first() {
+        tx.execute("DELETE FROM raft_log WHERE idx>=?1", [first.index as i64])
+            .map_err(io::Error::other)?;
+        for entry in entries {
+            tx.execute(
+                "INSERT INTO raft_log VALUES(?1,?2)",
+                params![
+                    entry.index as i64,
+                    entry.write_to_bytes().map_err(io::Error::other)?
+                ],
+            )
+            .map_err(io::Error::other)?;
+        }
+    }
+    if let Some(hs) = hard {
+        tx.execute(
+            "UPDATE raft_state SET hard=?1 WHERE id=1",
+            [hs.write_to_bytes().map_err(io::Error::other)?],
+        )
+        .map_err(io::Error::other)?;
+    }
+    tx.commit().map_err(io::Error::other)
+}
+pub fn start(net: &Arc<Network>) -> io::Result<()> {
+    let local = net.local.ok_or_else(invalid)?;
+    if !net.voters.contains(&local) {
+        return Ok(());
+    }
+    let (mut db, store) = restore(net)?;
+    let cfg = Config {
+        id: local as u64 + 1,
+        election_tick: 12,
+        heartbeat_tick: 3,
+        check_quorum: true,
+        pre_vote: true,
+        max_size_per_msg: 1024 * 1024,
+        max_inflight_msgs: 32,
+        ..Default::default()
+    };
+    let logger = slog::Logger::root(slog::Discard, slog::o!());
+    let mut raft = RawNode::new(&cfg, store.clone(), &logger).map_err(io::Error::other)?;
+    let (tx, rx) = mpsc::sync_channel(256);
+    let applied = Arc::new(Mutex::new(Log::new()));
+    net.consensus
+        .set(Control {
+            tx,
+            applied: applied.clone(),
+        })
+        .map_err(|_| invalid())?;
+    let mut out = BTreeMap::new();
+    for &slot in &net.voters {
+        if slot == local {
+            continue;
+        }
+        let (send, recv) = mpsc::sync_channel::<Message>(32);
+        out.insert(slot as u64 + 1, send);
+        let net = net.clone();
+        std::thread::spawn(move || {
+            for message in recv {
+                if let Ok(bytes) = message.write_to_bytes() {
+                    let _ = net.rpc(0, slot, peer::Request::Raft, &bytes);
+                }
+            }
+        });
+    }
+    let net = net.clone();
+    std::thread::spawn(move || {
+        let mut drive = move || -> io::Result<()> {
+            let mut last = Instant::now();
+            let mut proposed = BTreeMap::new();
+            loop {
+                if last.elapsed() >= Duration::from_millis(200) {
+                    raft.tick();
+                    last = Instant::now();
+                }
+                if raft.has_ready() {
+                    let mut ready = raft.ready();
+                    if !ready.snapshot().is_empty() {
+                        return Err(invalid());
+                    }
+                    persist(&mut db, ready.entries(), ready.hs())?;
+                    store
+                        .wl()
+                        .append(ready.entries())
+                        .map_err(io::Error::other)?;
+                    if let Some(hs) = ready.hs() {
+                        store.wl().set_hardstate(hs.clone());
+                    }
+                    let mut messages = ready.take_messages();
+                    messages.extend(ready.take_persisted_messages());
+                    let mut committed = ready.take_committed_entries();
+                    let mut light = raft.advance(ready);
+                    if let Some(commit) = light.commit_index() {
+                        let mut guard = store.wl();
+                        let hard = guard.mut_hard_state();
+                        hard.commit = commit;
+                        persist(&mut db, &[], Some(hard))?;
+                    }
+                    committed.extend(light.take_committed_entries());
+                    for entry in committed {
+                        if !entry.data.is_empty() {
+                            let value = proposal(&net, &entry.data)?;
+                            proposed.remove(&(value.source, value.sequence));
+                            apply(&mut *applied.lock().map_err(|_| invalid())?, value);
+                        }
+                    }
+                    raft.advance_apply();
+                    messages.extend(light.take_messages());
+                    for msg in messages {
+                        if let Some(sender) = out.get(&msg.to) {
+                            let _ = sender.try_send(msg);
+                        }
+                    }
+                }
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Event::Wire(msg)) => {
+                        let _ = raft.step(msg);
+                    }
+                    Ok(Event::Propose(bytes)) if raft.raft.state == StateRole::Leader => {
+                        let value = proposal(&net, &bytes)?;
+                        let id = (value.source, value.sequence);
+                        if !applied.lock().map_err(|_| invalid())?.contains_key(&id)
+                            && proposed.get(&id) != Some(&raft.raft.term)
+                            && raft.propose(vec![], bytes).is_ok()
+                        {
+                            proposed.insert(id, raft.raft.term);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+        if let Err(error) = drive() {
+            eprintln!("Voting disabled: {error}");
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn replay_never_replaces_a_committed_sibling_or_skips_a_parent() {
+        let mut log = Log::new();
+        let first = Decision {
+            cluster: [1; 16],
+            source: 0,
+            sequence: 1,
+            previous: [0; 32],
+            head: [3; 32],
+            page: [4; 32],
+            data: None,
+        };
+        let next = Decision {
+            sequence: 2,
+            previous: first.head,
+            head: [5; 32],
+            ..first.clone()
+        };
+        apply(&mut log, next.clone());
+        assert!(log.is_empty());
+        apply(&mut log, first.clone());
+        apply(
+            &mut log,
+            Decision {
+                head: [7; 32],
+                ..first.clone()
+            },
+        );
+        apply(&mut log, next.clone());
+        assert_eq!(log[&(0, 1)], first);
+        assert_eq!(log[&(0, 2)], next);
+    }
+}

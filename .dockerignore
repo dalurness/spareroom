@@ -1,4 +1,5 @@
 **
+!LICENSE
 !Cargo.toml
 !Cargo.lock
 !rust-toolchain.toml
@@ -18,3 +19,8 @@
 !web/tests/fixtures/recovery-record-v1.hex
 !tests/*.rs
 !tests/peer_tls.sh
+!web/assets/vendor/*
+!web/assets/*.css
+!web/assets/*.html
+!deploy/init.sh
+!deploy/host.sh

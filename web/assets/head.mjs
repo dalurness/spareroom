@@ -43,7 +43,17 @@ async function inventory(root, dependencies) {
 // Each dependency has a lowercase hex id, numeric kind (chunk=1, metadata=2)
 // and positive bytes (safe integer or bigint). The digest authenticates the
 // inventory claim only. Storage availability must be verified separately.
-export async function verifyHead({cluster, owner, source}, publicKey, input, dependencies, previous = null) {
+export async function verifyHead(scope, publicKey, input, dependencies, previous = null) {
+  const data = new Uint8Array(input);
+  check(input instanceof Uint8Array, 'head bytes');
+  const tip = await verifyLink(scope, publicKey, data, previous);
+  check(await inventory(tip.root, dependencies) === hex(data.subarray(137, 169)), 'inventory digest');
+  return tip;
+}
+
+// Verify the signed chain without downloading every historical inventory.
+// Use verifyHead before reading the selected version.
+export async function verifyLink({cluster, owner, source}, publicKey, input, previous = null) {
   check(input instanceof Uint8Array && input.length === 233, 'head length');
   const data = new Uint8Array(input);
   check(data[16] === 1 && domain.every((value, i) => data[i] === value), 'format');
@@ -67,6 +77,6 @@ export async function verifyHead({cluster, owner, source}, publicKey, input, dep
     }
   }
   const root = hex(data.subarray(105, 137));
-  check(await inventory(root, dependencies) === hex(data.subarray(137, 169)), 'inventory digest');
+
   return Object.freeze({cluster, owner, source, root, sequence, id, previous: parent});
 }

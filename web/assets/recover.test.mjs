@@ -73,6 +73,17 @@ test('retry corrupt and missing replicas before writing and honor backpressure',
   assert.deepEqual(requests.slice(2), [0, 1, 2].map(n => ['chunks', ref.id, n]));
 });
 
+test('wrong whole-file digest aborts before the destination commits', async () => {
+  const {seal, fetch} = rig();
+  const manifest = await seal({...file, sha256: '00'.repeat(32)});
+  const events = [];
+  await assert.rejects(recovery(context, fetch).restore(manifest, new WritableStream({
+    abort() { events.push('abort'); },
+    close() { events.push('close'); },
+  })));
+  assert.deepEqual(events, ['abort']);
+});
+
 test('missing last chunk aborts a partial download and never closes it', async () => {
   const {seal, requests, fetch, store} = rig();
   const first = await seal(new Uint8Array(size), 1);

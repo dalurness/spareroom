@@ -1,0 +1,8 @@
+services:
+  node:
+    volumes:
+      - type: volume
+        source: worker-data
+        target: /storage
+volumes:
+  worker-data:

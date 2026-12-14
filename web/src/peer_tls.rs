@@ -13,13 +13,23 @@ pub fn identity(
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> io::Result<(Arc<ClientConfig>, Arc<ServerConfig>)> {
+    identities([ca], chain, key)
+}
+
+pub fn identities(
+    cas: impl IntoIterator<Item = CertificateDer<'static>>,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> io::Result<(Arc<ClientConfig>, Arc<ServerConfig>)> {
     #[allow(
         deprecated,
         reason = "The prototype explicitly uses ring for private TLS 1.3; this provider does not offer PQ groups."
     )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = RootCertStore::empty();
-    roots.add(ca).map_err(io::Error::other)?;
+    for ca in cas {
+        roots.add(ca).map_err(io::Error::other)?;
+    }
     let roots = Arc::new(roots);
     let verifier = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
         .build()

@@ -1,1 +1,8 @@
 /target/
+/backup/
+.env
+/tests/node_modules/
+/storage-data/
+*.invite
+*.claim
+*.roster

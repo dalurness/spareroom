@@ -1,0 +1,268 @@
+//! Each source gets its own history and account scope. All sources on a
+//! physical host share one pinned transport, storage gate and Raft instance.
+mod drain;
+mod enroll;
+mod quorum;
+mod rotation;
+use enroll::Member;
+use std::path::PathBuf;
+use std::sync::{OnceLock, atomic::AtomicU64};
+mod history;
+mod http;
+mod peer;
+
+use rustls::{ClientConfig, ServerConfig};
+use serde::{Deserialize, Serialize};
+use spareroom_protocol::{
+    head::{Dependency, Head, Scope, VerifiedHead},
+    receipt::{ObjectKind, Receipt, SigningKey, VerifyingKey},
+};
+use spareroom_web::{peer_tls, snapshot::hex};
+use std::process::ExitCode;
+use std::{
+    fs,
+    io::{self, Read, Write},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const LOCAL_WORKERS: [&str; 3] = ["worker1", "worker2", "worker3"];
+const MAX_INDEX: usize = 32 * 1024 * 1024;
+
+fn invalid() -> io::Error {
+    io::Error::other("invalid cluster data")
+}
+fn now() -> io::Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs())
+}
+fn read<const N: usize>(file: &str) -> io::Result<[u8; N]> {
+    fs::read(file)?.try_into().map_err(|_| invalid())
+}
+fn decode(s: &str) -> io::Result<Vec<u8>> {
+    if !s.is_ascii() || !s.len().is_multiple_of(2) {
+        return Err(invalid());
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| invalid()))
+        .collect()
+}
+fn fixed<const N: usize>(s: &str) -> io::Result<[u8; N]> {
+    decode(s)?.try_into().map_err(|_| invalid())
+}
+fn public(role: &str) -> io::Result<VerifyingKey> {
+    VerifyingKey::from_bytes(&read(&format!("/state/public/{role}.pub"))?).map_err(|_| invalid())
+}
+fn id(role: &str) -> io::Result<[u8; 16]> {
+    read(&format!("/state/public/{role}.id"))
+}
+fn leaf(role: &str) -> io::Result<Vec<u8>> {
+    fs::read(format!("/state/public/{role}.der"))
+}
+fn install(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path.parent().ok_or_else(invalid)?;
+    let mut f = tempfile::NamedTempFile::new_in(dir)?;
+    f.write_all(bytes)?;
+    f.as_file().sync_all()?;
+    if let Err(e) = f.persist_noclobber(path)
+        && (e.error.kind() != io::ErrorKind::AlreadyExists || fs::read(path)? != bytes)
+    {
+        return Err(e.error);
+    }
+    fs::File::open(dir)?.sync_all()
+}
+
+type Nodes = Arc<Vec<Arc<Node>>>;
+struct Network {
+    cluster: [u8; 16],
+    members: Vec<Member>,
+    local: Option<usize>,
+    me: Member,
+    extra: Vec<Member>,
+    server: Arc<ServerConfig>,
+    client: Arc<ClientConfig>,
+    retired: std::collections::BTreeSet<usize>,
+    revision: u64,
+    retry_after: Vec<AtomicU64>,
+    signing: SigningKey,
+    voters: Vec<usize>,
+    consensus: OnceLock<quorum::Control>,
+}
+
+struct Node {
+    net: Arc<Network>,
+    namespace: usize,
+    source: Member,
+    scope: Scope,
+    dir: PathBuf,
+    history: Mutex<Vec<Arc<history::Page>>>,
+}
+
+fn legacy(name: &str) -> io::Result<Member> {
+    Ok(Member {
+        name: name.into(),
+        address: format!("{name}:8443"),
+        zone: String::new(),
+        device: id(name)?,
+        account: read("/state/public/account")?,
+        signing: public(name)?.to_bytes(),
+        authority: public("authority")?.to_bytes(),
+        cert: hex(&leaf(name)?),
+        ca: hex(&fs::read("/state/public/ca.der")?),
+    })
+}
+
+impl Network {
+    fn open() -> io::Result<Nodes> {
+        let role = fs::read_to_string("/state/role")?;
+        let (cluster, members, extra, me, local, retired, revision) = if role == "host" {
+            let enroll::Group {
+                cluster,
+                members,
+                local,
+                retired,
+                revision,
+            } = enroll::roster()?;
+            let me = members[local].clone();
+            (cluster, members, vec![], me, Some(local), retired, revision)
+        } else {
+            (
+                read("/state/public/cluster")?,
+                LOCAL_WORKERS
+                    .into_iter()
+                    .map(legacy)
+                    .collect::<io::Result<Vec<_>>>()?,
+                vec![legacy("source")?, legacy("recovery")?],
+                legacy(&role)?,
+                None,
+                Default::default(),
+                0,
+            )
+        };
+        let signing = SigningKey::from_bytes(&read("/state/signing")?);
+        if signing.verifying_key() != me.key()? {
+            return Err(invalid());
+        }
+        let cas = members
+            .iter()
+            .map(|m| decode(&m.ca).map(Into::into))
+            .collect::<io::Result<Vec<_>>>()?;
+        let (client, server) = peer_tls::identities(
+            cas,
+            vec![decode(&me.cert)?.into()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(fs::read(if local.is_some() {
+                enroll::tls_path(&me)?
+            } else {
+                PathBuf::from("/state/tls.pk8")
+            })?)
+            .into(),
+        )?;
+        let mut zones = std::collections::BTreeSet::new();
+        let voters = members
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| zones.insert(m.zone_id()))
+            .take(3)
+            .map(|(i, _)| i)
+            .collect();
+        let retry_after = (0..members.len()).map(|_| AtomicU64::new(0)).collect();
+        let net = Arc::new(Self {
+            cluster,
+            members,
+            local,
+            me,
+            extra,
+            signing,
+            client,
+            server,
+            retired,
+            revision,
+            retry_after,
+            voters,
+            consensus: OnceLock::new(),
+        });
+        let sources = if local.is_some() {
+            &net.members[..]
+        } else {
+            &net.extra[..1]
+        };
+        let mut nodes = vec![];
+        for (namespace, source) in sources.iter().enumerate() {
+            let scope = Scope {
+                cluster,
+                account: source.account,
+                source: source.device,
+            };
+            let mut dir = PathBuf::from("/state/history");
+            if local.is_some() {
+                dir.push(hex(&scope.source));
+                fs::create_dir_all(&dir)?;
+            }
+            let node = Arc::new(Node {
+                net: net.clone(),
+                source: source.clone(),
+                namespace,
+                scope,
+                dir,
+                history: Mutex::new(vec![]),
+            });
+            node.load()?;
+            nodes.push(node)
+        }
+        Ok(Arc::new(nodes))
+    }
+    fn slot(&self) -> Option<usize> {
+        self.members.iter().position(|m| m.device == self.me.device)
+    }
+}
+impl Node {
+    fn home(&self) -> bool {
+        self.net.me.device == self.scope.source
+    }
+    fn workers(&self) -> std::ops::Range<usize> {
+        0..self.net.members.len()
+    }
+    fn eligible(&self, slot: usize) -> bool {
+        !self.net.retired.contains(&slot) && self.historically_eligible(slot)
+    }
+    fn historically_eligible(&self, slot: usize) -> bool {
+        let worker = &self.net.members[slot];
+        self.net.local.is_none()
+            || (worker.device != self.scope.source && worker.zone_id() != self.source.zone_id())
+    }
+    fn zone(&self, slot: usize) -> String {
+        if self.net.local.is_none() {
+            slot.to_string()
+        } else {
+            self.net.members[slot].zone_id()
+        }
+    }
+}
+
+pub fn run() -> io::Result<ExitCode> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        if args[0] == "drain" {
+            return drain::cli(&args);
+        }
+        return enroll::cli(&args);
+    }
+    let nodes = Network::open()?;
+    let net = &nodes[0].net;
+    if net.local.is_some() {
+        quorum::start(net)?;
+    }
+    if net.slot().is_some() {
+        peer::serve(nodes.clone())?;
+        if net.local.is_none() {
+            loop {
+                std::thread::park()
+            }
+        }
+    }
+    http::run(nodes)
+}

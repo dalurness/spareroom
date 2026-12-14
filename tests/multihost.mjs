@@ -1,0 +1,266 @@
+// Disposable five-host acceptance test. No private credentials cross host boundaries.
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {randomBytes} from 'node:crypto';
+import {mkdirSync, readFileSync, writeFileSync, unlinkSync} from 'node:fs';
+import {setTimeout as delay} from 'node:timers/promises';
+import {resolve} from 'node:path';
+import {chromium} from 'playwright-core';
+
+const prefix = 'srhosts' + randomBytes(5).toString('hex');
+const hosts = ['alice','bob','carol','dan','eve'];
+const all = hosts.map((_, i) => i);
+const others = all.slice(1);
+const initial = [0,1,2,3];
+let draining = false;
+function live(i,args,input,fail) {
+  return compose(i,['exec','-T','node','sh','/app/host.sh',...args],input,fail);
+}
+async function expand({root,pins,roster}) {
+  const offer=live(0,['invite','eve']).stdout;
+  const claim=cli(4,['claim',root],offer).stdout;
+  const next=live(0,['approve',pins[4]],claim).stdout;
+  const fake=JSON.parse(next);
+  delete fake.edits[0].votes[0];
+  fake.edits[0].votes={};
+  live(1,['update'],JSON.stringify(fake),true);
+  for(const i of initial.slice(1)) live(i,['update'],next);
+  cli(4,['install'],next);
+  for(const i of initial) compose(i,['restart','-t','1','node']);
+  compose(4,['up','-d','--no-build']);
+  await delay(6000);
+  live(1,['update'],roster,true);
+  const move=live(4,['prepare-move',router+':9010','eve']);
+  const moved=live(0,['move',fingerprint(move)],move.stdout).stdout;
+  for(const i of others) live(i,['update'],moved);
+  for(const i of all) compose(i,['restart','-t','1','node']);
+  await delay(6500);
+  live(0,['retire','bob'],undefined,true);
+  console.log('Quorum enrollment, tamper rejection, rollback rejection, TLS relocation and voter retirement guard passed.');
+}
+const router = prefix + 'router';
+const project = i => prefix + i;
+const name = i => project(i) + '-node-1';
+const path = i => resolve('target',prefix,hosts[i]);
+const origin = (i,readOnly=false) => 'http://localhost:' + ((readOnly?18600:18400)+i);
+const contents = i => Buffer.from('Private file on ' + hosts[i]);
+console.log('Testing',prefix);
+function docker(args, env = {}, input, fail = false) {
+  const p = spawnSync('docker', args, {env:{...process.env,...env},encoding:'utf8',input,timeout:90000});
+  if (fail ? !p.status : p.status !== 0) throw Error('Unexpected docker result: ' + p.stderr.slice(-1400));
+  return p;
+}
+function compose(i, args, input, fail) {
+  return docker(['compose','-p',project(i),'-f','compose.host.yaml','-f','compose.volume.yaml','-f','compose.recovery.yaml',...args], {
+    SPAREROOM_QUOTA_BYTES:i===4&&draining?'0':'10737418240',
+    SPAREROOM_SOURCE:path(i), SPAREROOM_BIND:'127.0.0.1',SPAREROOM_IMAGE:'spareroom:host',
+    SPAREROOM_RECOVERY_PORT:String(18600+i), SPAREROOM_RECOVERY_ORIGIN:origin(i,true),
+    SPAREROOM_PORT:String(18400+i), SPAREROOM_PEER_PORT:String(18500+i), SPAREROOM_INTERVAL:'0',
+  },input,fail);
+}
+function cli(i, args, input, fail) {
+  return compose(i,['run','--no-deps','--rm','-T','node',...args],input,fail);
+}
+const fingerprint = p => p.stderr.match(/fingerprint ([a-f0-9]{64})/)[1];
+function enroll() {
+  const pins = hosts.map((login,i) => {
+    mkdirSync(path(i));
+    writeFileSync(path(i)+'/'+login+'.txt', contents(i));
+    writeFileSync(path(i)+'/large.bin',Buffer.alloc(4194305,i+1));
+    return fingerprint(cli(i,['init',login,router+':'+(9000+i)]));
+  });
+  const root = fingerprint(cli(0,['found']));
+  assert.equal(JSON.parse(cli(0,['cluster-fingerprint']).stdout),root);
+  for (const i of initial.slice(1)) {
+    if (i===1) {
+      const revoked=cli(0,['invite',hosts[i]]);
+      const signed=cli(i,['claim',root],revoked.stdout).stdout;
+      cli(0,['revoke',revoked.stderr.match(/Invitation ID ([a-f0-9]{64})/)[1]]);
+      cli(0,['approve',pins[i]],signed,true);
+    }
+    const offer = cli(0,['invite',hosts[i]]).stdout;
+    if (i === 1) cli(i,['claim','0'.repeat(64)],offer,true);
+    const claim = cli(i,['claim',root],offer).stdout;
+    if (i === 1) cli(0,['approve',pins[2]],claim,true);
+    cli(0,['approve',pins[i]],claim);
+    if (i === 1) cli(0,['approve',pins[i]],claim.replace('"signature"','"invalid"'),true);
+  }
+  const roster = cli(0,['seal']).stdout;
+  cli(1,['install'],roster.replace('alice','mallory'),true);
+  for (const i of initial.slice(1)) cli(i,['install'],roster);
+  return {root,pins,roster};
+}
+
+// This TCP forwarder has no TLS keys. Each host sees a different network.
+function network() {
+  const relays = hosts.map((_,i)=>[9000+i,name(i)]);
+  relays.push([9010,name(4)]);
+  const code = `const net=require('node:net');
+    for (const [port,host] of ${JSON.stringify(relays)}) net.createServer(down=>{
+      const up=net.connect(8443,host);
+      down.on('error',()=>up.destroy()); up.on('error',()=>down.destroy());
+      down.pipe(up).pipe(down);
+    }).listen(port);`;
+  docker(['run','--name',router,'--network',project(0)+'_default','-d','node:22-alpine','node','-e',code]);
+  for (const i of others) docker(['network','connect',project(i)+'_default',router]);
+  for (const i of initial) compose(i,['up','-d','--no-build']);
+}
+
+const credentials = hosts.map(()=>randomBytes(32).toString('hex'));
+let browser;
+async function login(i, owner, setup=false, readOnly=false) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(35000);
+  page.on('pageerror',e=>console.log(e.message));
+  page.on('response',r=>{if(!r.ok()) console.log(r.status(),r.request().postDataJSON()?.op)});
+  await page.addInitScript(()=>{delete window.showSaveFilePicker;});
+  await page.goto(origin(i,readOnly));
+  await page.click('#continue');
+  await page.waitForSelector('#user');
+  if (setup) {
+    const code=compose(i,['exec','-T','node','cat','/state/setup']).stdout.trim();
+    await page.fill('#code',code);
+    await page.fill('#confirm',credentials[i]);
+  } else {
+    if(await page.isVisible('#existing')) await page.click('#existing');
+    await page.fill('#user',hosts[owner]);
+  }
+  await page.fill('#pass',credentials[owner]);
+  await page.click('#submit');
+  await page.waitForSelector('#workspace');
+  if (setup) await page.locator('#job').filter({hasText:'Complete'}).waitFor();
+  await page.locator('.file').filter({hasText:hosts[owner]+'.txt'}).waitFor();
+  assert.equal(await page.isVisible('#backup'),i===owner&&!readOnly);
+  return page;
+}
+async function download(page,owner) {
+  const next=page.waitForEvent('download');
+  await page.locator('.file').filter({hasText:hosts[owner]+'.txt'}).getByRole('button').click();
+  assert.deepEqual(readFileSync(await (await next).path()),contents(owner));
+}
+async function request(page,i,data,readOnly=false) {
+  return page.request.post(origin(i,readOnly)+'/api',{headers:{origin:origin(i,readOnly)},data});
+}
+try {
+  mkdirSync('target',{recursive:true});
+  mkdirSync(resolve('target',prefix));
+  const genesis=enroll();
+  network();
+  browser=await chromium.launch({channel:process.env.BROWSER_CHANNEL,headless:true});
+  await delay(5500);
+  await expand(genesis);
+  const alice=await login(0,0,true);
+  const bob=await login(1,1,true);
+  await download(alice,0);
+  const index=await (await request(alice,0,{op:'index',seq:1})).json();
+  const foreign=index.dependencies.find(dep=>dep.kind===1);
+  assert.equal((await request(bob,1,{op:'object',seq:1,kind:1,id:foreign.id,attempt:0})).status(),403);
+  console.log('Independent snapshots and known-ID cross-account denial verified.');
+  const carol=await login(2,2,true);
+  assert.equal((await request(alice,0,{op:'status'},true)).status(),403);
+  const portal=await login(0,0,false,true);
+  for(const op of ['backup','setup']) assert.equal((await request(portal,0,{op},true)).status(),403);
+  const status=await (await request(portal,0,{op:'status'},true)).json();
+  assert.deepEqual(status.peers,[]);
+  assert.deepEqual(status.workers,[]);
+  const old=credentials[0];
+  credentials[0]=randomBytes(32).toString('hex');
+  await alice.click('#security summary');
+  await alice.fill('#oldPass',old);
+  await alice.fill('#newPass',credentials[0]);
+  await alice.fill('#repeatPass',credentials[0]);
+  await alice.click('#rotate button');
+  await alice.locator('#message').filter({hasText:'Passphrase changed'}).waitFor();
+  assert.equal((await request(portal,0,{op:'status'},true)).status(),403);
+  await portal.close();
+  const changed=await login(4,0,false,true);
+  await download(changed,0);
+  await changed.click('#logout');
+  await changed.waitForSelector('#gate');
+  await changed.click('#continue');
+  await changed.fill('#user','alice');
+  await changed.fill('#pass',old);
+  await changed.click('#submit');
+  await changed.locator('#message').filter({hasText:'Could not unlock'}).waitFor();
+  await changed.close();
+  console.log('Login key rotated, remote recovery verified, prior passphrase and session refused.');
+  console.log('Separate read-only listener refused private cookies, setup and owner backups.');
+  await alice.close();
+  await bob.close();
+  compose(0,['stop','-t','2','node']);
+  compose(1,['stop','-t','2','node']);
+  await delay(1000);
+  const restore=await login(2,0,false,true);
+  await download(restore,0);
+  assert.equal((await request(restore,2,{op:'backup'},true)).status(),403);
+  await restore.close();
+  console.log('Recovered through a surviving host with source and two voters offline. Remote backup refused.');
+  await carol.click('#backup');
+  await carol.locator('#job').filter({hasText:'voting majority'}).waitFor({timeout:55000});
+  assert.equal(await carol.locator('#versions option').count(),1);
+  console.log('Minority publication blocked despite two eligible storage zones.');
+  compose(0,['start','node']);
+  compose(1,['start','node']);
+  await delay(5000);
+  await carol.click('#backup');
+  await carol.waitForFunction(()=>document.querySelectorAll('#versions option').length===2);
+  await download(carol,2);
+  const returning=await login(0,0);
+  await returning.waitForFunction(()=>document.querySelectorAll('#versions option').length>=2);
+  await download(returning,0);
+  console.log('Durable voter restart, re-election and next snapshot verified.');
+  const second=await (await request(returning,0,{op:'index',seq:2})).json();
+  const chunks=second.dependencies.filter(dep=>dep.kind===1).map(dep=>dep.id);
+  assert.equal(chunks.length,3);
+  const countCopies=()=>{
+    const files=[2,3,4].map(i=>compose(i,['exec','-T','node','find','/storage/chunks','-type','f']).stdout);
+    return chunks.map(id=>files.filter(paths=>paths.includes('/'+id+'\n')).length);
+  };
+  await returning.close();
+  live(4,['drain','apply'],undefined,true);
+  draining=true;
+  compose(4,['up','-d','--no-build','--timeout','1']);
+  await delay(2000);
+  const preview=live(4,['drain','preview']).stdout;
+  assert.match(preview,/^[1-9]\d* published/);
+  const drain=live(4,['drain','apply']).stdout;
+  assert.match(drain,/[1-9]\d* released/);
+  assert.match(live(4,['drain','preview']).stdout,/^0 published/);
+  console.log('Drain verified current voter copies and released the outgoing generations.',drain.trim());
+  await carol.close();
+  // Only this random project and these two files were created for the drill.
+  compose(0,['stop','-t','1','node']);
+  compose(0,['rm','-f','node']);
+  docker(['volume','rm',project(0)+'_state',project(0)+'_worker-data']);
+  unlinkSync(path(0)+'/alice.txt');
+  unlinkSync(path(0)+'/large.bin');
+  compose(1,['stop','-t','1','node']);
+  const fresh=await login(4,0,false,true);
+  await fresh.waitForFunction(()=>document.querySelectorAll('#versions option').length===2);
+  await download(fresh,0);
+  const large=fresh.waitForEvent('download');
+  await fresh.locator('.file').filter({hasText:'large.bin'}).getByRole('button').click();
+  assert.deepEqual(readFileSync(await (await large).path()),Buffer.alloc(4194305,1));
+  console.log('Fresh browser restored both files after deleting the disposable source and state with a second host offline.');
+  const deadline=Date.now()+110000;
+  let copies=countCopies();
+  while(copies.some(n=>n<2) && Date.now()<deadline){
+    await delay(5000);
+    copies=countCopies();
+  }
+  assert.ok(copies.every(n=>n>=2),JSON.stringify(copies));
+  console.log('All snapshot chunks present on at least two surviving hosts without the source.');
+} catch(error) {
+  for(const context of browser?.contexts()??[])for(const page of context.pages()){
+    console.error((await page.locator('body').innerText().catch(()=>'' )).slice(-900));
+  }
+  for (const i of all) {
+    const p=spawnSync('docker',['logs','--tail','12',name(i)],{encoding:'utf8'});
+    console.log(hosts[i],p.stderr.slice(-800));
+  }
+  throw error;
+} finally {
+  await browser?.close();
+  spawnSync('docker',['rm','-f',router]);
+  for (const i of all) compose(i,['down','--timeout','1','--volumes']);
+}

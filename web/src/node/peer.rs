@@ -1,0 +1,506 @@
+use super::*;
+use rustls::{ClientConnection, ServerConnection, StreamOwned};
+use sha2::{Digest, Sha256};
+use spareroom_storage::{
+    Kind, ObjectId, Store, admission::Admission, receiver::Receiver, volume::Volume,
+};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum Request {
+    Status,
+    Page(u64),
+    Publish,
+    Raft,
+    Attest,
+    Credential(u64),
+    Cached(u64),
+    Cache,
+    Copy(u64, String),
+    Release(u64, String),
+    Put(u8),
+    Resume(String, u64),
+    Check(u64, String),
+    Get(u64, String),
+}
+#[derive(Serialize, Deserialize)]
+pub(super) struct Status {
+    pub count: usize,
+    pub tip: String,
+    pub repaired: u64,
+    pub occupied: u64,
+    pub temporary: u64,
+    pub free: u64,
+    pub quota: u64,
+}
+
+fn send(mut stream: impl Write, data: &[u8]) -> io::Result<()> {
+    if data.len() > MAX_INDEX {
+        return Err(invalid());
+    }
+    stream.write_all(&(data.len() as u32).to_be_bytes())?;
+    stream.write_all(data)?;
+    stream.flush()
+}
+fn receive(mut stream: impl Read, bound: usize) -> io::Result<Vec<u8>> {
+    let mut len = [0; 4];
+    stream.read_exact(&mut len)?;
+    let size = u32::from_be_bytes(len) as usize;
+    if size > bound {
+        return Err(invalid());
+    }
+    let mut data = vec![0; size];
+    stream.read_exact(&mut data)?;
+    Ok(data)
+}
+fn deadlines(socket: &TcpStream) -> io::Result<()> {
+    socket.set_read_timeout(Some(Duration::from_secs(20)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(20)))?;
+    socket.set_nodelay(true)
+}
+
+impl Node {
+    pub(super) fn rpc(&self, slot: usize, request: Request, body: &[u8]) -> io::Result<Vec<u8>> {
+        self.net.rpc(self.namespace, slot, request, body)
+    }
+}
+impl Network {
+    pub(super) fn rpc(
+        &self,
+        namespace: usize,
+        slot: usize,
+        request: Request,
+        body: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        if self.retired.contains(&slot) {
+            return Err(invalid());
+        }
+        let worker = self.members.get(slot).ok_or_else(invalid)?;
+        let cooldown = &self.retry_after[slot];
+        if cooldown.load(Ordering::Relaxed) > now()? {
+            return Err(io::Error::other("worker offline"));
+        }
+        let target = if Some(slot) == self.local {
+            "127.0.0.1:8443"
+        } else {
+            &worker.address
+        };
+        let socket = target
+            .to_socket_addrs()
+            .and_then(|addresses| {
+                addresses
+                    .take(4)
+                    .find_map(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok())
+                    .ok_or_else(|| io::Error::other("peer unreachable"))
+            })
+            .inspect_err(|_| {
+                cooldown.store(now().unwrap_or_default() + 3, Ordering::Relaxed);
+            })?;
+        // An unreachable peer behind a relay can accept TCP but never
+        // finish TLS. Keep the handshake shorter than object transfer.
+        socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(3)))?;
+        socket.set_nodelay(true)?;
+        let conn = ClientConnection::new(
+            self.client.clone(),
+            worker.name.clone().try_into().map_err(|_| invalid())?,
+        )
+        .map_err(io::Error::other)?;
+        let mut stream = StreamOwned::new(conn, socket);
+        while stream.conn.is_handshaking() {
+            stream.conn.complete_io(&mut stream.sock).inspect_err(|_| {
+                cooldown.store(now().unwrap_or_default() + 5, Ordering::Relaxed);
+            })?;
+        }
+        deadlines(&stream.sock)?;
+        peer_tls::peer_leaf(&stream.conn, &decode(&worker.cert)?)?;
+        let bound = match request {
+            Request::Page(_) => MAX_INDEX,
+            Request::Credential(_) | Request::Cached(_) => 65536,
+            Request::Get(..) => spareroom_protocol::envelope::MAX_ENVELOPE,
+            _ => 1024,
+        };
+        if self.local.is_some() {
+            stream.write_all(b"SRP2")?;
+            stream.write_all(&self.cluster)?;
+            stream.write_all(&[namespace as u8])?;
+        } else {
+            stream.write_all(b"SRP1")?;
+        }
+        send(&mut stream, &serde_json::to_vec(&request)?)?;
+        send(&mut stream, body)?;
+        receive(stream, bound)
+    }
+}
+impl Node {
+    pub(super) fn status(&self, worker: usize) -> io::Result<Status> {
+        Ok(serde_json::from_slice(&self.rpc(
+            worker,
+            Request::Status,
+            &[],
+        )?)?)
+    }
+    pub(super) fn fetch(
+        &self,
+        seq: u64,
+        object: &history::Object,
+        attempt: usize,
+    ) -> io::Result<Vec<u8>> {
+        let mut replicas = object.receipts.keys().copied().collect::<Vec<_>>();
+        // Other workers may have gained a copy through additive repair.
+        for i in self.workers() {
+            if self.eligible(i) && !replicas.contains(&i) {
+                replicas.push(i)
+            }
+        }
+        let worker = *replicas.get(attempt).ok_or_else(invalid)?;
+        let data = self.rpc(worker, Request::Get(seq, object.id.clone()), &[])?;
+        if data.len() as u64 != object.bytes || hex(&Sha256::digest(&data)) != object.id {
+            return Err(invalid());
+        }
+        Ok(data)
+    }
+}
+struct Worker {
+    nodes: Nodes,
+    slot: usize,
+    repaired: AtomicU64,
+    receiver: Mutex<Receiver>,
+    volume: Volume,
+    quota: u64,
+    gate: Admission,
+}
+impl Worker {
+    fn resume(&self, node: &Node, dep: Dependency) -> io::Result<Vec<u8>> {
+        let claim = history::claim(node, self.slot, dep)?;
+        let mut signed = Vec::new();
+        if let Ok(receipt) = self.receiver.lock().map_err(|_| invalid())?.resume(claim) {
+            signed.extend(receipt);
+        }
+        Ok(signed)
+    }
+
+    fn repair(&self, node: &Node) -> io::Result<()> {
+        if node.home() {
+            return Ok(());
+        }
+        node.sync()?;
+        if !node.eligible(self.slot) {
+            return Ok(());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for seq in (1..=node.count() as u64).rev() {
+            let page = node.page(seq)?;
+            for object in &page.index.dependencies {
+                let dep = object.dep()?;
+                if !seen.insert(dep.id) || !self.resume(node, dep)?.is_empty() {
+                    continue;
+                }
+                // Missing locally. Count only fresh verified copies elsewhere.
+                let mut good = std::collections::BTreeMap::new();
+                for slot in node.workers() {
+                    if slot == self.slot || !node.eligible(slot) {
+                        continue;
+                    }
+                    if let Ok(receipt) = node.rpc(slot, Request::Check(seq, object.id.clone()), &[])
+                        && history::verify_receipt(node, slot, dep, &receipt).is_ok()
+                    {
+                        good.insert(node.zone(slot), slot);
+                    }
+                }
+                if good.len() != 1 || good.contains_key(&node.zone(self.slot)) {
+                    continue;
+                }
+                let donor = *good.values().next().ok_or_else(invalid)?;
+                let Ok(bytes) = node.rpc(donor, Request::Get(seq, object.id.clone()), &[]) else {
+                    continue;
+                };
+                if bytes.len() as u64 != dep.bytes || hex(&Sha256::digest(&bytes)) != object.id {
+                    continue;
+                }
+                let claim = history::claim(node, self.slot, dep)?;
+                match self
+                    .receiver
+                    .lock()
+                    .map_err(|_| invalid())?
+                    .receive_admitted(claim, &bytes[..], &self.gate, 32768, || {
+                        self.volume.sample()
+                    }) {
+                    Ok(_) => {
+                        self.repaired.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("Verified additive repair of {} bytes", dep.bytes);
+                    }
+                    Err(error) => eprintln!("Repair blocked: {error}"),
+                }
+            }
+        }
+        Ok(())
+    }
+    fn copy_for_drain(
+        &self,
+        node: &Node,
+        seq: u64,
+        id: String,
+        donor: usize,
+    ) -> io::Result<Vec<u8>> {
+        if !node.net.voters.contains(&self.slot)
+            || node.net.voters.contains(&donor)
+            || !node.eligible(self.slot)
+            || !node.eligible(donor)
+        {
+            return Err(invalid());
+        }
+        let dep = node.page(seq)?.object(&id)?.dep()?;
+        let existing = self.resume(node, dep)?;
+        if !existing.is_empty() {
+            return Ok(existing);
+        }
+        let receipt = node.rpc(donor, Request::Check(seq, id.clone()), &[])?;
+        history::verify_receipt(node, donor, dep, &receipt)?;
+        let bytes = node.rpc(donor, Request::Get(seq, id), &[])?;
+        let claim = history::claim(node, self.slot, dep)?;
+        Ok(self
+            .receiver
+            .lock()
+            .map_err(|_| invalid())?
+            .receive_admitted(claim, &bytes[..], &self.gate, 32768, || {
+                self.volume.sample()
+            })
+            .map_err(io::Error::other)?
+            .to_vec())
+    }
+
+    fn release(&self, node: &Node, seq: u64, id: String, body: &[u8]) -> io::Result<Vec<u8>> {
+        if self.quota != 0 || !body.is_empty() {
+            return Err(invalid());
+        }
+        let page = node.page(seq)?;
+        let obj = page.object(&id)?;
+        let claim = history::claim(node, self.slot, obj.dep()?)?;
+        drain::protect(&self.nodes, node, seq, obj, self.slot)?;
+        self.receiver
+            .lock()
+            .map_err(|_| invalid())?
+            .release(claim)
+            .map_err(io::Error::other)?;
+        Ok(b"ok".to_vec())
+    }
+    fn handle(&self, socket: TcpStream) -> io::Result<()> {
+        deadlines(&socket)?;
+        let net = &self.nodes[0].net;
+        let conn = ServerConnection::new(net.server.clone()).map_err(io::Error::other)?;
+        let mut stream = StreamOwned::new(conn, socket);
+        let mut magic = [0; 4];
+        stream.read_exact(&mut magic)?;
+        let namespace = if net.local.is_some() {
+            if &magic != b"SRP2" {
+                return Err(invalid());
+            }
+            let mut cluster = [0; 16];
+            stream.read_exact(&mut cluster)?;
+            if cluster != net.cluster {
+                return Err(invalid());
+            }
+            let mut slot = [0];
+            stream.read_exact(&mut slot)?;
+            slot[0] as usize
+        } else {
+            if &magic != b"SRP1" {
+                return Err(invalid());
+            }
+            0
+        };
+        let node = self.nodes.get(namespace).ok_or_else(invalid)?;
+        let sender = net
+            .members
+            .iter()
+            .chain(&net.extra)
+            .position(|member| {
+                decode(&member.cert)
+                    .is_ok_and(|cert| peer_tls::peer_leaf(&stream.conn, &cert).is_ok())
+            })
+            .ok_or_else(invalid)?;
+        if net.retired.contains(&sender) {
+            return Err(invalid());
+        }
+        let source = if net.local.is_some() {
+            sender == namespace
+        } else {
+            sender == net.members.len()
+        };
+        let request: Request = serde_json::from_slice(&receive(&mut stream, 256)?)?;
+        let bound = match request {
+            Request::Raft if net.voters.contains(&sender) && net.local.is_some() => 2 * 1024 * 1024,
+            Request::Attest | Request::Cache if source && net.local.is_some() => 65536,
+            Request::Release(..) if sender == self.slot && net.local.is_some() => 65536,
+            Request::Publish if source => MAX_INDEX,
+            Request::Put(_) if source => spareroom_protocol::envelope::MAX_ENVELOPE,
+            _ => 0,
+        };
+        let body = receive(&mut stream, bound)?;
+        let result = match request {
+            Request::Raft if net.local.is_some() && net.voters.contains(&sender) => {
+                net.consensus
+                    .get()
+                    .ok_or_else(invalid)?
+                    .receive(sender, &body, net)?;
+                vec![]
+            }
+            Request::Attest if source && net.local.is_some() => net
+                .consensus
+                .get()
+                .ok_or_else(invalid)?
+                .attest(node, &body)?,
+            Request::Credential(seq) if net.local.is_some() => net
+                .consensus
+                .get()
+                .ok_or_else(invalid)?
+                .credential(node, seq)?,
+            Request::Cached(seq) if net.local.is_some() => rotation::cached(node, seq)?,
+            Request::Cache if source && net.local.is_some() => rotation::cache(node, &body)?,
+            Request::Copy(seq, id) if net.local.is_some() => {
+                self.copy_for_drain(node, seq, id, sender)?
+            }
+            Request::Release(seq, id) if sender == self.slot && net.local.is_some() => {
+                self.release(node, seq, id, &body)?
+            }
+            Request::Status => {
+                let usage = self.volume.sample()?;
+                let history = node.history.lock().unwrap();
+                serde_json::to_vec(&Status {
+                    count: history.len(),
+                    tip: history
+                        .last()
+                        .map(|page| page.signature.clone())
+                        .unwrap_or_default(),
+                    repaired: self.repaired.load(Ordering::Relaxed),
+                    occupied: usage.occupied,
+                    temporary: usage.temporary,
+                    free: usage.free,
+                    quota: self.quota,
+                })?
+            }
+            Request::Page(seq) => node.page(seq)?.encode()?,
+            Request::Publish if source => {
+                node.append(&body)?;
+                b"ok".to_vec()
+            }
+            Request::Put(kind) if source && node.eligible(self.slot) => {
+                let dep = Dependency {
+                    kind: history::kind(kind)?,
+                    bytes: body.len() as u64,
+                    id: Sha256::digest(&body).into(),
+                };
+                let claim = history::claim(node, self.slot, dep)?;
+                self.receiver
+                    .lock()
+                    .map_err(|_| invalid())?
+                    .receive_admitted(claim, &body[..], &self.gate, 32768, || self.volume.sample())
+                    .map_err(io::Error::other)?
+                    .to_vec()
+            }
+            Request::Resume(digest, bytes) if source => self.resume(
+                node,
+                Dependency {
+                    id: fixed(&digest)?,
+                    kind: ObjectKind::Chunk,
+                    bytes,
+                },
+            )?,
+            Request::Check(seq, digest) => {
+                self.resume(node, node.page(seq)?.object(&digest)?.dep()?)?
+            }
+            Request::Get(seq, digest) => {
+                let page = node.page(seq)?;
+                let dep = page.object(&digest)?.dep()?;
+                let kind = match dep.kind {
+                    ObjectKind::Chunk => Kind::Chunk,
+                    ObjectKind::Metadata => Kind::Metadata,
+                };
+                Store::open("/storage")?.read_verified(
+                    kind,
+                    ObjectId::from_digest(dep.id),
+                    dep.bytes,
+                )?
+            }
+            _ => return Err(invalid()),
+        };
+        send(stream, &result)
+    }
+}
+
+pub(super) fn serve(nodes: Nodes) -> io::Result<()> {
+    let net = &nodes[0].net;
+    let slot = net.slot().ok_or_else(invalid)?;
+    let quota = std::env::var("QUOTA_BYTES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(invalid)?;
+    let receiver = Receiver::open(
+        Store::open("/storage")?,
+        "/state",
+        net.cluster,
+        net.me.device,
+        net.signing.clone(),
+    )
+    .map_err(io::Error::other)?;
+    let audit = receiver.inventory().map_err(io::Error::other)?;
+    eprintln!(
+        "{} inventory: {} objects, {} bytes, {} staging bytes",
+        net.me.name,
+        audit.files.len(),
+        audit.occupied,
+        audit.temporary
+    );
+    let worker = Arc::new(Worker {
+        nodes,
+        slot,
+        repaired: AtomicU64::new(0),
+        receiver: Mutex::new(receiver),
+        volume: Volume::open("/storage")?,
+        quota,
+        gate: Admission::new(quota),
+    });
+    let listener = TcpListener::bind("0.0.0.0:8443")?;
+    // Bound concurrent frames and filesystem work, including unauthenticated handshakes.
+    std::thread::spawn(move || {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                loop {
+                    std::thread::sleep(Duration::from_secs(45));
+                    for node in worker.nodes.iter() {
+                        if let Err(e) = worker.repair(node) {
+                            eprintln!("Repair scan failed: {e}");
+                        }
+                    }
+                }
+            });
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    for socket in listener.incoming().flatten() {
+                        if let Err(error) = worker.handle(socket) {
+                            eprintln!("Peer operation failed: {error}");
+                        }
+                    }
+                });
+            }
+        })
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn frames_reject_overflow_and_short_payloads_before_dispatch() {
+        assert!(receive(&[255; 4][..], MAX_INDEX).is_err());
+        assert!(receive(&[0, 0, 0, 2, 1][..], 2).is_err());
+        let mut frame = vec![];
+        send(&mut frame, b"ok").unwrap();
+        assert_eq!(frame, [0, 0, 0, 2, b'o', b'k']);
+        assert_eq!(receive(frame.as_slice(), 2).unwrap(), b"ok");
+        assert!(receive(frame.as_slice(), 0).is_err());
+    }
+}

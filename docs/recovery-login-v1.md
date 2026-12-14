@@ -1,5 +1,7 @@
 # Local recovery proof v1
 
+The [local cluster](local-cluster.md) integrates the protocol below with browser unlock, consent, scoped reads and logout on loopback. The public HTTPS router remains a separate, incomplete adapter.
+
 The gateway challenges a browser that has unlocked its recovery signing key locally. The server-side component never needs a password or account private key. This is proof of possession only, not a public login endpoint or a completed password-recovery implementation.
 
 Pure Ed25519 signs 162 bytes: ASCII `SpareRoomReadAuth` (17), version `1` (1), cluster, account, gateway owner and gateway device (16 each), browser-flow ID (32), OS-random challenge nonce (32), recovery-key revision (8) and expiry in Unix seconds (8). Integers are unsigned big-endian. The browser must match the challenge fields to its intended account, pinned gateway, flow and recovery key before signing. The gateway derives the flow from its private server-side browser context; possession of the serialized flow ID is not authentication.

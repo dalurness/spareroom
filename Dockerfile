@@ -22,14 +22,21 @@ RUN cargo fmt --all -- --check
 RUN cargo clippy --locked --workspace --all-targets -- -D warnings
 
 FROM workspace AS build
-RUN cargo build --locked --release -p spareroom-web --bins
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/build/target cargo build --locked --release -p spareroom-web --bins && cp target/release/preflight target/release/spareroom-web /tmp/
 
 FROM debian:bookworm-slim
-RUN mkdir -p /state /backup /storage /app && chown 10001:10001 /state && chmod 700 /state
+RUN mkdir -p /backup /app && mkdir -m 700 /state /storage /source /worker1 /worker2 /worker3 /recovery && chown 10001:10001 /state /storage /source /worker1 /worker2 /worker3 /recovery
 WORKDIR /app
-COPY --from=build /build/target/release/preflight /usr/local/bin/
-COPY --from=build /build/target/release/spareroom-web /usr/local/bin/
+COPY --from=build /tmp/preflight /usr/local/bin/
+COPY --from=build /tmp/spareroom-web /usr/local/bin/
+COPY --from=build /usr/bin/openssl /usr/bin/
+COPY --from=build /usr/lib/*/libcrypto.so.3 /usr/lib/
+COPY --from=build /usr/lib/*/libssl.so.3 /usr/lib/
+COPY --from=build /etc/ssl/openssl.cnf /etc/ssl/openssl.cnf
+COPY deploy/init.sh deploy/host.sh LICENSE /app/
+COPY web/assets/vendor/hash-wasm.LICENSE web/assets/vendor/NOTICES /app/
+ENV OPENSSL_CONF=/etc/ssl/openssl.cnf
 USER 10001:10001
 ENV SERVER_HOST=0.0.0.0 SERVER_PORT=8000 APP_URL=http://localhost:8000
 EXPOSE 8000
-ENTRYPOINT ["sh", "-ec", "preflight && exec spareroom-web"]
+ENTRYPOINT ["sh", "-ec", "preflight --startup && exec spareroom-web"]

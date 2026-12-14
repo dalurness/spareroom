@@ -1,23 +1,66 @@
+name: spareroom
+x-runtime: &runtime
+  image: spareroom:local
+  user: "10001:10001"
+  restart: unless-stopped
+  dns_opt: ["timeout:1", "attempts:1"]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  read_only: true
+  tmpfs: [/tmp]
+x-worker: &worker
+  <<: *runtime
+  environment:
+    QUOTA_BYTES: ${SPAREROOM_QUOTA_BYTES:-10737418240}
 services:
-  node:
-    build: .
-    ports:
-      - "127.0.0.1:8000:8000"
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
+  init:
+    <<: *runtime
+    restart: "no"
+    profiles: [setup]
+    entrypoint: [sh, /app/init.sh]
     volumes:
+      - source-state:/source
+      - worker1-state:/worker1
+      - worker2-state:/worker2
+      - worker3-state:/worker3
+      - recovery-state:/recovery
+  worker1:
+    <<: *worker
+    volumes: [worker1-state:/state, worker1-files:/storage]
+  worker2:
+    <<: *worker
+    volumes: [worker2-state:/state, worker2-files:/storage]
+  worker3:
+    <<: *worker
+    volumes: [worker3-state:/state, worker3-files:/storage]
+  source:
+    <<: *runtime
+    build: .
+    environment:
+      APP_URL: http://localhost:${SPAREROOM_PORT:-8000}
+      BACKUP_INTERVAL: ${SPAREROOM_INTERVAL:-3600}
+    ports: ["127.0.0.1:${SPAREROOM_PORT:-8000}:8000"]
+    depends_on: [worker1, worker2, worker3]
+    volumes:
+      - source-state:/state
       - type: bind
-        source: ${SPAREROOM_SOURCE:?Specify a synthetic source directory}
+        source: ${SPAREROOM_SOURCE:-./backup}
         target: /backup
         read_only: true
         bind:
           create_host_path: false
-      - type: bind
-        source: ${SPAREROOM_STORAGE:?Specify an empty storage directory}
-        target: /storage
-        bind:
-          create_host_path: false
-      - state:/state
+  recovery:
+    <<: *runtime
+    ports: ["127.0.0.1:${SPAREROOM_RECOVERY_PORT:-8001}:8000"]
+    environment:
+      APP_URL: http://localhost:${SPAREROOM_RECOVERY_PORT:-8001}
+    volumes: [recovery-state:/state]
 volumes:
-  state:
+  source-state:
+  worker1-state:
+  worker2-state:
+  worker3-state:
+  worker1-files:
+  worker2-files:
+  worker3-files:
+  recovery-state:

@@ -1,0 +1,35 @@
+name: spareroom-host
+services:
+  node:
+    build: .
+    image: ${SPAREROOM_IMAGE:-spareroom:host}
+    entrypoint: [sh, /app/host.sh]
+    user: "10001:10001"
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    dns_opt: ["timeout:2","attempts:1"]
+    ports:
+      - "127.0.0.1:${SPAREROOM_PORT:-8000}:8000"
+      - "${SPAREROOM_BIND:-127.0.0.1}:${SPAREROOM_PEER_PORT:-8443}:8443"
+    environment:
+      APP_URL: http://localhost:${SPAREROOM_PORT:-8000}
+      BACKUP_INTERVAL: ${SPAREROOM_INTERVAL:-3600}
+      QUOTA_BYTES: ${SPAREROOM_QUOTA_BYTES:-10737418240}
+    volumes:
+      - state:/state
+      - type: bind
+        source: ${SPAREROOM_SOURCE:-./backup}
+        target: /backup
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SPAREROOM_STORAGE:-./storage-data}
+        target: /storage
+        bind:
+          create_host_path: false
+volumes:
+  state:

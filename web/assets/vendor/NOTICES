@@ -1,0 +1,41 @@
+hash-wasm 4.12.0, dist/argon2.umd.min.js and dist/sha256.umd.min.js
+
+/* sha256.c - an implementation of SHA-256/224 hash functions
+ * based on FIPS 180-3 (Federal Information Processing Standart).
+ *
+ * Copyright (c) 2010, Aleksey Kravchenko <rhash.admin@gmail.com>
+ *
+ * Permission to use, copy, modify, and/or distribute this software for any
+ * purpose with or without fee is hereby granted.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+ * REGARD TO THIS SOFTWARE  INCLUDING ALL IMPLIED WARRANTIES OF  MERCHANTABILITY
+ * AND FITNESS.  IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+ * INDIRECT,  OR CONSEQUENTIAL DAMAGES  OR ANY DAMAGES WHATSOEVER RESULTING FROM
+ * LOSS OF USE,  DATA OR PROFITS,  WHETHER IN AN ACTION OF CONTRACT,  NEGLIGENCE
+ * OR OTHER TORTIOUS ACTION,  ARISING OUT OF  OR IN CONNECTION  WITH THE USE  OR
+ * PERFORMANCE OF THIS SOFTWARE.
+
+ * Modified for hash-wasm by Dani Biró
+ */
+
+/*
+  Based on Golang's Argon2 implementation from crypto package
+
+  Written for hash-wasm by Dani Biró
+*/
+
+/*
+  BLAKE2 reference source code package - reference C implementations
+  Copyright 2012, Samuel Neves <sneves@dei.uc.pt>.  You may use this under the
+  terms of the CC0, the OpenSSL Licence, or the Apache Public License 2.0, at
+  your option.  The terms of these licenses can be found at:
+  - CC0 1.0 Universal : http://creativecommons.org/publicdomain/zero/1.0
+  - OpenSSL license   : https://www.openssl.org/source/license.html
+  - Apache 2.0        : http://www.apache.org/licenses/LICENSE-2.0
+
+  More information about the BLAKE2 hash function can be found at
+  https://blake2.net.
+
+  Modified for hash-wasm by Dani Biró
+*/

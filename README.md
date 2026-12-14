@@ -1,42 +1,77 @@
 # SpareRoom
 
-SpareRoom is an in-development, self-hosted backup service for people who want to exchange encrypted off-site storage with friends. The goal is to recover a file in a browser even after losing the source server and its local state.
+SpareRoom backs up a read-only folder to encrypted storage on friends' servers. Each host can protect its own files, store ciphertext for others and restore a selected file through a browser. The private UI runs on Laravel Rust 0.3.0. The optional recovery-only listener uses its Axum integration.
 
-**Prototype only.** The placement engine uses synthetic byte counts. The local worker storage crate is tested separately and is not yet connected to a distributed backup or recovery path. Do not point it at real backups or expose it publicly.
+**[Set up a multi-host group](docs/multi-host.md)** with [one container per machine](compose.host.yaml). Use 3–32 hosts across at least three independent zones, reachable on a private network. Enrollment requires signed invitations and fingerprint checks. The first three distinct zones supply Raft voters. New snapshots need a voting majority. Existing certified backups can be read without the source or a leader if the objects survive.
 
-## Verify locally with Docker Desktop
+**Early release for disposable data.** Keep independent backups. Each host has one owner and one device. The roster is fixed after enrollment. Member replacement, live credential rotation, space reclamation and independent security review remain open.
 
-From the repository root, use the Linux engine and BuildKit. The verification stage uses the pinned Rust toolchain, Node 24, temporary TLS credentials and synthetic input. It needs no host data mounts or published ports.
+## Try it on one machine
+
+The separate `compose.yaml` runs one source, three storage workers and a recovery gateway. All copies live on the same physical machine. It has separate state and cannot join a multi-host group. Keep these listeners on loopback.
+
+Use Docker Desktop in Linux mode or a Linux Docker host with Compose v2. Run these commands from the folder containing `compose.yaml`. If the cluster is already running, skip to the setup code.
+
+1. Create `backup` in this directory and put a few disposable files in it. An empty folder pauses backup. To use a different directory, set `SPAREROOM_SOURCE` in a local `.env` file before startup. Use an absolute path such as `C:/Users/me/backup-test`. Do not mount the repository, a home directory or a live database.
+2. Build the image, initialize the empty state volumes once and start the services.
+
+```sh
+docker compose build source
+docker compose run --rm init
+docker compose up -d
+```
+
+3. Get your one-time setup code locally.
+
+```sh
+docker compose exec source cat /state/setup
+```
+
+4. Open [the source](http://localhost:8000), check the address and accept the trust warning. Paste the code, choose a lowercase username and set a strong, unique passphrase of at least 16 characters. Save it securely. There is no reset. The code is removed after setup.
+5. The first backup starts immediately. Select **Back up now** after adding files. Wait for **Complete**, then sign in at [the recovery gateway](http://localhost:8001) with the same credentials. Select a snapshot, open a folder and download a file to a separate location. Use the hostname `localhost` exactly. The browser uses a secure context, WebCrypto and host-only cookies.
+
+Use a current Edge or Chrome for streaming saves. Browsers without a save picker buffer a verified download up to 64 MiB. Sessions expire after two idle minutes or ten minutes total. Sign out and remove downloaded files from borrowed computers.
+
+## Operate
+
+- Run `docker compose ps` and `docker compose logs --tail 50` to inspect the cluster. The source and gateway expose `/healthz` for liveness only.
+- Run `docker compose stop` and `docker compose start` to pause and resume. Rebuild with `docker compose build source` followed by `docker compose up -d`. Never remove the named volumes or run `docker compose down -v` on a cluster you intend to keep. Initialization refuses nonempty state.
+- The read-only bind must exist and be readable by UID 10001. Use stable directory trees. Missing, empty or unstable sources can pause a run. Links and special files are skipped. Nested mounts are rejected. Changes on the host during a scan can still yield an inconsistent view. Use a filesystem snapshot or atomic export for changing data.
+- Every completed snapshot stays in history. Unchanged chunks can be reused after workers verify the bytes and return signed receipts. New metadata, interrupted writes and abandoned reservations on disk can consume space. No automatic deletion or quota drain runs. Storage usage includes filesystem blocks and staging files. State volumes are separate.
+- After a worker outage, surviving workers check the history and repair missing encrypted copies approximately every 45 seconds, subject to quota. Verify with `docker compose logs worker1 worker2 worker3`. An offline worker, a full disk or corruption can still make an object unavailable. The worker repair counter resets on restart.
+- For a local outage drill, wait for a completed backup, run `docker compose stop source worker1`, then restore through port 8001. Bring the services back with `docker compose start worker1 source`.
+
+| Optional setting in `.env` | Default | Purpose |
+| --- | --- | --- |
+| `SPAREROOM_SOURCE` | `./backup` | Read-only source directory |
+| `SPAREROOM_INTERVAL` | `3600` | Seconds between scheduled runs, minimum 60. Use 0 for startup and manual runs only |
+| `SPAREROOM_QUOTA_BYTES` | `10737418240` | Per-worker cap in bytes. Each worker also leaves 15% disk headroom |
+| `SPAREROOM_PORT` | `8000` | Local source UI |
+| `SPAREROOM_RECOVERY_PORT` | `8001` | Local read-only recovery UI |
+
+## Verify
 
 ```sh
 docker build --target verify --progress=plain .
-docker build --tag spareroom:local .
 ```
 
-The first command runs the workspace, browser, TLS and recovery interoperability tests, formatting and Clippy. The second builds the runtime image separately. Use `--no-cache-filter verify` with Docker Buildx to rerun the checks without cached test results.
-
-## Run the prototype
-
-With [rustup](https://rustup.rs/) installed, run from the repository root:
+This runs formatting, Clippy, Rust workspace tests, Node tests, mutual TLS tests and cross-language recovery fixtures. For the [disposable browser drill](tests/container.sh), use Linux, Node 24, Docker Compose, and ports 18100 and 18101. The drill removes only its temporary project, volumes and files.
 
 ```sh
-cargo test --workspace --locked
-cargo run -p spareroom-web --locked
+npm ci --prefix tests --ignore-scripts
+tests/node_modules/.bin/playwright-core install --with-deps chromium
+bash tests/container.sh
 ```
 
-Open http://localhost:8000 to see synthetic replica coverage. The `/healthz` endpoint only checks that the process responds; it does not indicate that a backup is protected. The Laravel Rust web crate is separate from the placement simulator. If you change the listener port, set `SERVER_PORT` and `APP_URL` to match the URL you open.
+For the [five-host drill](tests/multihost.mjs), use the same browser dependencies, Docker and free loopback ports 18400–18404, 18500–18504 and 18600–18604. Five independent Compose projects communicate through a TCP forwarder on separate bridges. The test creates disposable data and removes the test containers and volumes.
 
-## Linux container smoke test
+```sh
+docker build -t spareroom:host .
+node tests/multihost.mjs
+```
 
-Use only a stable, synthetic tree. The image runs the prototype and reports inventory counts at startup. It does not yet create backups. From the repository root on a Linux Docker host with Compose v2, run `bash tests/container.sh`. The test uses sudo to assign a disposable storage directory to UID 10001 and removes its own Compose project and volume on exit.
+See [local formats and limitations](docs/local-cluster.md), the [design](DESIGN.md), [roadmap](ROADMAP.md) and [development checks](AGENTS.md). The placement simulator remains a test and research tool. The running services use real files, sockets and receipts.
 
-For a longer local trial, set `SPAREROOM_SOURCE` to an existing nonempty readable directory and `SPAREROOM_STORAGE` to a separate directory writable by UID 10001. Run `docker compose up --build`. The UI binds to host loopback on port 8000. Use `docker compose down` to stop it while retaining state.
+## License
 
-The startup check requires three distinct Linux mounts with the expected modes. It rejects nested mounts for now, including additional source mounts. It cannot detect an underlying host disk disappearing behind a bind mount or prevent concurrent host path substitutions. Use a stable test tree. The scanner reports skipped links and special files without reading file contents.
-
-## Continue development
-
-- [Worker storage](storage/src/lib.rs) installs and verifies opaque ciphertext envelopes on a local Linux volume.
-- [DESIGN.md](DESIGN.md) is the backup, deployment, and disaster recovery contract.
-- [ROADMAP.md](ROADMAP.md) tracks verified implementation milestones.
-- [AGENTS.md](AGENTS.md) lists development checks and invariants.
+[MIT](LICENSE). The self-hosted Argon2id and streaming SHA-256 modules are from hash-wasm 4.12.0. See its [license](web/assets/vendor/hash-wasm.LICENSE) and [notices](web/assets/vendor/NOTICES).

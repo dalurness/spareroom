@@ -2,7 +2,7 @@ use std::{fs, io, path::Path};
 
 const PATHS: [&str; 3] = ["/backup", "/storage", "/state"];
 
-fn validate(table: &str) -> Result<(), String> {
+fn validate_for(table: &str, paths: &[&str]) -> Result<(), String> {
     let mut found = Vec::new();
     for line in table.lines() {
         // Linux escapes whitespace and backslashes in mountinfo fields. Compare
@@ -35,7 +35,7 @@ fn validate(table: &str) -> Result<(), String> {
         }
         found.push((target, device, root));
     }
-    for required in PATHS {
+    for &required in paths {
         if !found.iter().any(|&(target, _, _)| target == required) {
             return Err(format!("missing required mount {required}"));
         }
@@ -53,16 +53,28 @@ fn contains(parent: &str, child: &str) -> bool {
 
 fn main() -> io::Result<()> {
     let table = fs::read("/proc/self/mountinfo")?;
-    validate(&String::from_utf8_lossy(&table)).map_err(io::Error::other)?;
-    for dir in PATHS {
+    let role = fs::read_to_string("/state/role")?;
+    let paths: &[&str] = match role.as_str() {
+        "host" => &PATHS,
+        "source" => &["/backup", "/state"],
+        "recovery" => &["/state"],
+        "worker1" | "worker2" | "worker3" => &["/storage", "/state"],
+        _ => return Err(io::Error::other("unrecognized node role")),
+    };
+    validate_for(&String::from_utf8_lossy(&table), paths).map_err(io::Error::other)?;
+    let startup = std::env::args().nth(1).as_deref() == Some("--startup");
+    for &dir in paths {
         let path = Path::new(dir);
         if !fs::symlink_metadata(path)?.is_dir() {
             return Err(io::Error::other(format!("expected directory {dir}")));
         }
         let first = fs::read_dir(path)?.next().transpose()?;
-        if dir == "/backup" && first.is_none() {
+        if !startup && dir == "/backup" && first.is_none() {
             return Err(io::Error::other("unexpectedly empty source"));
         }
+    }
+    if startup || !matches!(role.as_str(), "source" | "host") {
+        return Ok(());
     }
     let inventory = spareroom_web::source::scan("/backup")
         .map_err(|_| io::Error::other("source inventory unavailable or empty"))?;
@@ -76,7 +88,17 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn validate(table: &str) -> Result<(), String> {
+        validate_for(table, &PATHS)
+    }
     const OK: &str = "1 0 8:1 /src /backup ro,nosuid - ext4 /dev/a rw\n2 0 8:1 /store /storage rw - ext4 /dev/a rw\n3 0 8:1 /state /state rw - ext4 /dev/a rw\n";
+    #[test]
+    fn check_only_role_specific_mounts_and_never_accept_lost_sources() {
+        let no_source = OK.replace("/backup ro", "/gone ro");
+        assert!(validate_for(&no_source, &["/state", "/storage"]).is_ok());
+        assert!(validate_for(&no_source, &["/state", "/backup"]).is_err());
+        assert!(validate_for(&OK.replace("/state rw", "/lost rw"), &["/state"]).is_err());
+    }
     #[test]
     fn required_mounts_and_modes() {
         assert!(validate(OK).is_ok());

@@ -1,8 +1,27 @@
 # SpareRoom implementation roadmap
 
-[Design and acceptance criteria](DESIGN.md) · Status: local storage and Laravel Rust prototypes
+[Design and acceptance criteria](DESIGN.md) · Status: runnable fixed-membership multi-host deployment
 
 Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placement.rs) and [receiver checks](src/tests.rs). The simulator assumes verified writes and uses synthetic byte counts. It prefers diverse owners and uses capacity-weighted rendezvous ranking with a synthetic cluster ID and stable quota and disk limits. Cluster-wide receipt reconciliation and safe release remain open.
+
+## Local pilot evidence
+
+- [x] Run the [single-host deployment](docs/local-cluster.md) with a read-only source, persistent worker journals and separate recovery state. The [container drill](tests/container.sh) checks explicit provisioning, refusal of reinitialization and empty mount handling.
+- [x] Use real worker TLS connections, quota checks and verified receipts. Split four chunks across three workers, take a second snapshot and retain eight physical chunk files through reuse.
+- [x] Create and unlock a sealed browser account. The [account tests](web/assets/account.test.mjs) reject incorrect passwords and scopes.
+- [x] Restore a selected file and a multi-chunk file through a [fresh browser](tests/browser.mjs) with an unavailable source and worker. Verify whole-file digests, metadata-only browsing and logout. Exercise verified worker-to-worker repair on the surviving pair.
+
+These tests cover one owner in a single physical zone.
+
+## Multi-host evidence
+
+The [five-host drill](tests/multihost.mjs) uses separate Compose networks and persistent volumes on one Docker machine. It exercises the same [host image and enrollment commands](docs/multi-host.md) used across machines. The TCP forwarder has no TLS keys.
+
+- [x] Enroll five hosts and reject incorrect fingerprints, revoked invitations and a modified roster.
+- [x] Back up three independent accounts. Deny a known object ID from another account. Keep the read-only listener separate from setup, private cookies and local backup controls.
+- [x] Stop two voters including the original source, recover a file through a surviving gateway and block a new publication despite two eligible storage zones. Restart the voters, elect a leader and complete the pending snapshot.
+- [x] Delete the disposable source files, private state and worker volume. Take another voter offline, restore a small file and a multi-chunk file byte for byte in a fresh browser and verify two surviving copies of every chunk.
+- [ ] Test across independent physical hosts with real routing, storage failures and an HTTPS reverse proxy. Run the four-zone release drill with safe cleanup.
 
 ## 0. Contracts and feasibility
 

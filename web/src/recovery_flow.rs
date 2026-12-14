@@ -8,6 +8,24 @@ use crate::{
 use std::collections::{BTreeMap, VecDeque};
 
 type Id = [u8; 16];
+/// A verified local view. The HTTP layer can overlay a quorum-certified
+/// browser key change while retaining the original signed account record.
+pub trait Directory {
+    fn cluster(&self) -> Id;
+    fn lookup(&self, login: &str) -> Option<(&[u8], crate::recovery_login::AccountKey)>;
+    fn current_key(&self, account: Id) -> Option<crate::recovery_login::AccountKey>;
+}
+impl Directory for DurableCatalog {
+    fn cluster(&self) -> Id {
+        self.cluster()
+    }
+    fn lookup(&self, login: &str) -> Option<(&[u8], crate::recovery_login::AccountKey)> {
+        self.lookup(login)
+    }
+    fn current_key(&self, account: Id) -> Option<crate::recovery_login::AccountKey> {
+        self.current_key(account)
+    }
+}
 const CONSENT_TTL: u64 = 120;
 const IDLE_TTL: u64 = 120;
 const RATE_SECONDS: u64 = 60;
@@ -123,11 +141,32 @@ impl RecoveryFlow {
         Ok(ticket)
     }
 
+    /// Choose the catalog from the server-side binding. Call finish/read to
+    /// verify the session itself before disclosing anything.
+    pub fn bound_account(&self, ticket: Ticket) -> Option<Id> {
+        self.sessions
+            .get(&ticket)
+            .map(|session| session.account)
+            .or_else(|| {
+                self.pending
+                    .get(&ticket)?
+                    .challenge
+                    .map(|challenge| challenge.flow.account)
+            })
+    }
+
+    pub fn awaiting_lookup(&mut self, ticket: Ticket, now: u64) -> bool {
+        self.prune(now);
+        self.pending
+            .get(&ticket)
+            .is_some_and(|pending| pending.challenge.is_none())
+    }
+
     pub fn start(
         &mut self,
         consent: Ticket,
         login: &str,
-        catalog: &DurableCatalog,
+        catalog: &impl Directory,
         now: u64,
     ) -> Result<Start, LoginError> {
         self.prune(now);
@@ -176,7 +215,7 @@ impl RecoveryFlow {
         consent: Ticket,
         nonce: Nonce,
         signature: [u8; 64],
-        catalog: &DurableCatalog,
+        catalog: &impl Directory,
         now: u64,
     ) -> Result<Ticket, LoginError> {
         self.prune(now);
@@ -219,7 +258,7 @@ impl RecoveryFlow {
     pub fn read(
         &mut self,
         ticket: Ticket,
-        catalog: &DurableCatalog,
+        catalog: &impl Directory,
         now: u64,
     ) -> Result<ReadSession, LoginError> {
         self.prune(now);

@@ -1,0 +1,6 @@
+services:
+  node:
+    ports:
+      - "127.0.0.1:${SPAREROOM_RECOVERY_PORT:-8001}:8001"
+    environment:
+      RECOVERY_ORIGIN: ${SPAREROOM_RECOVERY_ORIGIN:?Set the exact HTTPS recovery origin}

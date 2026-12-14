@@ -1,0 +1,118 @@
+//! A voluntary zero-quota drain can release non-voter copies only.
+//! Two eligible fixed voters must retain the bytes. A voter can never
+//! execute a release or be retired, so simultaneous drains cannot count
+//! each other as replacements. No snapshot references are retired.
+use super::*;
+use peer::Request;
+use quorum::Decision;
+use std::collections::BTreeSet;
+pub fn cli(args: &[String]) -> io::Result<ExitCode> {
+    let execute = match args.get(1).map(String::as_str) {
+        Some("apply") => true,
+        None | Some("preview") => false,
+        _ => return Err(invalid()),
+    };
+    let nodes = Network::open()?;
+    let net = &nodes[0].net;
+    let slot = net.local.ok_or_else(invalid)?;
+    if net.voters.contains(&slot) {
+        return Err(io::Error::other("voters are protected from draining"));
+    }
+    if execute && nodes[slot].status(slot)?.quota != 0 {
+        return Err(io::Error::other(
+            "set the worker quota to zero and recreate the service first",
+        ));
+    }
+    let mut bytes = 0;
+    let mut total = 0;
+    let mut released = 0;
+    let mut seen = BTreeSet::new();
+    for node in nodes.iter() {
+        if !node.eligible(slot) {
+            continue;
+        }
+        node.sync()?;
+        for seq in 1..=node.count() as u64 {
+            let page = node.page(seq)?;
+            for obj in &page.index.dependencies {
+                let dep = obj.dep()?;
+                if !seen.insert(dep.id) {
+                    continue;
+                }
+                let receipt = node.rpc(slot, Request::Check(seq, obj.id.clone()), &[])?;
+                if receipt.is_empty() {
+                    continue;
+                }
+                history::verify_receipt(node, slot, dep, &receipt)?;
+                bytes += obj.bytes;
+                total += 1;
+                if execute
+                    && node
+                        .rpc(slot, Request::Release(seq, obj.id.clone()), &[])
+                        .is_ok_and(|v| v == b"ok")
+                {
+                    released += 1;
+                }
+            }
+        }
+    }
+    println!(
+        "{total} published allocations ({bytes} ciphertext bytes), {released} released. Unpublished and unverified data is retained."
+    );
+    if execute && released != total {
+        return Err(io::Error::other(
+            "drain incomplete, check voter availability and capacity before retrying",
+        ));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+pub fn protect(
+    nodes: &Nodes,
+    node: &Node,
+    seq: u64,
+    obj: &history::Object,
+    slot: usize,
+) -> io::Result<()> {
+    let net = &node.net;
+    if Some(slot) != net.local || net.voters.contains(&slot) || !node.eligible(slot) {
+        return Err(invalid());
+    }
+    let dep = obj.dep()?;
+    let claim = history::claim(node, slot, dep)?;
+    let mut survivors = vec![];
+    for &keeper in &net.voters {
+        if !node.eligible(keeper) {
+            continue;
+        }
+        if let Ok(signed) = node.rpc(keeper, Request::Copy(seq, obj.id.clone()), &[])
+            && history::verify_receipt(node, keeper, dep, &signed).is_ok()
+        {
+            survivors.push((keeper, hex(&signed)));
+        }
+        if survivors.len() == 2 {
+            break;
+        }
+    }
+    if survivors.len() != 2 || node.zone(survivors[0].0) == node.zone(survivors[1].0) {
+        return Err(invalid());
+    }
+    let sequence = u64::from_be_bytes(claim.transfer[..8].try_into().unwrap()).max(1);
+    let value = (
+        "SpareRoomRelease1",
+        net.revision,
+        node.namespace,
+        hex(&claim.claim_bytes()),
+        &survivors,
+    );
+    let decision = Decision::administrative(net.cluster, 65 + slot, sequence, [0; 32], &value)?;
+    let votes = decision.certify(&nodes[slot])?;
+    decision.verify_certificate(net, &votes)?;
+    for (keeper, original) in survivors {
+        let fresh = node.rpc(keeper, Request::Check(seq, obj.id.clone()), &[])?;
+        if hex(&fresh) != original {
+            return Err(invalid());
+        }
+        history::verify_receipt(node, keeper, dep, &fresh)?;
+    }
+    Ok(())
+}

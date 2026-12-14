@@ -1,6 +1,8 @@
 // Start from an authenticated device head. Keep all decryption keys client-side.
 // fetchReplica(kind, id, attempt) must bound reads to 4 MiB + 32 bytes and
 // select another authorized replica on each retry. Return a Uint8Array.
+import * as wasm from './vendor/sha256.js';
+const createSHA256 = globalThis.hashwasm?.createSHA256 ?? wasm.default.createSHA256;
 const maxPlain = 4 * 1024 * 1024;
 const domain = new TextEncoder().encode('SpareRoomEnvelope');
 
@@ -35,7 +37,8 @@ async function open(input, expected, key, kind, scope) {
   return new Uint8Array(plain);
 }
 
-export function recovery({cluster, owner, source}, fetchReplica) {
+export function recovery({cluster, owner, source, replicaCount = 3}, fetchReplica) {
+  check(Number.isInteger(replicaCount) && replicaCount >= 1 && replicaCount <= 32);
   const scope = new Uint8Array(48);
   scope.set(decode(cluster, 16));
   scope.set(decode(owner, 16), 16);
@@ -44,7 +47,7 @@ export function recovery({cluster, owner, source}, fetchReplica) {
   async function read({id, key}, kind) {
     const expected = decode(id, 32);
     const secret = await crypto.subtle.importKey('raw', decode(key, 32), 'AES-GCM', false, ['decrypt']);
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < replicaCount; attempt++) {
       try {
         const input = await fetchReplica(kind === 1 ? 'chunks' : 'metadata', id, attempt);
         return await open(input, expected, secret, kind, scope);
@@ -82,18 +85,20 @@ export function recovery({cluster, owner, source}, fetchReplica) {
   async function restore(ref, destination) {
     const writer = destination.getWriter();
     try {
-      const {size, chunks, modified} = await metadata(ref, 'file');
+      const {size, chunks, modified, sha256} = await metadata(ref, 'file');
       check(Number.isSafeInteger(size) && size >= 0 && Number.isSafeInteger(modified));
       check(Array.isArray(chunks) && chunks.length === Math.ceil(size / maxPlain));
       chunks.forEach(validateRef);
+      const hash = sha256 === undefined ? null : await createSHA256();
       let written = 0;
       for (const part of chunks) {
         const bytes = await read(part, 1);
         check(bytes.length === Math.min(maxPlain, size - written));
+        hash?.update(bytes);
         written += bytes.length;
         await writer.write(bytes);
       }
-      check(written === size);
+      check(written === size && (!hash || hash.digest('hex') === sha256));
       await writer.close();
       return written;
     } catch (error) {

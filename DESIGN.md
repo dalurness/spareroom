@@ -1,10 +1,14 @@
 # SpareRoom — encrypted off-site backups with friends
 
-**Opensource Cluster · DESIGN.md · Draft 0.1 · 13 December 2026 · Pre-implementation**
+**Opensource Cluster · DESIGN.md · Draft 0.1 · 14 December 2026 · Fixed-membership multi-host build**
 
 A group of friends contributes disk space on home servers. Each member chooses what to protect by mounting directories. Each server stores encrypted pieces for other members. A member who loses every device should be able to borrow a computer, call a friend for their domain, and recover a file in a browser using a simple username and one remembered passphrase.
 
 **Release criterion.** Destroy the source and its local state, disconnect one storage peer, then recover a selected file byte for byte through a surviving gateway. The browser must download no unrelated file contents. Restore redundancy without bringing the source back.
+
+**Implementation boundary, 14 December 2026.** The [running local cluster](docs/local-cluster.md) provisions one owner, one source, three fixed workers and a gateway on a single Docker host. It uses real disk writes, signed receipts, mutual TLS, a sealed account bundle and client-side selective restore. It keeps two chunk copies and targets three metadata copies. All local containers share a failure domain, so they provide zero independent off-site zones. Each role mounts only its required paths. Explicit initialization prepares the private roster and a one-time local setup code. The warning precedes the credential form. A missing or empty source blocks capture while leaving existing recovery available. Worker repair is additive and never authorizes a release. The remaining sections describe the target distributed contract.
+
+The [multi-host deployment](docs/multi-host.md) runs one container per machine with one account and one device. A signed offline roster fixes endpoints, identities, zones and TLS pins. The first three distinct zones vote. A three-voter Raft group serializes source-signed snapshot decisions. Recovery verifies two voter signatures on each index without contacting a leader. A separate opt-in listener handles read-only browser access. Post-bootstrap membership changes, online account pairing, quorum replacement and destructive releases remain design targets.
 
 ## 1. Contract with the user
 
@@ -25,7 +29,7 @@ This is a backup service. Deleting a source file must leave retained snapshots r
 
 ## 2. Deployment and boundaries
 
-One Linux container per server, two user-managed paths and one automatic persistent volume. This example specifies the proposed interface. The image has not been published.
+One Linux container per server, two user-managed paths and one automatic persistent volume. See [compose.host.yaml](compose.host.yaml) for the implemented interface. This example specifies the proposed interface. The image has not been published.
 
 ```yaml
 services:

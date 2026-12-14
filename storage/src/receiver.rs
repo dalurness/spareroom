@@ -100,7 +100,7 @@ impl Receiver {
                     params![&cluster, &worker, &key.verifying_key().to_bytes()],
                 )?;
             }
-            1 => {
+            1 | 2 => {
                 let matches: bool = tx.query_row(
                     "SELECT cluster = ?1 AND worker = ?2 AND public_key = ?3
                      FROM identity WHERE slot = 1",
@@ -112,6 +112,13 @@ impl Receiver {
                 }
             }
             _ => return Err(ReceiveError::Schema(version)),
+        }
+        if version < 2 {
+            tx.execute_batch(
+                "CREATE TABLE released (
+                transfer BLOB PRIMARY KEY REFERENCES transfers(transfer)
+            ) STRICT; PRAGMA user_version=2;",
+            )?;
         }
         tx.commit()?;
         // Persist the new SQLite database directory entry on first creation.
@@ -131,7 +138,7 @@ impl Receiver {
     pub fn inventory(&self) -> Result<inventory::Report, ReceiveError> {
         let mut statement = self
             .db
-            .prepare("SELECT transfer, generation, claim, receipt FROM transfers")?;
+            .prepare("SELECT transfer, generation, claim, receipt FROM transfers WHERE transfer NOT IN (SELECT transfer FROM released)")?;
         let mut rows = statement.query([])?;
         let mut records = Vec::new();
         let key = self.key.verifying_key();
@@ -247,7 +254,40 @@ impl Receiver {
         }
     }
 
+    /// Only call with a quorum-committed authorization after rechecking the
+    /// two independent survivors. Writers share the same exclusive receiver.
+    pub fn release(&self, claim: Receipt) -> Result<(), ReceiveError> {
+        self.check_scope(claim)?;
+        if !matches!(self.lookup(claim)?, Transfer::Complete(_)) {
+            return Err(ReceiveError::Conflict);
+        }
+        let (kind, id) = object(claim);
+        self.store.verify(kind, id, claim.bytes)?;
+        // v1 receipt offsets 66..98. A second claim for these bytes, even a
+        // pending one, is a reason to retain the physical file.
+        let stored = self.db.execute(
+            "INSERT INTO released(transfer) SELECT ?1
+          WHERE NOT EXISTS(SELECT 1 FROM transfers WHERE transfer<>?1 AND substr(claim,67,32)=?2)",
+            params![&claim.transfer, &claim.digest],
+        )?;
+        if stored != 1 {
+            return Err(ReceiveError::Conflict);
+        }
+        // Fence replay durably before unlink. A crash can leave excess bytes.
+        let path = self.store.object_path(kind, id);
+        fs::remove_file(&path)?;
+        crate::sync_dir(path.parent().ok_or(ReceiveError::Layout)?)?;
+        Ok(())
+    }
+
     fn lookup(&self, claim: Receipt) -> Result<Transfer, ReceiveError> {
+        if self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM released WHERE transfer=?1)",
+            [&claim.transfer],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(ReceiveError::Conflict);
+        }
         let row = self
             .db
             .query_row(
@@ -352,6 +392,27 @@ mod tests {
                 self.key.clone(),
             )
         }
+    }
+
+    #[test]
+    fn release_fences_the_exact_generation_across_restart() -> Result<(), ReceiveError> {
+        let rig = Rig::new()?;
+        let receiver = rig.reopen()?;
+        receiver.receive(rig.claim, DATA)?;
+        let wrong = Receipt {
+            allocation_generation: 9,
+            ..rig.claim
+        };
+        assert!(receiver.release(wrong).is_err());
+        receiver.resume(rig.claim)?;
+        receiver.release(rig.claim)?;
+        drop(receiver);
+        let receiver = rig.reopen()?;
+        assert!(receiver.resume(rig.claim).is_err());
+        assert!(receiver.receive(rig.claim, Unread).is_err());
+        assert!(receiver.release(rig.claim).is_err());
+        assert!(receiver.inventory()?.files.is_empty());
+        Ok(())
     }
 
     struct Unread;

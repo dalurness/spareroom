@@ -1,0 +1,78 @@
+// Run only on the disposable cluster provisioned in tests/container.sh.
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {readFile} from 'node:fs/promises';
+import {chromium} from 'playwright-core';
+
+const mode = process.argv[2];
+assert.ok(['source','recovery'].includes(mode));
+const source = mode === 'source';
+const port = source ? process.env.SPAREROOM_PORT : process.env.SPAREROOM_RECOVERY_PORT;
+assert.match(process.env.COMPOSE_PROJECT_NAME, /^srdrill[0-9]+$/);
+assert.ok(port);
+const origin = 'http://localhost:' + port;
+const browser = await chromium.launch({channel:process.env.BROWSER_CHANNEL, headless:true});
+const page = await browser.newPage();
+page.setDefaultTimeout(15000);
+page.on('pageerror', e => console.error(e.message));
+page.on('response', r => {
+  if (!r.ok()) console.log('HTTP', r.status(), r.url(), r.request().postDataJSON()?.op);
+});
+const reads = [];
+page.on('request', req => {
+  if (req.method() !== 'POST') return;
+  const data = req.postDataJSON();
+  if (data.op === 'object') reads.push(data);
+});
+try {
+  await page.addInitScript(() => { delete window.showSaveFilePicker; });
+  await page.goto(origin);
+  assert.equal(await page.locator('input').count(), 0);
+  assert.equal((await page.request.post(origin + '/api', {
+    headers:{origin}, data:{op:'status'}
+  })).status(),403);
+  await page.locator('#continue').click();
+  await page.locator('#user').waitFor();
+  const password = 'disposable browser regression passphrase';
+  if (source && await page.locator('#code').isVisible()) {
+    const code = execFileSync('docker', ['compose','exec','-T','source','cat','/state/setup'], {encoding:'utf8'}).trim();
+    await page.fill('#code', code);
+    await page.fill('#confirm', password);
+  }
+  await page.fill('#user','drill');
+  await page.fill('#pass',password);
+  await page.click('#submit');
+  await page.locator('#workspace').waitFor();
+  assert.equal(await page.locator('#backup').isVisible(),source);
+  if(source) {
+    await page.locator('#versions option').first().waitFor({state:'attached'});
+    const before = await page.locator('#versions option').count();
+    await page.locator('#job').filter({hasText:'Complete'}).waitFor();
+    await page.locator('#backup').click();
+    await page.waitForFunction(n => document.querySelectorAll('#versions option').length > n, before);
+  }
+  await page.locator('.file').filter({hasText:'nested'}).getByRole('button').click();
+  const hello = page.locator('.file').filter({hasText:'hello.txt'}).getByRole('button');
+  await hello.waitFor();
+  assert.equal(reads.filter(r=>r.kind===1).length,0);
+  async function download(button,expected) {
+    const waiting = page.waitForEvent('download');
+    await button.click();
+    const file = await waiting;
+    assert.deepEqual(await readFile(await file.path()),expected);
+  }
+  await download(hello,Buffer.from('A real backup round trip'));
+  assert.equal(new Set(reads.filter(r=>r.kind===1).map(r=>r.id)).size,1);
+  await page.locator('#crumbs button').first().click();
+  await download(page.locator('.file').filter({hasText:'big.bin'}).getByRole('button'),Buffer.alloc(4194305));
+  assert.equal(new Set(reads.filter(r=>r.kind===1).map(r=>r.id)).size,3);
+  console.log(mode,'verified single and multi-chunk files, metadata-only browsing, retries',reads.filter(r=>r.attempt>0).length);
+  await page.click('#logout');
+  await page.locator('#gate').waitFor();
+  assert.equal((await page.request.post(origin + '/api', {
+    headers:{origin}, data:{op:'status'}
+  })).status(),403);
+} catch(e) {
+  console.error(await page.locator('body').innerText());
+  throw e;
+} finally {await browser.close();}

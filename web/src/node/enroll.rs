@@ -1,0 +1,679 @@
+//! Offline genesis. Export only a signed invitation, signed public claim or
+//! signed public roster. The host keeps its device and transport private keys.
+use super::*;
+use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
+use spareroom_protocol::receipt::{Signature, Signer};
+use std::collections::BTreeSet;
+
+const ME: &str = "/state/host.json";
+const ROOT: &str = "/state/root.json";
+const ACTIVE: &str = "/state/roster.json";
+const MAX: usize = 1024 * 1024;
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub(super) struct Member {
+    pub name: String,
+    pub address: String,
+    pub zone: String,
+    pub device: [u8; 16],
+    pub account: [u8; 16],
+    pub signing: [u8; 32],
+    pub authority: [u8; 32],
+    pub cert: String,
+    pub ca: String,
+}
+impl Member {
+    pub fn key(&self) -> io::Result<VerifyingKey> {
+        key(self.signing)
+    }
+    pub fn zone_id(&self) -> String {
+        if self.zone.is_empty() {
+            format!("owner-{}", hex(&self.account))
+        } else {
+            self.zone.clone()
+        }
+    }
+}
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct Root {
+    cluster: [u8; 16],
+    issuer: [u8; 32],
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct Invite {
+    root: Root,
+    name: String,
+    expires: u64,
+    challenge: [u8; 32],
+}
+#[derive(Serialize, Deserialize)]
+struct Offer {
+    ticket: Signed<Invite>,
+    secret: [u8; 32],
+}
+#[derive(Serialize, Deserialize)]
+struct Claim {
+    ticket: Signed<Invite>,
+    member: Signed<Member>,
+    proof: String,
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct Signed<T> {
+    data: T,
+    signature: String,
+}
+#[derive(Serialize, Deserialize)]
+struct Roster {
+    root: Root,
+    members: Vec<Member>,
+}
+
+fn key(data: [u8; 32]) -> io::Result<VerifyingKey> {
+    VerifyingKey::from_bytes(&data)
+        .ok()
+        .filter(|k| !k.is_weak())
+        .ok_or_else(invalid)
+}
+fn random<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|_| invalid())?;
+    Ok(bytes)
+}
+pub(super) fn label(s: &str) -> bool {
+    (1..=32).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_lowercase()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !s.ends_with('-')
+}
+fn endpoint(s: &str) -> bool {
+    let Some((host, port)) = s.rsplit_once(':') else {
+        return false;
+    };
+    port.parse::<u16>()
+        .is_ok_and(|p| p > 0 && p.to_string() == port)
+        && (s.parse::<std::net::SocketAddr>().is_ok()
+            || (host.len() <= 253
+                && host.split('.').all(|part| {
+                    (1..=63).contains(&part.len())
+                        && !part.starts_with('-')
+                        && !part.ends_with('-')
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                })))
+}
+fn require(ok: bool, msg: &'static str) -> io::Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::other(msg))
+    }
+}
+fn validate(m: &Member) -> io::Result<()> {
+    require(
+        label(&m.name) && endpoint(&m.address) && (m.zone.is_empty() || label(&m.zone)),
+        "invalid login, address or zone",
+    )?;
+    key(m.signing)?;
+    key(m.authority)?;
+    require(
+        m.device != [0; 16] && m.account != [0; 16] && m.authority != m.signing,
+        "invalid identity",
+    )?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(decode(&m.ca)?.into()).map_err(io::Error::other)?;
+    let leaf: rustls::pki_types::CertificateDer<'_> = decode(&m.cert)?.into();
+    let parsed = rustls::server::ParsedCertificate::try_from(&leaf).map_err(io::Error::other)?;
+    rustls::client::verify_server_name(&parsed, &m.name.as_str().try_into().map_err(|_| invalid())?)
+        .map_err(io::Error::other)
+}
+fn validate_group(members: &[Member]) -> io::Result<()> {
+    require((3..=32).contains(&members.len()), "enroll 3 to 32 hosts")?;
+    let mut zones = BTreeSet::new();
+    for (i, m) in members.iter().enumerate() {
+        validate(m)?;
+        require(
+            members[..i].iter().all(|p| {
+                p.name != m.name
+                    && p.device != m.device
+                    && p.account != m.account
+                    && p.address != m.address
+                    && p.cert != m.cert
+                    && p.signing != m.signing
+                    && p.authority != m.authority
+                    && p.authority != m.signing
+                    && p.signing != m.authority
+            }),
+            "duplicate host identity or address",
+        )?;
+        zones.insert(m.zone_id());
+    }
+    require(zones.len() >= 3, "the three voters need independent zones")
+}
+fn message(data: &impl Serialize) -> io::Result<Vec<u8>> {
+    let mut bytes = b"SpareRoomGenesis\x01".to_vec();
+    serde_json::to_writer(&mut bytes, data)?;
+    Ok(bytes)
+}
+fn fingerprint(data: &impl Serialize) -> io::Result<String> {
+    Ok(hex(&Sha256::digest(message(data)?)))
+}
+fn sign<T: Serialize>(data: T) -> io::Result<Signed<T>> {
+    let signature = SigningKey::from_bytes(&read("/state/signing")?).sign(&message(&data)?);
+    Ok(Signed {
+        data,
+        signature: hex(&signature.to_bytes()),
+    })
+}
+fn verify<T: Serialize>(s: &Signed<T>, public: [u8; 32]) -> io::Result<()> {
+    key(public)?
+        .verify_strict(
+            &message(&s.data)?,
+            &Signature::from_bytes(&fixed(&s.signature)?),
+        )
+        .map_err(|_| invalid())
+}
+fn save(path: &str, value: &impl Serialize) -> io::Result<()> {
+    install(Path::new(path), &serde_json::to_vec(value)?)
+}
+fn load<T: DeserializeOwned>(path: &str) -> io::Result<T> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+fn input<T: DeserializeOwned>() -> io::Result<T> {
+    let mut bytes = vec![];
+    io::stdin().take((MAX + 1) as u64).read_to_end(&mut bytes)?;
+    require(bytes.len() <= MAX, "input too large")?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+fn emit(data: &impl Serialize) -> io::Result<()> {
+    println!("{}", serde_json::to_string(data)?);
+    Ok(())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum Edit {
+    Add(Member),
+    Move(Signed<Relocation>),
+    Retire(usize),
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Relocation {
+    cluster: [u8; 16],
+    revision: u64,
+    member: Member,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Step {
+    change: Signed<Edit>,
+    votes: std::collections::BTreeMap<usize, String>,
+}
+#[derive(Serialize, Deserialize)]
+struct Package {
+    #[serde(flatten)]
+    genesis: Signed<Roster>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    edits: Vec<Step>,
+}
+pub(super) struct Group {
+    pub cluster: [u8; 16],
+    pub members: Vec<Member>,
+    pub local: usize,
+    pub revision: u64,
+    pub retired: BTreeSet<usize>,
+}
+fn apply_edit(
+    members: &mut Vec<Member>,
+    retired: &mut BTreeSet<usize>,
+    voters: &[usize],
+    cluster: [u8; 16],
+    revision: u64,
+    edit: &Edit,
+) -> io::Result<()> {
+    match edit {
+        Edit::Add(m) => members.push(m.clone()),
+        Edit::Retire(slot) => {
+            require(
+                *slot < members.len() && !voters.contains(slot) && retired.insert(*slot),
+                "cannot retire a voter or inactive host",
+            )?;
+        }
+        Edit::Move(request) => {
+            let next = &request.data.member;
+            let slot = members
+                .iter()
+                .position(|m| m.device == next.device)
+                .ok_or_else(invalid)?;
+            let old = &mut members[slot];
+            verify(request, old.signing)?;
+            require(
+                !retired.contains(&slot)
+                    && request.data.cluster == cluster
+                    && request.data.revision == revision,
+                "stale move request",
+            )?;
+            old.address.clone_from(&next.address);
+            old.cert.clone_from(&next.cert);
+            old.ca.clone_from(&next.ca);
+            require(
+                old == next,
+                "a move must preserve device, owner, keys and zone",
+            )?;
+        }
+    }
+    validate_group(members)
+}
+impl Package {
+    fn project(&self, root: &Root) -> io::Result<(Group, [u8; 32])> {
+        verify(&self.genesis, root.issuer)?;
+        let mut members = self.genesis.data.members.clone();
+        validate_group(&members)?;
+        require(
+            self.genesis.data.root == *root && members[0].signing == root.issuer,
+            "foreign roster",
+        )?;
+        let mut zones = BTreeSet::new();
+        let voters: Vec<_> = members
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| zones.insert(m.zone_id()))
+            .take(3)
+            .map(|(i, _)| i)
+            .collect();
+        let mut retired = BTreeSet::new();
+        let mut previous = [0; 32];
+        for (i, step) in self.edits.iter().enumerate() {
+            verify(&step.change, root.issuer)?;
+            let seq = i as u64 + 1;
+            let decision = quorum::Decision::administrative(
+                root.cluster,
+                32,
+                seq,
+                previous,
+                &(fingerprint(&self.genesis)?, &step.change),
+            )?;
+            decision.verify_members(&members, &voters, &step.votes)?;
+            apply_edit(
+                &mut members,
+                &mut retired,
+                &voters,
+                root.cluster,
+                seq,
+                &step.change.data,
+            )?;
+            previous = decision.hash();
+        }
+        Ok((
+            Group {
+                cluster: root.cluster,
+                members,
+                local: 0,
+                revision: self.edits.len() as u64,
+                retired,
+            },
+            previous,
+        ))
+    }
+    fn local(&self, root: &Root, me: &Member) -> io::Result<Group> {
+        let (mut group, _) = self.project(root)?;
+        let local = group
+            .members
+            .iter()
+            .position(|m| {
+                m.device == me.device && m.signing == me.signing && m.account == me.account
+            })
+            .ok_or_else(invalid)?;
+        require(!group.retired.contains(&local), "this host was retired")?;
+        let member = &group.members[local];
+        if member.cert != me.cert {
+            require(tls_path(member)?.try_exists()?, "missing staged TLS key")?;
+        }
+        group.local = local;
+        Ok(group)
+    }
+    fn extend(&mut self, edit: Edit) -> io::Result<()> {
+        let nodes = Network::open()?;
+        let founder = &nodes[0];
+        require(founder.home(), "only the founder may extend the roster")?;
+        let root = &self.genesis.data.root;
+        let (mut group, prev) = self.project(root)?;
+        let seq = group.revision + 1;
+        apply_edit(
+            &mut group.members,
+            &mut group.retired,
+            &founder.net.voters,
+            root.cluster,
+            seq,
+            &edit,
+        )?;
+        let change = sign(edit)?;
+        let decision = quorum::Decision::administrative(
+            root.cluster,
+            32,
+            seq,
+            prev,
+            &(fingerprint(&self.genesis)?, &change),
+        )?;
+        // Persist the exact request before proposing. No second edit can
+        // overtake a committed change after a crash or a lost response.
+        save("/state/next-edit", &change)?;
+        let votes = decision.certify(founder)?;
+        self.edits.push(Step { change, votes });
+        self.replace()?;
+        fs::remove_file("/state/next-edit")?;
+        emit(self)
+    }
+    fn replace(&self) -> io::Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in("/state")?;
+        serde_json::to_writer(&mut tmp, self)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(ACTIVE).map_err(|err| err.error)?;
+        fs::File::open("/state")?.sync_all()
+    }
+}
+pub(super) fn tls_path(m: &Member) -> io::Result<PathBuf> {
+    let original: Member = load(ME)?;
+    if original.cert == m.cert {
+        return Ok("/state/tls.pk8".into());
+    }
+    Ok(PathBuf::from(format!(
+        "/state/tls-{}.pk8",
+        hex(&Sha256::digest(decode(&m.cert)?))
+    )))
+}
+pub(super) fn roster() -> io::Result<Group> {
+    let package: Package = load(ACTIVE)?;
+    package.local(&load(ROOT)?, &load(ME)?)
+}
+fn authorize_invite(stream: usize, challenge: [u8; 32], data: &impl Serialize) -> io::Result<()> {
+    let nodes = Network::open()?;
+    let seq = u64::from_be_bytes(challenge[..8].try_into().unwrap()).max(1);
+    quorum::Decision::administrative(
+        nodes[0].scope.cluster,
+        stream,
+        seq,
+        [0; 32],
+        &(challenge, data),
+    )?
+    .certify(&nodes[0])?;
+    Ok(())
+}
+fn ticket_path(key: &[u8; 32]) -> String {
+    format!("/state/invites/{}", hex(key))
+}
+
+pub fn cli(args: &[String]) -> io::Result<ExitCode> {
+    let get = |i: usize| {
+        args.get(i)
+            .map(String::as_str)
+            .ok_or_else(|| io::Error::other("missing argument"))
+    };
+    let cmd = get(0)?;
+    if cmd == "init" {
+        let name = get(1)?;
+        let member = Member {
+            name: name.into(),
+            address: get(2)?.into(),
+            zone: args.get(3).cloned().unwrap_or_default(),
+            device: read("/state/device")?,
+            account: read("/state/account")?,
+            signing: SigningKey::from_bytes(&read("/state/signing")?)
+                .verifying_key()
+                .to_bytes(),
+            authority: SigningKey::from_bytes(&read("/state/authority")?)
+                .verifying_key()
+                .to_bytes(),
+            cert: hex(&fs::read("/state/leaf.der")?),
+            ca: hex(&fs::read("/state/ca.der")?),
+        };
+        validate(&member)?;
+        save(ME, &member)?;
+        eprintln!("Device fingerprint {}", fingerprint(&member)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let me: Member = load(ME)?;
+    if cmd == "fingerprint" {
+        emit(&fingerprint(&me)?)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cmd == "cluster-fingerprint" {
+        emit(&fingerprint(&load::<Root>(ROOT)?)?)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cmd == "export" {
+        emit(&load::<Package>(ACTIVE)?)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let _lock = fs::File::open("/state")?;
+    _lock.try_lock().map_err(io::Error::other)?;
+    let active = Path::new(ACTIVE).try_exists()?;
+    if active {
+        let mut package: Package = load(ACTIVE)?;
+        let root: Root = load(ROOT)?;
+        let group = package.local(&root, &me)?;
+        match cmd {
+            "update" => {
+                let next: Package = input()?;
+                let updated = next.local(&root, &me)?;
+                require(
+                    updated.revision >= group.revision
+                        && fingerprint(&next.genesis)? == fingerprint(&package.genesis)?,
+                    "roster rollback",
+                )?;
+                for (a, b) in package.edits.iter().zip(&next.edits) {
+                    require(
+                        fingerprint(&a.change)? == fingerprint(&b.change)?,
+                        "roster conflict",
+                    )?;
+                }
+                next.replace()?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            "prepare-move" => {
+                let mut member = group.members[group.local].clone();
+                member.address = get(1)?.into();
+                member.cert = hex(&fs::read("/state/staged/leaf.der")?);
+                member.ca = hex(&fs::read("/state/staged/ca.der")?);
+                validate(&member)?;
+                install(&tls_path(&member)?, &fs::read("/state/staged/tls.pk8")?)?;
+                let request = sign(Relocation {
+                    cluster: group.cluster,
+                    revision: group.revision + 1,
+                    member,
+                })?;
+                eprintln!("Move fingerprint {}", fingerprint(&request)?);
+                emit(&request)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            "move" => {
+                let request: Signed<Relocation> = input()?;
+                require(
+                    fingerprint(&request)? == get(1)?,
+                    "incorrect move fingerprint",
+                )?;
+                package.extend(Edit::Move(request))?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            "retire" => {
+                let name = get(1)?;
+                let slot = group
+                    .members
+                    .iter()
+                    .position(|m| m.name == name)
+                    .ok_or_else(invalid)?;
+                package.extend(Edit::Retire(slot))?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            "retry" => {
+                let pending: Signed<Edit> = load("/state/next-edit")?;
+                verify(&pending, root.issuer)?;
+                if package
+                    .edits
+                    .last()
+                    .is_some_and(|s| s.change.signature == pending.signature)
+                {
+                    fs::remove_file("/state/next-edit")?;
+                    emit(&package)?;
+                } else {
+                    package.extend(pending.data)?;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            "invite" | "revoke" | "approve" => {}
+            _ => return Err(io::Error::other("roster already installed")),
+        }
+    }
+    match cmd {
+        "found" => {
+            let root = Root {
+                cluster: random()?,
+                issuer: me.signing,
+            };
+            save(ROOT, &root)?;
+            eprintln!("Cluster fingerprint {}", fingerprint(&root)?);
+        }
+        "claim" => {
+            let offer: Offer = input()?;
+            let ticket = offer.ticket;
+            let root = &ticket.data.root;
+            require(
+                fingerprint(root)? == get(1)?,
+                "incorrect cluster fingerprint",
+            )?;
+            verify(&ticket, root.issuer)?;
+            let secret = SigningKey::from_bytes(&offer.secret);
+            require(
+                ticket.data.name == me.name
+                    && now()? < ticket.data.expires
+                    && secret.verifying_key().to_bytes() == ticket.data.challenge,
+                "wrong or expired invitation",
+            )?;
+            save(ROOT, root)?;
+            let member = sign(me)?;
+            let proof = hex(&secret.sign(&message(&(&ticket, &member))?).to_bytes());
+            emit(&Claim {
+                ticket,
+                member,
+                proof,
+            })?;
+        }
+        "install" => {
+            let roster: Package = input()?;
+            let group = roster.local(&load(ROOT)?, &me)?;
+            quorum::initialize(group.cluster)?;
+            save(ACTIVE, &roster)?;
+        }
+        _ => {
+            let root: Root = load(ROOT)?;
+            require(root.issuer == me.signing, "founder operation")?;
+            match cmd {
+                "invite" => {
+                    let name = get(1)?;
+                    require(label(name) && name != me.name, "invalid invitation name")?;
+                    let secret = random()?;
+                    let challenge = SigningKey::from_bytes(&secret).verifying_key().to_bytes();
+                    let ticket = sign(Invite {
+                        root,
+                        name: name.into(),
+                        expires: now()? + 86400,
+                        challenge,
+                    })?;
+                    if active {
+                        authorize_invite(97, challenge, &ticket)?;
+                    }
+                    save(&ticket_path(&challenge), &ticket)?;
+                    eprintln!("Invitation ID {}", hex(&challenge));
+                    emit(&Offer { ticket, secret })?;
+                }
+                "revoke" => {
+                    let path = ticket_path(&fixed(get(1)?)?);
+                    require(Path::new(&path).exists(), "unknown invitation")?;
+                    if active {
+                        authorize_invite(98, fixed(get(1)?)?, &"cancel")?;
+                    }
+                    install(Path::new(&(path + ".revoked")), b"1")?;
+                }
+                "approve" => {
+                    let Claim {
+                        ticket,
+                        member,
+                        proof,
+                    } = input()?;
+                    let m = &member.data;
+                    require(fingerprint(m)? == get(1)?, "incorrect device fingerprint")?;
+                    verify(&ticket, me.signing)?;
+                    verify(&member, m.signing)?;
+                    validate(m)?;
+                    let t = &ticket.data;
+                    let path = ticket_path(&t.challenge);
+                    require(
+                        t.root == root
+                            && t.name == m.name
+                            && now()? < t.expires
+                            && Path::new(&path).exists()
+                            && !Path::new(&(path.clone() + ".revoked")).exists(),
+                        "invitation unavailable",
+                    )?;
+                    key(t.challenge)?
+                        .verify_strict(
+                            &message(&(&ticket, &member))?,
+                            &Signature::from_bytes(&fixed(&proof)?),
+                        )
+                        .map_err(|_| invalid())?;
+                    if active {
+                        let issued: Signed<Invite> = load(&path)?;
+                        authorize_invite(97, t.challenge, &issued)?;
+                        authorize_invite(98, t.challenge, &member)?;
+                        let mut package: Package = load(ACTIVE)?;
+                        package.extend(Edit::Add(m.clone()))?;
+                    } else {
+                        save(&(path + ".approved"), m)?;
+                    }
+                }
+                "seal" => {
+                    let mut members = vec![me];
+                    for item in fs::read_dir("/state/invites")? {
+                        let path = item?.path();
+                        if path.extension().is_some_and(|s| s == "approved")
+                            && !path.with_extension("revoked").exists()
+                        {
+                            members.push(load(path.to_str().ok_or_else(invalid)?)?);
+                        }
+                    }
+                    members[1..].sort_by(|a, b| a.name.cmp(&b.name));
+                    validate_group(&members)?;
+                    let roster = sign(Roster { root, members })?;
+                    quorum::initialize(roster.data.root.cluster)?;
+                    save(ACTIVE, &roster)?;
+                    emit(&roster)?;
+                }
+                _ => return Err(io::Error::other("unknown host command")),
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn peer_address_and_login_are_independent_of_local_dns() {
+        for a in ["nas.example:8443", "10.12.4.7:9443", "[fd00::1]:8443"] {
+            assert!(endpoint(a), "{a}");
+        }
+        for a in [
+            "",
+            "bad",
+            "http://other:8080",
+            "a:0",
+            "a:65536",
+            "user@host:443",
+            "*:*",
+        ] {
+            assert!(!endpoint(a), "{a}");
+        }
+        assert!(label("north-1"));
+        assert!(!label("../other"));
+    }
+}
