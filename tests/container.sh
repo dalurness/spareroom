@@ -12,7 +12,14 @@ cleanup() {
     rm -rf -- "$root"
 }
 trap cleanup EXIT
+profile() {
+    if [[ -n ${SPAREROOM_PROFILE_OUT:-} ]]; then
+        python3 tests/container_profile.py "$@" | tee -a "$SPAREROOM_PROFILE_OUT"
+    fi
+}
+SECONDS=0
 docker compose build source
+profile image spareroom:local "$SECONDS"
 docker compose run --rm init
 if docker compose run --rm init; then
     echo 'Reinitialization accepted' >&2
@@ -45,7 +52,9 @@ curl -fsS --retry 10 --retry-delay 1 --retry-connrefused \
     "http://localhost:$SPAREROOM_PORT/healthz" | grep -qx ok
 docker compose exec -T source test ! -w /backup/other.txt
 docker compose exec -T source preflight --mount-token | grep -Eq '^[0-9a-f]{64}$'
+profile idle 5 source recovery worker1 worker2 worker3
 node tests/browser.mjs source
+profile after_backup 0 source recovery worker1 worker2 worker3
 # The second snapshot must reuse the four original chunks on two workers each.
 count_chunks() {
     for service in "$@"; do
@@ -79,13 +88,15 @@ digest=${object##*/}
 docker compose exec -T worker3 sh -c 'test "$(sha256sum "$1" | cut -d" " -f1)" = "$2"' sh "$object" "$digest"
 docker compose restart -t 2 worker2 worker3
 docker compose exec -T worker2 sh -c 'printf corrupt > "$1"' sh "$object"
-node tests/browser.mjs recovery
+SPAREROOM_THROTTLE_READ=1 node tests/browser.mjs recovery
+profile after_throttled_recovery 0 recovery worker2 worker3
 for _ in {1..100}; do
     if docker compose exec -T worker2 sh -c '
         test "$(sha256sum "$1" | cut -d" " -f1)" = "$2" &&
         test -d /storage/quarantine &&
         test "$(find /storage/quarantine -type f -name "$2" -exec cat {} +)" = corrupt
     ' sh "$object" "$digest"; then
+        profile after_repair 0 recovery worker2 worker3
         echo 'Verified peer repair replaced corrupt ciphertext and retained the evidence.'
         exit 0
     fi

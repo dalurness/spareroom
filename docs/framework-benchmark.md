@@ -26,3 +26,15 @@ One shared Linux x86-64 runner, Rust 1.99.0, nine available logical CPUs and fou
 | Median time per three-request round | 9.53 ms | 4.23 ms |
 
 Laravel's idle adapter fit below the design's 50 MiB target for the whole service in this test, with more cold-build overhead. These numbers do not establish whole-service memory, image size, or a roundtrip speed winner. Keep Laravel Rust for the pilot and measure the actual image, active repair, and slow-client streaming before locking in the framework.
+
+## Actual image and active workload
+
+The [Linux Docker drill](../tests/container.sh) can also record the running Laravel Rust image, rather than an adapter executable. The container CI job saves the JSON lines as the `container-footprint` artifact. To reproduce the same measurements on a Docker host:
+
+```sh
+npm ci --prefix tests --ignore-scripts
+tests/node_modules/.bin/playwright-core install --with-deps chromium
+SPAREROOM_PROFILE_OUT="$PWD/container-footprint.jsonl" bash tests/container.sh
+```
+
+The report includes the Docker image size, byte size of a gzip-compressed Docker archive, and local build time. Archive size is not a registry transfer measurement. A five-second idle sample records CPU time and RSS for each service's PID 1. Other points report RSS and the lifetime memory high-water mark after backup, throttled recovery and repair. The browser download runs at a configured 1 MiB/s and verifies the multi-chunk file byte for byte. These are repeatable single-machine pilot measurements, not a full-memory-pressure test or an independent comparison of production images.

@@ -26,6 +26,7 @@ jobs:
         with:
           node-version: 24
       - run: npm --prefix web ci --ignore-scripts --no-audit --no-fund
+      - run: python3 -m unittest discover -s tests -p test_container_profile.py
       - run: node --test web/assets/*.test.mjs tests/relay.test.cjs tests/recovery-proxy.test.mjs tests/vault-export.test.mjs
   container:
     runs-on: ubuntu-24.04
@@ -37,7 +38,13 @@ jobs:
           node-version: 24
       - run: npm ci --prefix tests --ignore-scripts
       - run: tests/node_modules/.bin/playwright-core install --with-deps chromium
-      - run: bash tests/container.sh
+      - run: SPAREROOM_PROFILE_OUT="$RUNNER_TEMP/container-footprint.jsonl" bash tests/container.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: container-footprint
+          path: ${{ runner.temp }}/container-footprint.jsonl
+          if-no-files-found: ignore
       - run: docker build -t spareroom:host .
       - run: node tests/multihost.mjs
       - run: node tests/dashboard.mjs

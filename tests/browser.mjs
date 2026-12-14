@@ -1,7 +1,7 @@
 // Run only on the disposable cluster provisioned in tests/container.sh.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {readFile} from 'node:fs/promises';
+import {appendFile,readFile} from 'node:fs/promises';
 import {chromium} from 'playwright-core';
 
 const mode = process.argv[2];
@@ -64,7 +64,27 @@ try {
   await download(hello,Buffer.from('A real backup round trip'));
   assert.equal(new Set(reads.filter(r=>r.kind===1).map(r=>r.id)).size,1);
   await page.locator('#crumbs button').first().click();
+  const throttle = process.env.SPAREROOM_THROTTLE_READ === '1';
+  const target = 1048576;
+  if (throttle) {
+    const network = await page.context().newCDPSession(page);
+    await network.send('Network.enable');
+    await network.send('Network.emulateNetworkConditions',{
+      offline:false, latency:100, downloadThroughput:target, uploadThroughput:target,
+    });
+  }
+  const transferStart=performance.now();
   await download(page.locator('.file').filter({hasText:'big.bin'}).getByRole('button'),Buffer.alloc(4194305));
+  if (throttle) {
+    const elapsedSeconds=(performance.now()-transferStart)/1000;
+    assert.ok(elapsedSeconds>2.5,'the browser restores under a real bandwidth limit');
+    const row={phase:'throttled_browser_download',file_bytes:4194305,
+      configured_bytes_per_second:target,elapsed_seconds:elapsedSeconds};
+    console.log(JSON.stringify(row));
+    if (process.env.SPAREROOM_PROFILE_OUT) {
+      await appendFile(process.env.SPAREROOM_PROFILE_OUT,JSON.stringify(row)+'\n');
+    }
+  }
   assert.equal(new Set(reads.filter(r=>r.kind===1).map(r=>r.id)).size,3);
   console.log(mode,'verified single and multi-chunk files, metadata-only browsing, retries',reads.filter(r=>r.attempt>0).length);
   await page.click('#logout');

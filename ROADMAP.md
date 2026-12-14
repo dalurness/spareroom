@@ -36,7 +36,8 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Simulate the 60 GB three-peer example in the design, including a returning peer and insufficient space.
 - [x] Add a Laravel Rust web prototype that reads a synthetic coverage result from the framework-independent simulator.
 - [x] Add a [locked Laravel Rust and plain Axum adapter benchmark](docs/framework-benchmark.md) with identical synthetic streaming and UI routes.
-- [ ] Record real image size and production-like memory, CPU and build measurements. Measure throttled clients and active repair before selecting a framework.
+- [x] Add [repeatable actual-image, idle CPU, memory and throttled-recovery measurements](docs/framework-benchmark.md) to the Docker drill.
+- [ ] Compare measurements over repeated hosts and with a file larger than process memory before locking the framework decision.
 - [ ] Select maintained consensus and cryptography dependencies. Document quorum recovery, browser interoperability and signed format test vectors.
 
 ## 1. Write a distributed snapshot
@@ -72,7 +73,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 
 ## 3. Repair and rebalance
 
-- [x] Reject damaged ciphertext and repair from a verified peer without owner keys. Preserve the corrupt inode outside the reachable object namespace.
+- [x] [Reject damaged ciphertext and repair from a verified peer](https://github.com/dalurness/spareroom/actions/runs/49341921874) without owner keys. Preserve the corrupt inode outside the reachable object namespace.
 - [ ] Add bounded periodic scrubbing and full reconciliation, including detection beyond reads and existing repair scans.
 - [ ] Extend explicit non-voter drains to quota-driven rebalancing, zone changes, voter migration and bounded bandwidth. Report blocked migrations in the dashboard.
 - [ ] Gate releases on committed placement decisions. Exercise partitions, lost voting majority, stale releases, interrupted writes and returning peers.
