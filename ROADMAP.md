@@ -28,6 +28,7 @@ Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placem
 ## 2. Recover through a browser
 
 - [ ] Replicate account recovery records. Implement the gateway warning, challenge authentication, session expiry and account isolation.
+- [x] Fetch bounded, digest-verified objects over authenticated peer sessions given an exact trusted read grant.
 - [ ] Browse encrypted metadata without content reads. Stream and verify only the selected file, including retry on corruption.
 - [ ] Destroy the source and restore through a gateway that holds none of the requested chunks. Verify bytes in a fresh browser.
 

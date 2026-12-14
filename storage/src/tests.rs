@@ -147,3 +147,33 @@ fn transport_error_after_payload_is_not_a_clean_end_of_stream() -> io::Result<()
     assert!(!store.object_path(KIND, id()).exists());
     Ok(())
 }
+
+#[test]
+fn read_verified_rejects_wrong_size_missing_kind_and_corruption() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path())?;
+    store.install(KIND, id(), SIZE, PAYLOAD)?;
+    assert_eq!(store.read_verified(KIND, id(), SIZE)?, PAYLOAD);
+    assert_eq!(
+        store
+            .read_verified(Kind::Metadata, id(), SIZE)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+    assert!(store.read_verified(KIND, id(), SIZE - 1).is_err());
+    assert!(store.read_verified(KIND, id(), SIZE + 1).is_err());
+    assert_eq!(
+        store
+            .read_verified(KIND, id(), u64::MAX)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    fs::write(store.object_path(KIND, id()), b"xyz")?;
+    assert_eq!(
+        store.read_verified(KIND, id(), SIZE).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    Ok(())
+}

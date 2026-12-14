@@ -3,6 +3,7 @@ use rustls::{ClientConnection, ServerConnection};
 use spareroom_protocol::{
     device_proof,
     envelope::{Context, seal},
+    head::Dependency,
     membership::Membership,
     pairing::Device,
     receipt::{ObjectKind, Receipt, SigningKey},
@@ -13,6 +14,7 @@ use spareroom_storage::{
     admission::{Admission, Usage},
     receiver::Receiver,
 };
+use spareroom_web::download::Grant;
 use spareroom_web::peer_tls::{identity, peer_leaf};
 use spareroom_web::transfer::{Allocation, Worker};
 use std::{
@@ -87,10 +89,24 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
         expires: 100,
     });
     let registry = std::sync::Arc::new(registry);
+    let download_grant = std::sync::Arc::new(Grant {
+        cluster: claim.cluster,
+        requester_owner: [2; 16],
+        requester: [4; 16],
+        worker_owner: [2; 16],
+        worker: claim.worker,
+        object: Dependency {
+            id: claim.digest,
+            kind: claim.kind,
+            bytes: claim.bytes,
+        },
+        expires: 100,
+    });
     let inbound = grant.clone();
+    let read_grant = download_grant.clone();
     let members = registry.clone();
     let worker = thread::spawn(move || {
-        let mut conn = ServerConnection::new(server).unwrap();
+        let mut conn = ServerConnection::new(server.clone()).unwrap();
         assert!(peer_leaf(&conn, &sender).is_err());
         let (mut socket, _) = listener.accept().unwrap();
         socket
@@ -105,7 +121,7 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
         fs::create_dir(&storage).unwrap();
         fs::create_dir(&state).unwrap();
         let receiver = Receiver::open(
-            Store::open(storage).unwrap(),
+            Store::open(&storage).unwrap(),
             state,
             claim.cluster,
             claim.worker,
@@ -134,12 +150,33 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
                 },
             )
             .unwrap();
-        receiver.resume(claim).unwrap()
+        let receipt = receiver.resume(claim).unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        socket
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut conn = ServerConnection::new(server).unwrap();
+        conn.complete_io(&mut socket).unwrap();
+        read_grant
+            .serve(
+                rustls::StreamOwned::new(conn, socket),
+                &members,
+                &Store::open(storage).unwrap(),
+                3,
+            )
+            .unwrap();
+        receipt
     });
     let mut socket = TcpStream::connect(addr)?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut conn =
-        ClientConnection::new(client, ServerName::try_from("receiver.test").unwrap()).unwrap();
+    let mut conn = ClientConnection::new(
+        client.clone(),
+        ServerName::try_from("receiver.test").unwrap(),
+    )
+    .unwrap();
     conn.complete_io(&mut socket)?;
     peer_leaf(&conn, &cert("receiver"))?;
     let receipt = grant.send(
@@ -148,6 +185,16 @@ fn mutual_tls_and_pin_mismatch() -> io::Result<()> {
         3,
         obj.bytes.as_slice(),
     )?;
+    let mut socket = TcpStream::connect(addr)?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut conn =
+        ClientConnection::new(client, ServerName::try_from("receiver.test").unwrap()).unwrap();
+    conn.complete_io(&mut socket)?;
+    assert_eq!(
+        download_grant.fetch(rustls::StreamOwned::new(conn, socket), &registry, 3)?,
+        obj.bytes,
+    );
     assert_eq!(receipt, worker.join().unwrap());
     Ok(())
 }

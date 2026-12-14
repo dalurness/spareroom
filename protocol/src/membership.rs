@@ -218,7 +218,7 @@ impl Membership {
                     Status::Consumed(id)
                         if *id == member && self.account(member).is_some_and(|a| a.key == key) =>
                     {
-                        return Ok(())
+                        return Ok(());
                     }
                     Status::Pending {
                         login,

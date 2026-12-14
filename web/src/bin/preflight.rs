@@ -76,7 +76,7 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const OK:&str="1 0 8:1 /src /backup ro,nosuid - ext4 /dev/a rw\n2 0 8:1 /store /storage rw - ext4 /dev/a rw\n3 0 8:1 /state /state rw - ext4 /dev/a rw\n";
+    const OK: &str = "1 0 8:1 /src /backup ro,nosuid - ext4 /dev/a rw\n2 0 8:1 /store /storage rw - ext4 /dev/a rw\n3 0 8:1 /state /state rw - ext4 /dev/a rw\n";
     #[test]
     fn required_mounts_and_modes() {
         assert!(validate(OK).is_ok());

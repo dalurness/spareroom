@@ -13,6 +13,10 @@ pub fn identity(
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> io::Result<(Arc<ClientConfig>, Arc<ServerConfig>)> {
+    #[allow(
+        deprecated,
+        reason = "The prototype explicitly uses ring for private TLS 1.3; this provider does not offer PQ groups."
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = RootCertStore::empty();
     roots.add(ca).map_err(io::Error::other)?;
@@ -43,7 +47,9 @@ pub fn identity(
 pub(crate) fn authenticated_leaf(connection: &CommonState) -> io::Result<&[u8]> {
     if !connection.is_handshaking()
         && connection.alpn_protocol() == Some(PROTOCOL)
-        && let Some(leaf) = connection.peer_certificates().and_then(|certs| certs.first())
+        && let Some(leaf) = connection
+            .peer_certificates()
+            .and_then(|certs| certs.first())
     {
         return Ok(leaf.as_ref());
     }

@@ -156,8 +156,12 @@ mod tests {
         let pin = decode("3c55962fbc269b33752afa10c56a4b49574f36f64e253aea79affb524da003ec");
         let key = decode("7470d07a081958a24473d8653d2f4c3c2578ae7f6d522801d187ba3c66d899e3");
         let digest = decode("318737e9b52ea1eee3c8fc117c672cc43469a2a963694a18801b5a312fbd431a");
-        let signature=decode("7e529f45be7aea196bb0863d5b185a766fbc3407e6e828292515b2c9885b4c0d75aaeebe48005b65bf97bc4947943b68045ad7352b3b8a252045054c8be3600a");
-        let proof=decode("596f77a1aaa3fcb78de25228ff96e0a19aff7d0db3cccf381af87a64f6f7d8cfe766ee433bb7fc736dfe9abd861e1eb2aa9d481903d73f4a5a9bd303fceada05");
+        let signature = decode(
+            "7e529f45be7aea196bb0863d5b185a766fbc3407e6e828292515b2c9885b4c0d75aaeebe48005b65bf97bc4947943b68045ad7352b3b8a252045054c8be3600a",
+        );
+        let proof = decode(
+            "596f77a1aaa3fcb78de25228ff96e0a19aff7d0db3cccf381af87a64f6f7d8cfe766ee433bb7fc736dfe9abd861e1eb2aa9d481903d73f4a5a9bd303fceada05",
+        );
         check(&pin, &challenge_text(&cluster, &nonce), &signature).unwrap();
         let message = claim_text(&cluster, &pin, &nonce, &digest, "alice", &key);
         check(&key, &message, &proof).unwrap();

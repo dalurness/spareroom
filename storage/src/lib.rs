@@ -4,6 +4,7 @@
 
 pub mod admission;
 pub mod inventory;
+mod read;
 pub mod receiver;
 #[cfg(target_os = "linux")]
 pub mod volume;
