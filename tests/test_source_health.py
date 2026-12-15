@@ -9,7 +9,7 @@ SCRIPT = Path(__file__).with_name("wait-source-health.sh")
 
 
 class SourceHealthTest(unittest.TestCase):
-    def run_probe(self, responses, port="18100"):
+    def run_probe(self, responses, port="18100", expected="ok"):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             attempts = root / "attempts"
@@ -31,7 +31,7 @@ esac
             curl.chmod(0o755)
             sleep.chmod(0o755)
             run = subprocess.run(
-                ["bash", SCRIPT, port],
+                ["bash", SCRIPT, port, expected],
                 env={
                     **os.environ,
                     "PATH": f"{temp}:{os.environ['PATH']}",
@@ -58,6 +58,15 @@ esac
                 run, calls = self.run_probe([response, "ok"])
                 self.assertNotEqual(run.returncode, 0)
                 self.assertEqual(len(calls), 1)
+
+    def test_setup_probe_retries_transport_but_requires_setup_mode(self):
+        run, calls = self.run_probe([7, "setup"], expected="setup")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(len(calls), 2)
+
+        run, calls = self.run_probe(["ok", "setup"], expected="setup")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(len(calls), 1)
 
     def test_persistent_timeouts_have_a_fixed_attempt_budget(self):
         run, calls = self.run_probe([28] * 12 + ["ok"])

@@ -30,4 +30,5 @@ docker image tag "$source_image" "$tag"
         test -x /usr/local/bin/spareroom-web
     '
 )
+bash "$root/tests/loaded-image-compose.sh" "$tag" "$image_id"
 echo "Verified loadable Docker archive for $tag ($platform, $image_id)"

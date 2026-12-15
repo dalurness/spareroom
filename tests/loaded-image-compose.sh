@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# CI only: exercise the documented Compose entry point after archive reload.
+set -euo pipefail
+tag=${1:?Expected the loaded tag}
+image_id=${2:?Expected the verified image ID}
+[[ $tag =~ ^spareroom:[0-9a-f]{40}$ && $image_id =~ ^sha256:[0-9a-f]{64}$ ]]
+root=$(git rev-parse --show-toplevel)
+scratch=$(mktemp -d "${RUNNER_TEMP:-/tmp}/sr-image.XXXXXXXX")
+project="srimage${scratch##*.}"
+project=${project,,}
+umask 077
+mkdir -m 755 "$scratch/backup"
+# Allow the unprivileged node to traverse the bind mount on the runner.
+printf 'disposable Compose archive probe\n' > "$scratch/backup/check.txt"
+chmod 644 "$scratch/backup/check.txt"
+code=$(openssl rand -hex 32)
+cat > "$scratch/host.env" <<ENV
+SPAREROOM_IMAGE=$tag
+SPAREROOM_PORT=22080
+SPAREROOM_PEER_PORT=22443
+SPAREROOM_BIND=127.0.0.1
+SPAREROOM_SOURCE=$scratch/backup
+SPAREROOM_SETUP_CODE=$code
+SPAREROOM_INTERVAL=0
+ENV
+unset SPAREROOM_IMAGE SPAREROOM_PORT SPAREROOM_PEER_PORT SPAREROOM_BIND SPAREROOM_SOURCE SPAREROOM_SETUP_CODE SPAREROOM_INTERVAL SPAREROOM_STORAGE SPAREROOM_QUOTA_BYTES
+compose() {
+    docker compose --env-file "$scratch/host.env" -p "$project" \
+        -f "$root/compose.host.yaml" -f "$root/compose.volume.yaml" "$@"
+}
+cleanup() {
+    local status=$? teardown=0
+    if (( status )); then compose logs --tail 30 node >&2 || true; fi
+    compose down -v || teardown=$?
+    rm -rf -- "$scratch"
+    if (( ! status && teardown )); then exit "$teardown"; fi
+}
+trap cleanup EXIT
+[[ $(compose config --images) == "$tag" ]]
+compose up -d --no-build --pull never
+cid=$(compose ps -q node)
+[[ -n $cid ]]
+[[ $(docker inspect --format '{{.Image}}' "$cid") == "$image_id" ]]
+bash "$root/tests/wait-source-health.sh" 22080 setup
+compose exec -T node sh -ec 'test -r /backup/check.txt && test -w /storage && test -w /state'
+echo "Compose started the pinned image $tag and reached the setup listener"
