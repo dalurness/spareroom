@@ -196,10 +196,21 @@ echo 'Verified peer repair replaced corrupt ciphertext and retained the evidence
 
 # Worker startup audits the volume before accepting peer traffic. A
 # successful browser fallback alone would mask a worker that never reopened.
-docker compose restart -t 2 worker2
+docker compose stop -t 2 worker2
+# Add one digest-valid unjournaled object and one interrupted transfer.
+# Only this stopped worker's disposable volume is mounted into the one-off.
+audit_orphan=$(docker compose run --rm --no-deps -T --entrypoint sh worker2 -ec '
+    digest=$(printf "offline audit orphan" | sha256sum | cut -d" " -f1)
+    dir=/storage/chunks/$(printf "%s" "$digest" | cut -c1-2)
+    mkdir -p "$dir"
+    (set -C; printf "offline audit orphan" > "$dir/$digest"; printf "partial" > "$dir/.tmpAuditFixture")
+    printf "%s/%s" "$dir" "$digest"
+')
+[[ $audit_orphan =~ ^/storage/chunks/[0-9a-f]{2}/[0-9a-f]{64}$ ]]
+docker compose start worker2
 audited() {
     docker compose logs --no-color worker2 |
-        grep -E 'inventory: .* occupied bytes \([1-9][0-9]* quarantined\)'
+        grep -E 'inventory: .* occupied bytes \([1-9][0-9]* quarantined\), 7 staging bytes; .* 1 orphan, [0-9]+ missing, [0-9]+ corrupt, 1 staged, 1 evidence, [0-9]+ unexpected'
 }
 for _ in {1..30}; do
     if audited; then
@@ -207,7 +218,11 @@ for _ in {1..30}; do
     fi
     sleep 1
 done
-audited || { echo 'Worker restart did not audit the quarantine' >&2; exit 1; }
+audited || { echo 'Worker restart did not report all disposable audit fixtures' >&2; exit 1; }
 SPAREROOM_REPAIRED_OBJECT="$digest" node tests/browser.mjs recovery
 assert_repair
-echo 'Restarted worker served the verified object and kept the quarantined evidence.'
+docker compose exec -T worker2 sh -ec '
+    test "$(cat "$1")" = "offline audit orphan"
+    test "$(cat "${1%/*}/.tmpAuditFixture")" = "partial"
+' sh "$audit_orphan"
+echo 'Restarted worker served the verified object and kept quarantine, orphan and staging evidence.'

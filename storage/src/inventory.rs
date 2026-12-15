@@ -49,6 +49,38 @@ pub struct Report {
     pub quarantined: u64,
 }
 
+/// Counts by local audit outcome, without paths or object IDs.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Counts {
+    pub receipted: usize,
+    pub pending: usize,
+    pub orphan: usize,
+    pub missing: usize,
+    pub corrupt: usize,
+    pub staging: usize,
+    pub quarantined: usize,
+    pub unexpected: usize,
+}
+
+impl Report {
+    pub fn counts(&self) -> Counts {
+        let mut counts = Counts::default();
+        for status in self.files.values() {
+            *match status {
+                Status::Receipted => &mut counts.receipted,
+                Status::Pending => &mut counts.pending,
+                Status::Orphan => &mut counts.orphan,
+                Status::Missing => &mut counts.missing,
+                Status::Corrupt => &mut counts.corrupt,
+                Status::Staging => &mut counts.staging,
+                Status::Quarantined => &mut counts.quarantined,
+                Status::Unexpected => &mut counts.unexpected,
+            } += 1;
+        }
+        counts
+    }
+}
+
 fn lower_hex(name: &str) -> bool {
     name.bytes()
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -255,6 +287,14 @@ mod tests {
             assert_eq!(report.occupied, 4);
             assert_eq!(report.temporary, 3);
             assert_eq!(
+                report.counts(),
+                Counts {
+                    orphan: 1,
+                    staging: 1,
+                    ..Counts::default()
+                }
+            );
+            assert_eq!(
                 report.files[Path::new("chunks/ab/.tmpupload")],
                 Status::Staging
             );
@@ -320,6 +360,17 @@ mod tests {
                 Status::Unexpected
             );
             assert_eq!(report.occupied, 18);
+            assert_eq!(
+                report.counts(),
+                Counts {
+                    receipted: 1,
+                    pending: 1,
+                    missing: 1,
+                    corrupt: 2,
+                    unexpected: 1,
+                    ..Counts::default()
+                }
+            );
             Ok(())
         })
     }

@@ -773,13 +773,25 @@ pub(super) fn serve(nodes: Nodes) -> io::Result<()> {
     )
     .map_err(io::Error::other)?;
     let audit = receiver.inventory().map_err(io::Error::other)?;
+    let counts = audit.counts();
     eprintln!(
-        "{} inventory: {} entries, {} occupied bytes ({} quarantined), {} staging bytes",
+        concat!(
+            "{} inventory: {} entries, {} occupied bytes ({} quarantined), {} staging bytes; ",
+            "{} receipted, {} pending, {} orphan, {} missing, {} corrupt, {} staged, {} evidence, {} unexpected"
+        ),
         net.me.name,
         audit.files.len(),
         audit.occupied,
         audit.quarantined,
-        audit.temporary
+        audit.temporary,
+        counts.receipted,
+        counts.pending,
+        counts.orphan,
+        counts.missing,
+        counts.corrupt,
+        counts.staging,
+        counts.quarantined,
+        counts.unexpected
     );
     let worker = Arc::new(Worker {
         nodes,
