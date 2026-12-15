@@ -138,16 +138,17 @@ function membership() {
       form('prepare', 'Prepare move', address, '')) + '</aside></div>';
 }
 function retention() {
-  const {expired, count, scheduled, committing, status} = state.retention;
+  const {expired, count, rolling, scheduled, committing, status} = state.retention;
   return card('Snapshot retention',
     note((count - expired) + ' available · ' + expired + ' expired. All snapshots are kept unless you schedule an expiration.') +
-    (scheduled || committing ? '<p id="scheduled">' + (committing ? 'Waiting for the voting majority to finish expiration.' :
-      'Snapshots up to #' + scheduled.through + ' are scheduled to expire after ' + new Date(scheduled.due * 1000).toLocaleString() + '.') + '</p>' +
-      (committing ? '' : form('cancel','Cancel expiration','','')) + note(escape(status)) :
-      (count - expired < 2 ? note('At least two published snapshots are needed.') :
-        form('retention','Preview expiration',field('keep','Keep this many newest snapshots','type="number" min="1" max="' + (count - expired - 1) + '"') +
-          field('grace','Grace period in minutes','type="number" min="1" max="525600" value="10080"'), '') +
-        '<div id="expiration-preview"></div>')));
+    (rolling ? note('Automatically keep the newest ' + rolling.keep + ' snapshots. Each batch gets ' + rolling.grace/60 + ' minutes of grace.') : '') +
+    (rolling || scheduled || committing ? '<p id="scheduled">' + (committing ? 'Waiting for the voting majority to finish expiration.' :
+      !scheduled ? 'Waiting for more snapshots.' : 'Snapshots up to #' + scheduled.through + ' are scheduled to expire after ' + new Date(scheduled.due * 1000).toLocaleString() + '.') + '</p>' +
+      (committing ? '' : form('cancel',rolling ? 'Disable policy and cancel pending expiration' : 'Cancel expiration','','')) + note(escape(status)) :
+        form('retention','Preview expiration',field('keep','Keep this many newest snapshots','type="number" min="1" max="1000000000"') +
+          field('grace','Grace period in minutes','type="number" min="1" max="525600" value="10080"') +
+          '<label class="choice"><input name="recurring" type="checkbox">Repeat automatically as new backups arrive</label>', '') +
+        '<div id="expiration-preview"></div>'));
 }
 function storage() {
   const {me, interval, maximum, quota, custom, local, voters, drain} = state;
@@ -156,6 +157,8 @@ function storage() {
     form('save', 'Save settings', field('quota', 'Storage quota in bytes', 'type="number" min="0" max="' + maximum + '" value="' + quota + '"') +
       field('interval', 'Backup interval in seconds', 'type="number" min="0" max="31536000" value="' + interval + '"') +
       note('Use 60 seconds to one year, or 0 for startup and manual backups only.') +
+      note('Peer transfers in KiB/s, shared across backups, repairs and restores. Use 0 for unlimited or at least 128.') +
+      ['upload','download'].map(k => field(k,k === 'upload' ? 'Upload limit' : 'Download limit','type="number" min="0" max="1048576" value="' + state[k] + '"')).join('') +
       '<label class="choice"><input name="balance" type="checkbox" ' + (state.balance ? 'checked' : '') + '>Automatically rebalance when over quota</label>' +
       note('A non-voter can release one allocation per pass after two voters verify replacement copies. Zero quota requests a full drain when enabled.') +
       note('Moved since startup · ' + state.balanceStatus.moved + '. ' + escape(state.balanceStatus.message))) +
@@ -259,10 +262,10 @@ async function apply(action, data) {
     if (new Set(zones).size !== 3) throw Error('Choose voters in three distinct zones.');
   }
   if (action === 'retention') {
-    plan = await request('retention', {keep:Number(data.keep), grace:Number(data.grace) * 60});
-    $('expiration-preview').innerHTML = '<p class="badge">Expire #' + plan.first + ' through #' + plan.through +
+    plan = await request('retention', {recurring:data.recurring === 'on', keep:Number(data.keep), grace:Number(data.grace) * 60});
+    $('expiration-preview').innerHTML = '<p class="badge">' + (plan.through < plan.first ? 'No snapshots eligible yet' : 'Expire #' + plan.first + ' through #' + plan.through) +
       ' · ' + bytes(plan.bytes) + ' in ' + plan.objects + ' unshared objects before replication</p>' +
-      note('This one-time action keeps later backups and shared chunks. Cancel during the grace period. Once committed, expiration is permanent. Sign within 30 seconds or preview again.') +
+      note((plan.policy ? 'Automatically expire older snapshots each time more than ' + plan.policy.keep + ' remain, with ' + plan.grace/60 + ' minutes of grace per batch.' : 'This one-time action keeps later backups and shared chunks.') + ' Cancel during the grace period. Once committed, expiration is permanent. Sign within 30 seconds or preview again.') +
       form('expire', 'Schedule expiration', field('confirm','Type ' + escape(state.me.name) + ' to confirm') +
         field('password','Confirm passphrase','type="password" autocomplete="current-password"'), 'danger');
     $('expiration-preview').scrollIntoView({block:'center'});
@@ -276,6 +279,10 @@ async function apply(action, data) {
   if (action === 'save') {
     data.balance = data.balance === 'on';
     data.quota = Number(data.quota);
+    for (const k of ['upload','download']) {
+      data[k] = Number(data[k]);
+      if (data[k] && data[k] < 128) throw Error('Choose 0 or at least 128 KiB/s.');
+    }
     data.interval = Number(data.interval);
     if (!Number.isSafeInteger(data.quota)) throw Error('Enter a whole number of bytes.');
     if (data.interval && data.interval < 60) throw Error('Choose 0 or at least 60 seconds.');

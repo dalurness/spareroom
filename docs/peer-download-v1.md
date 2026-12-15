@@ -1,6 +1,6 @@
 # Peer download v1
 
-This document describes the standalone SRD1 resolver. The [multi-host runtime](multi-host.md#protocol-and-compatibility) uses SRP2, verifies account-scoped signed inventories and tries eligible replicas including newly repaired copies.
+This document describes the standalone SRD1 resolver. The [multi-host runtime](multi-host.md#protocol-and-compatibility) uses SRP2 (SRP3 after offline majority recovery), verifies account-scoped signed inventories and tries eligible replicas including newly repaired copies.
 
 One connection carries one request under the private, pinned TLS 1.3 peer session. There is no public listener. Before invoking this component, the caller must obtain a current read grant for the exact object from trusted cluster state, check its allocation and authorize the requester's access. Knowing a digest or presenting an enrolled certificate by itself permits no object reads. Both endpoints check the expected enrolled certificate on every operation; use socket deadlines.
 

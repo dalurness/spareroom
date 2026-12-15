@@ -49,6 +49,8 @@ jobs:
       - run: docker build -t spareroom:host .
       - run: node tests/multihost.mjs
       - run: node tests/dashboard.mjs
+      - run: node tests/dashboard.mjs --majority-loss
+      - run: node tests/dashboard.mjs --majority-loss --fresh-voter
       - name: Package and reload the tested host image
         if: github.event_name == 'push'
         run: bash tests/package-image.sh "$RUNNER_TEMP/spareroom-host-image"

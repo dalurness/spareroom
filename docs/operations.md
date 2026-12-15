@@ -31,17 +31,21 @@ Use this for a planned change or for one lost voting machine. You need the found
 3. [Distribute the new roster](#roll-out-a-signed-change). A disconnected outgoing host may appear in the failure list. Keep it isolated until updated. The incoming voter learns the existing log from a continuing voter. Wait for all three to be online, then publish and restore a new test snapshot. Verify an older snapshot as well.
 4. The outgoing identity remains enrolled as an ordinary member. Drain it before planned retirement. If it was lost, check the surviving copies and allow additive repairs before retiring its identity. Never copy another voter's database or run a stale copy of a voter. A former voter cannot be promoted again.
 
-A replacement preserves the three-voter group size. It does not restore lost data. Permanent loss of a majority still blocks new decisions. Use a surviving recovery gateway to export the backups you can read.
+A replacement preserves the three-voter group size. It does not restore lost data. After permanent loss of two voters, follow the [offline recovery procedure](majority-recovery.md).
 
 ## Rebalance contributed storage
 
 In **Manage → Storage**, set the quota and opt into **Automatically rebalance when over quota**. The default is off. On a non-voter, a background pass attempts one published allocation at a time when occupied bytes exceed the quota. At zero, enabling the option requests a full drain. The worker waits at least ten seconds between attempts and uses the [same replacement checks as a manual drain](#drain-contributed-storage). Refresh to see the count since startup and any blocking condition. Disable the option to stop future attempts.
 
-Current voters keep protected copies. If a voter needs to shrink, first replace it or add storage. Unverified files, quarantine, staging and filesystem overhead can leave a host over quota. The pass has no guaranteed completion time. Spare capacity on a new host also affects where new uploads go. Equalizing all existing healthy copies across hosts and configurable link speeds remain open.
+Current voters keep protected copies. If a voter needs to shrink, first replace it or add storage. Unverified files, quarantine, staging and filesystem overhead can leave a host over quota. The pass has no guaranteed completion time. Spare capacity on a new host also affects where new uploads go. Equalizing existing healthy copies across hosts remains open.
+
+## Limit peer bandwidth
+
+In **Manage → Storage**, set the upload and download limits for this machine in KiB/s. Each direction accepts 0 for unlimited (the default) or 128–1048576. All concurrent remote object and snapshot-index transfers share each limit, including backups, restores, repairs and drains. Control messages, local reads and browser HTTP traffic are outside the limits. **Use Docker defaults** clears both limits.
 
 ## Expire older snapshots
 
-By default **all snapshots are retained**. This is a one-time operation on the local owner's history. It never follows a directory deletion automatically.
+By default **all snapshots are retained**. The default preview covers one expiration on the local owner's history. It never follows a directory deletion automatically.
 
 1. Restore and verify a version you intend to keep. Open **Manage → Storage → Snapshot retention**. Enter how many newest snapshots to keep and the grace period in minutes. The default grace period is seven days. The accepted range is one minute to 365 days.
 2. Select **Preview expiration**. Check the exact snapshot range and the ciphertext size of objects unique to those versions. This estimates bytes before replication. It excludes shared objects and does not predict filesystem space recovered.
@@ -49,9 +53,11 @@ By default **all snapshots are retained**. This is a one-time operation on the l
 4. At the deadline the source waits for any pending capture, then asks voters to commit the signed expiration. Keep the source available. Once commitment begins the decision is irreversible and new captures may wait for quorum. Restore voter connectivity to resume. Do not remove the private plan or transaction files.
 5. Verify the remaining versions through a second gateway. Reclamation is asynchronous. An isolated gateway may still list older history until it learns the decision. The signed index chain, release records and quarantined bytes remain. Expiration cannot guarantee erasure from disconnected machines, third-party copies or prior downloads.
 
+To keep a fixed number of recent snapshots automatically, check **Repeat automatically as new backups arrive** before previewing. Your browser signs the count and grace period. You can enable it before any versions qualify. Each newly eligible batch receives its own deadline. The policy persists across restart. **Disable policy and cancel pending expiration** stops future batches. If commitment is underway, wait for that batch to finish and then disable the policy. Disable it before changing your passphrase. A source operator with access to a previously signed policy could replay it until the credential revision changes.
+
 ## Before making changes
 
-The group has three voting machines. A majority must be reachable to approve changes. The founder handles the roster. Keep its state safe. If two voters permanently lose state, preserve the remaining copies and recover files through a surviving gateway. This release cannot reconstruct the voting group.
+The group has three voting machines. A majority must be reachable to approve changes. The founder handles the roster. Keep its state safe. If two voters permanently lose state, preserve the remaining copies and recover files through a surviving gateway. Use [offline majority recovery](majority-recovery.md) to resume publication when its prerequisites hold.
 
 For CLI operations use the shell functions from the setup guide. Add this helper for commands inside the running node. The distinction matters because a one-off container cannot reach the running process through its own loopback interface.
 

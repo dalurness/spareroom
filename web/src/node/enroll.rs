@@ -1,7 +1,9 @@
 //! Offline genesis. Export only a signed invitation, signed public claim or
 //! signed public roster. The host keeps its device and transport private keys.
 pub(super) mod dashboard;
+mod recovery;
 use super::*;
+pub(super) use recovery::check_start;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use spareroom_protocol::receipt::{Signature, Signer};
@@ -222,6 +224,7 @@ enum Edit {
     Move(Signed<Relocation>),
     Retire(usize),
     ReplaceVoter(usize, usize),
+    Recover(recovery::Checkpoint),
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Relocation {
@@ -241,6 +244,7 @@ struct Package {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     edits: Vec<Step>,
 }
+#[derive(Clone)]
 pub(super) struct Group {
     pub cluster: [u8; 16],
     pub members: Vec<Member>,
@@ -249,6 +253,7 @@ pub(super) struct Group {
     pub retired: BTreeSet<usize>,
     pub voters: Vec<usize>,
     pub prior: Vec<Vec<usize>>,
+    pub recovery: Option<[u8; 32]>,
     pub barrier: Option<(u64, [u8; 32])>,
 }
 fn continuing(old: &[usize], out: usize) -> io::Result<[usize; 2]> {
@@ -269,7 +274,9 @@ impl Group {
     // Each handoff is a log barrier signed by BOTH remaining machines.
     // The incoming machine has never run Raft and must learn the prefix.
     fn edit(&mut self, change: &Edit) -> io::Result<()> {
-        if let Edit::ReplaceVoter(out, new) = *change {
+        if let Edit::Recover(checkpoint) = change {
+            recovery::transition(self, checkpoint)?;
+        } else if let Edit::ReplaceVoter(out, new) = *change {
             let keep = continuing(&self.voters, out)?;
             require(
                 new < self.members.len()
@@ -306,7 +313,7 @@ fn apply_edit(
     edit: &Edit,
 ) -> io::Result<()> {
     match edit {
-        Edit::ReplaceVoter(..) => return Err(invalid()),
+        Edit::Recover(_) | Edit::ReplaceVoter(..) => return Err(invalid()),
         Edit::Add(m) => members.push(m.clone()),
         Edit::Retire(slot) => {
             require(
@@ -363,6 +370,7 @@ impl Package {
             retired: BTreeSet::new(),
             voters,
             prior: vec![],
+            recovery: None,
             barrier: None,
         };
         let mut previous = [0; 32];
@@ -376,7 +384,16 @@ impl Package {
                 previous,
                 &(fingerprint(&self.genesis)?, &step.change),
             )?;
-            decision.verify_members(&group.members, &group.voters, &step.votes)?;
+            if let Edit::Recover(checkpoint) = &step.change.data {
+                require(
+                    checkpoint.genesis == fingerprint(&self.genesis)?,
+                    "wrong recovery origin",
+                )?;
+                recovery::add_candidates(&mut group, checkpoint)?;
+                recovery::verify_step(&group, checkpoint, previous, step)?;
+            } else {
+                decision.verify_members(&group.members, &group.voters, &step.votes)?;
+            }
             if let Edit::ReplaceVoter(out, _) = step.change.data {
                 group.barrier = Some((seq, decision.hash()));
                 require(
@@ -409,6 +426,7 @@ impl Package {
         Ok(group)
     }
     fn extend(&mut self, edit: Edit) -> io::Result<()> {
+        require(!matches!(edit, Edit::Recover(_)), "offline recovery only")?;
         let nodes = Network::open()?;
         let founder = &nodes[0];
         require(founder.home(), "only the founder may extend the roster")?;
@@ -525,10 +543,20 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
     let _lock = fs::File::open("/state")?;
     _lock.try_lock().map_err(io::Error::other)?;
     let active = Path::new(ACTIVE).try_exists()?;
+    if !active && cmd.starts_with("recover-") {
+        return recovery::candidate(args, me);
+    }
+    if !active && Path::new(recovery::BASE).try_exists()? {
+        return Err(io::Error::other("finish offline enrollment first"));
+    }
     if active {
         let mut package: Package = load(ACTIVE)?;
         let root: Root = load(ROOT)?;
         let group = package.local(&root, &me)?;
+        if cmd.starts_with("recover-") {
+            return recovery::run(args, package, group);
+        }
+        check_start(group.prior.len())?;
         match cmd {
             "prepare-move" => {
                 let mut member = group.members[group.local].clone();
@@ -632,7 +660,7 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
         "install" => {
             let roster: Package = input()?;
             let group = roster.local(&load(ROOT)?, &me)?;
-            quorum::initialize(group.cluster)?;
+            quorum::initialize(group.cluster, group.recovery)?;
             save(ACTIVE, &roster)?;
         }
         _ => {
@@ -736,7 +764,7 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
                         members,
                         voters,
                     })?;
-                    quorum::initialize(roster.data.root.cluster)?;
+                    quorum::initialize(roster.data.root.cluster, None)?;
                     save(ACTIVE, &roster)?;
                     emit(&roster)?;
                 }
@@ -784,4 +812,22 @@ mod tests {
         assert!(label("north-1"));
         assert!(!label("../other"));
     }
+}
+
+fn emergency_voters(old: &[usize], next: [usize; 3]) -> io::Result<()> {
+    require(
+        old.len() == 3
+            && old.contains(&next[0])
+            && !old.contains(&next[1])
+            && !old.contains(&next[2])
+            && next[1] != next[2],
+        "keep one surviving voter and choose two different non-voters",
+    )
+}
+#[test]
+fn emergency_requires_one_continuing_voter_and_two_standbys() {
+    assert!(emergency_voters(&[0, 2, 3], [0, 1, 4]).is_ok());
+    assert!(emergency_voters(&[0, 2, 3], [0, 1, 3]).is_err());
+    assert!(emergency_voters(&[0, 2, 3], [1, 4, 5]).is_err());
+    assert!(emergency_voters(&[0, 2, 3], [0, 1, 1]).is_err());
 }

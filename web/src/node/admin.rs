@@ -18,6 +18,10 @@ struct Preferences {
     interval: Option<u64>,
     #[serde(default)]
     balance: bool,
+    #[serde(default)]
+    upload: u64,
+    #[serde(default)]
+    download: u64,
 }
 fn env_number(key: &str) -> io::Result<u64> {
     std::env::var(key)
@@ -55,6 +59,23 @@ pub fn balancing() -> bool {
         && DRAIN.lock().is_ok_and(|d| d.as_deref() != Some("Running"))
         && !reloading()
 }
+pub fn bandwidth(upload: bool) -> u64 {
+    PREFS
+        .get()
+        .and_then(|p| {
+            p.lock()
+                .ok()
+                .map(|p| if upload { p.upload } else { p.download })
+        })
+        .unwrap_or_default()
+}
+fn rate(v: &Value) -> io::Result<u64> {
+    match v.as_u64() {
+        Some(rate @ (0 | 128..=1_048_576)) => Ok(rate),
+        _ if v.is_null() => Ok(0),
+        _ => Err(io::Error::other("Choose 0 or 128–1048576 KiB/s.")),
+    }
+}
 fn configure(v: &Value) -> io::Result<()> {
     let next = if v["defaults"] == true {
         Preferences::default()
@@ -70,6 +91,8 @@ fn configure(v: &Value) -> io::Result<()> {
             quota: Some(quota),
             interval: Some(interval),
             balance: v["balance"] == true,
+            upload: rate(&v["upload"])?,
+            download: rate(&v["download"])?,
         }
     };
     let mut current = PREFS
@@ -177,6 +200,8 @@ fn detail(node: Option<&Node>) -> io::Result<Value> {
         info["quota"] = json!(quota()?);
         info["maximum"] = json!(env_number("QUOTA_BYTES")?);
         info["interval"] = json!(interval()?);
+        info["upload"] = json!(prefs.upload);
+        info["download"] = json!(prefs.download);
         info["balance"] = json!(prefs.balance);
         info["balanceStatus"] = peer::balance_status()?;
         info["custom"] = json!(prefs.interval.is_some());

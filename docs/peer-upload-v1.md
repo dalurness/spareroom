@@ -1,6 +1,6 @@
 # Peer upload v1
 
-This document specifies the standalone SRU1 component. The [running multi-host service](multi-host.md#protocol-and-compatibility) carries uploads via SRP2 and shares the admission gate and [transfer journal](worker-transfer-journal.md) with repair and drain operations.
+This document specifies the standalone SRU1 component. The [running multi-host service](multi-host.md#protocol-and-compatibility) carries uploads via SRP2 (SRP3 after offline majority recovery) and shares the admission gate and [transfer journal](worker-transfer-journal.md) with repair and drain operations.
 
 One connection carries one upload under TLS 1.3 with client authentication, a private trust store and ALPN spareroom-peer/1. Both endpoints check active enrollment and the exact certificate approved for the device. The caller must supply trusted time, enforce deadlines and resolve the current transfer grant from committed state, including sender, receiver, generation and zone revision. No public upload listener is enabled.
 

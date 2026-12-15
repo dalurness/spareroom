@@ -256,3 +256,23 @@ impl Prepared {
         Ok(copies)
     }
 }
+
+pub(super) fn certified_history(node: &Node) -> io::Result<Vec<Decision>> {
+    let mut history = vec![];
+    let mut previous = [0; 32];
+    for seq in 1.. {
+        let bytes = cached(node, seq)?;
+        if bytes.is_empty() {
+            break;
+        }
+        let cert: Certified = serde_json::from_slice(&bytes)?;
+        let d = decision(node, &cert.change, previous)?;
+        if cert.change.revision != seq + 1 {
+            return Err(invalid());
+        }
+        d.verify_certificate(&node.net, &cert.votes)?;
+        previous = d.hash();
+        history.push(d);
+    }
+    Ok(history)
+}
