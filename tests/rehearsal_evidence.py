@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Check evidence from two independently collected, disposable worker inventories."""
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+ID = re.compile(r"[0-9a-f]{64}")
+CHECKSUM = re.compile(
+    r"([0-9a-f]{64}) [ *](/storage/(?:chunks|metadata)/([0-9a-f]{2})/([0-9a-f]{64}))"
+)
+
+
+def expected_ids(lines):
+    result = set()
+    for number, line in enumerate(lines, 1):
+        item = line.rstrip("\r\n")
+        if not ID.fullmatch(item):
+            raise ValueError(f"baseline line {number}: expected one full lowercase object ID")
+        if item in result:
+            raise ValueError(f"baseline line {number}: duplicate object ID")
+        result.add(item)
+    if not result:
+        raise ValueError("baseline is empty")
+    return result
+
+
+def verified_ids(lines, host):
+    result = set()
+    paths = set()
+    for number, line in enumerate(lines, 1):
+        match = CHECKSUM.fullmatch(line.rstrip("\r\n"))
+        if not match:
+            raise ValueError(f"{host} line {number}: invalid checksum or non-serving path")
+        digest, path, shard, name = match.groups()
+        if shard != name[:2] or digest != name:
+            raise ValueError(f"{host} line {number}: digest or shard disagrees with live filename")
+        if path in paths:
+            raise ValueError(f"{host} line {number}: duplicate path")
+        paths.add(path)
+        result.add(digest)
+    if not paths:
+        raise ValueError(f"{host}: no verified serving files")
+    return result
+
+
+def verify(baseline, c_report, d_report):
+    if c_report.samefile(d_report):
+        raise ValueError("C and D must have separate evidence files")
+    with baseline.open(encoding="ascii") as lines:
+        expected = expected_ids(lines)
+    errors = []
+    extras = []
+    for host, report in (("C", c_report), ("D", d_report)):
+        with report.open(encoding="ascii") as lines:
+            observed = verified_ids(lines, host)
+        missing = expected - observed
+        if missing:
+            example = min(missing)
+            errors.append(f"{host}: missing {len(missing)} baseline object(s), including {example}")
+        extras.append(len(observed - expected))
+    if errors:
+        raise ValueError("; ".join(errors))
+    return len(expected), extras
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("baseline", type=Path)
+    parser.add_argument("worker_c", type=Path)
+    parser.add_argument("worker_d", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        count, extras = verify(args.baseline, args.worker_c, args.worker_d)
+    except (OSError, ValueError) as error:
+        print(f"Evidence check failed: {error}", file=sys.stderr)
+        return 1
+    print(f"Both reports contain all {count} baseline IDs with matching hashes.")
+    print(f"Extra verified IDs: C={extras[0]}, D={extras[1]}.")
+    print("This comparison cannot prove host independence, browser recovery, or quorum state.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

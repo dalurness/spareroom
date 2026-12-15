@@ -27,7 +27,7 @@ jobs:
         with:
           node-version: 24
       - run: npm --prefix web ci --ignore-scripts --no-audit --no-fund
-      - run: python3 -m unittest discover -s tests -p test_container_profile.py
+      - run: python3 -m unittest discover -s tests -p "test_*.py"
       - run: node --test web/assets/*.test.mjs tests/relay.test.cjs tests/recovery-proxy.test.mjs tests/vault-export.test.mjs
   container:
     runs-on: ubuntu-24.04

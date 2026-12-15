@@ -138,13 +138,13 @@ if ! repaired; then
     echo 'Automatic repair did not restore the exact inventory on both workers' >&2
     exit 1
 fi
+awk -F / '{print $NF}' "$root/expected" > "$root/baseline.ids"
 for service in worker2 worker3; do
-    docker compose exec -T "$service" find /storage/chunks -type f -exec sha256sum '{}' + |
-        awk -v expected="$expected_chunks" '{
-            n=split($2, path, "/")
-            if ($1 != path[n]) bad=1
-        } END { exit (bad || NR != expected) }'
+    docker compose exec -T "$service" find /storage/chunks -type f -exec sha256sum '{}' + \
+        > "$root/$service.sha256"
+    test "$(wc -l < "$root/$service.sha256")" -eq "$expected_chunks"
 done
+python3 tests/rehearsal_evidence.py "$root/baseline.ids" "$root/worker2.sha256" "$root/worker3.sha256"
 echo "Verified ciphertext digests for all $expected_chunks chunks on both repaired workers."
 
 if [[ ${SPAREROOM_PRESSURE:-0} == 1 ]]; then

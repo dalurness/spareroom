@@ -13,7 +13,7 @@ This is a **disposable-data test**, not deployment for real backups. The [five-h
 
 All three remote hosts must have free space and quota for the entire small fixture, even though they need not hold every chunk initially. Every operator uses the same exact Git commit, a fresh checkout, a unique rehearsal-only Compose project name, and rehearsal-only source, storage and state. Record the project, paths and underlying disk for each host. Pick unused local ports and independent privileged access; no one needs to send another operator their private state, setup code, or passphrase.
 
-Follow [multi-host setup](multi-host.md#prepare-each-machine) using four members and explicitly select A, B and C as voters before sealing. Follow the [recovery listener instructions](multi-host.md#optional-separate-recovery-listener) on D with a hostname and certificate the browser trusts normally. Keep it on the private network and do not forward the administration port. Prefer the production proxy's usual configuration rather than the CI proxy or certificate flags. Use manual backups only. Leave B, C and D's sources empty if they are not testing their own account.
+Follow [multi-host setup](multi-host.md#prepare-each-machine) using four members and explicitly select A, B and C as voters before sealing. If the verified CI archive is still available for that commit, [load it](tested-image.md) instead of rebuilding on every Linux x86-64 host. Follow the [recovery listener instructions](multi-host.md#optional-separate-recovery-listener) on D with a hostname and certificate the browser trusts normally. Keep it on the private network and do not forward the administration port. Prefer the production proxy's usual configuration rather than the CI proxy or certificate flags. Use manual backups only. Leave B, C and D's sources empty if they are not testing their own account.
 
 Stop if any bind points to real data, an existing Compose project appears in the configuration, another person must share their credentials, or you would need to bypass a browser certificate warning.
 
@@ -35,28 +35,36 @@ mkdir backup && (
 
 The 68 MiB fixture needs a current Chromium browser with its streaming save picker; use a shorter multi-chunk fixture if testing the buffered download path. Save browser downloads outside the fixture source. Also stage the repository's [synthetic vault export](vault-export-v1.md#publish-a-completed-version) in the same rehearsal source. Ensure UID 10001 can read these synthetic files, and keep any staging directory outside the source bind.
 
-After A reports **Complete**, record the snapshot number. In **Manage → Overview → Check copies**, page through all encrypted objects. Save each full ID (the abbreviated ID's tooltip), verified host names and zone count in the rehearsal notes. Require at least two distinct remote zones per object before breaking anything. From the browser that will be used for the drill, confirm D's trusted HTTPS origin shows the recovery warning before credentials. Use a new browser profile for the actual restore.
+After A reports **Complete**, record the snapshot number. In **Manage → Overview → Check copies**, page through all encrypted objects. Save each full ID (the abbreviated ID's tooltip), verified host names and zone count in the rehearsal notes. Require at least two distinct remote zones per object before breaking anything. On a machine other than A, save the complete set as `baseline.ids` (one lowercase 64-character ID per line, no headings or duplicates). Keep it private; ciphertext IDs are not credentials, but still reveal which copies match. From the browser that will be used for the drill, confirm D's trusted HTTPS origin shows the recovery warning before credentials. Use a new browser profile for the actual restore.
 
 ## 3. Cut the source and restore
 
 1. With the operators present, power off A's disposable host and make its rehearsal source, state and storage disks unavailable. Do not delete physical disks or run volume-prune commands. Record what was actually disconnected. A mere stopped container is weaker evidence than removing the entire test host and disk access.
 2. On B run `sr_compose stop node` from the verified rehearsal project. Keep B's volumes intact. Keep A and B unavailable through both the restore and the repair checks. Record that only C is reachable among the three voters. A four-host test with both voters unavailable checks read and additive repair without quorum; it does not independently prove that quorum, rather than too few eligible storage hosts, blocks new publication. The separate five-host test covers that distinction.
 3. In a new browser profile, sign in at D's recovery-only HTTPS origin using A's synthetic credentials. Select the recorded snapshot, open the test folder and download only the two selected files. Compare both SHA-256 values. Open the synthetic vault and reveal the entry named **Pilot sample**, whose expected value is `not-a-real, password`. Sign out. Do not open the unrelated file; if recording a request trace, record object kinds and counts only, not request headers, session cookies or bodies.
-4. Wait for additive repair; inspect repair logs on C and D. On **both** survivors verify that all original object IDs are present and that every corresponding file hashes to its name, not just that copy totals increased. Run the read-only inventory below on each survivor. Keep any inventory private to the rehearsal group.
+4. Wait for additive repair; inspect repair logs on C and D. Collect a read-only checksum report on **each** survivor while A and B are still unavailable. Save the output outside the test source. An interrupted or failed command is not valid evidence: use a new filename when retrying.
 
 ```sh
-# In a Bash shell with sr_compose defined as in the host setup guide.
-set -o pipefail
-sr_compose exec -T node find /storage/chunks /storage/metadata -type f -exec sha256sum '{}' + |
-    awk '{ n=split($2,p,"/"); if ($1 != p[n]) bad=1; else print $1 }
-         END { exit (bad || NR == 0) }' |
-    LC_ALL=C sort -u
+# Run in Bash with sr_compose defined as in the host setup guide.
+# On D use worker-d.sha256 instead.
+(
+    set -eC
+    umask 077
+    sr_compose exec -T node find /storage/chunks /storage/metadata -type f \
+        -exec sha256sum '{}' + > worker-c.sha256
+)
 ```
 
-The verified lists must each contain the full recorded set. Quarantined files are not verified copies. If repair stalls, record which object is missing, available bytes, peer status and the error; don't reset or re-enroll a host to get a passing result.
+Bring the two reports and `baseline.ids` together privately. Compare each survivor separately against the full baseline:
+
+```sh
+python3 tests/rehearsal_evidence.py baseline.ids worker-c.sha256 worker-d.sha256
+```
+
+The comparison requires every original ID in **both** reports, and requires every reported live file to hash to its name in the correct shard. Quarantine does not count. Other verified objects are reported but do not substitute for missing ones. The checker cannot determine whether the reports came from separate machines; the operators must record that evidence, the browser checksum comparisons and the voter state separately. If repair stalls, record the missing object, available bytes, peer status and the error. Don't reset or re-enroll a host to get a passing result.
 
 ## 4. Reconnect and record the result
 
 Bring B back with its original state and confirm the recovered snapshot still reads. If reconnecting A for a follow-up write test, use only the original intact rehearsal disks and identity; a new installation cannot replace a lost voter. Record the commit, zones, storage and proxy configuration, time to restore, time to repair, digests, verified object counts before and after, and any certificate or routing issue. Save notes without credentials or private addresses.
 
-Stop the disposable group after collecting evidence. Extra replicas after reconnect are expected. This release has no general automatic cleanup or retention; do not manually delete ciphertext to make the test pass. Rehearsal teardown is separate from proving safe per-object cleanup. Record that part of the [design gate](../DESIGN.md#automated-scenarios) as pending. No result from this test authorizes the use of real vaults; that requires independent review.
+Stop the disposable group after collecting evidence. Extra replicas after reconnect are expected. Keep owner-signed expiration and quota migration disabled during this test. The software does not automatically remove arbitrary extra replicas after reconnect; do not manually delete ciphertext to make the test pass. Rehearsal teardown is separate from proving safe per-object cleanup. Record that part of the [design gate](../DESIGN.md#automated-scenarios) as pending. No result from this test authorizes the use of real vaults; that requires independent review.
