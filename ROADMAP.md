@@ -88,7 +88,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 
 ## 4. Operate the cluster
 
-- [ ] Show logical coverage, replica locations, progress and simulated zone loss. [Local contribution](docs/operations.md#rebalance-contributed-storage) reports measured disk charges and live reservations separately.
+- [ ] Show logical coverage, replica locations, progress and simulated zone loss across a snapshot. [Check copies](docs/operations.md#manage-in-the-browser) previews loss against verified encrypted objects on one page. [Local contribution](docs/operations.md#rebalance-contributed-storage) reports measured disk charges and live reservations separately.
 - [x] Preview a one-time snapshot expiration, reject a wrong passphrase, cancel during grace, commit a new plan, reclaim exclusive ciphertext and restore a shared chunk through another gateway.
 - [x] Persist an owner-signed recurring retention policy and exercise two expiration batches across restart, then disable it.
 - [ ] Add multi-device management.

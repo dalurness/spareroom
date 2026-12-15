@@ -286,6 +286,13 @@ async function operations(alice,roster,pin) {
   await alice.setViewportSize({width:1280,height:900});
   await submit(alice,'coverage');
   assert.match(await alice.textContent('#coverage'), /[23] zones/);
+  await alice.getByText('Simulate losing one zone (this page only)', {exact:true}).click();
+  const loss = alice.locator('#zone-loss li');
+  assert.equal(await loss.count(), 3, 'only eligible remote zones');
+  for (const name of ['bob', 'carol', 'dan']) {
+    assert.match(await loss.filter({hasText:'containing '+name+':'}).innerText(),
+      /0 without a verified copy \(0 newly unverified\)/);
+  }
   if (process.env.SR_SCREENSHOT) await alice.screenshot({path:'target/dashboard.png',fullPage:true});
   await denied(await login(1,0));
   const recovery = await login(0,0,false,true);

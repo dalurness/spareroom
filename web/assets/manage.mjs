@@ -224,15 +224,24 @@ function output(action, result) {
   box.querySelector('[data-dismiss]').onclick = () => { box.replaceChildren(); box.hidden = true; };
   box.scrollIntoView({block:'start'});
 }
+function lossPreview(rows) {
+  if (!rows?.length) return '';
+  return '<details><summary>Simulate losing one zone (this page only)</summary>' +
+    note('Uses only copies verified by this check. Unreachable hosts may have other copies. This is not a restore test or an estimate of repair capacity.') +
+    '<ul id="zone-loss">' + rows.map(({members, counts}) => '<li><strong>Without the zone containing ' +
+      escape(members.join(', ')) + ':</strong> ' + counts.none + ' without a verified copy (' +
+      counts.newly_unverified + ' newly unverified), ' + counts.one + ' in one zone, ' +
+      counts.two_or_more + ' in at least two zones.</li>').join('') + '</ul></details>';
+}
 async function check(offset) {
   const sequence = Number($('check-version').value);
-  const {objects, total} = await request('coverage', {sequence, offset});
+  const {objects, total, zone_loss} = await request('coverage', {sequence, offset});
   const end = offset + objects.length;
   $('coverage').innerHTML = note('Snapshot #' + sequence + ' · Objects ' + (offset + 1) + '–' + end + ' of ' + total) +
     objects.map(o => '<div class="worker"><code title="' + escape(o.id) + '">' + escape(o.id.slice(0, 12)) +
       '…</code> ' + bytes(o.bytes) + '<span>' + escape(o.copies.join(', ') || 'No verified copies') +
       '</span><strong>' + o.zones + ' zones</strong></div>').join('') +
-    (end < total ? '<button data-next="' + end + '">Check next objects</button>' : '');
+    lossPreview(zone_loss) + (end < total ? '<button data-next="' + end + '">Check next objects</button>' : '');
 }
 async function restart() {
   $('admin').innerHTML = '<section class="panel"><h1>Starting host…</h1><p>Sign in again when the dashboard opens.</p></section>';

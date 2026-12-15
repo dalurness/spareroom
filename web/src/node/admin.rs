@@ -4,6 +4,7 @@ use super::*;
 use enroll::dashboard;
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -210,6 +211,60 @@ fn detail(node: Option<&Node>) -> io::Result<Value> {
     }
     Ok(info)
 }
+#[derive(Default, Serialize)]
+struct ZoneLoss {
+    none: usize,
+    one: usize,
+    two_or_more: usize,
+    newly_unverified: usize,
+}
+
+fn preview_zone_loss(lost: &str, observed: &[BTreeSet<String>]) -> ZoneLoss {
+    let mut counts = ZoneLoss::default();
+    for zones in observed {
+        let remaining = zones.len() - usize::from(zones.contains(lost));
+        match remaining {
+            0 => {
+                counts.none += 1;
+                counts.newly_unverified += usize::from(!zones.is_empty());
+            }
+            1 => counts.one += 1,
+            _ => counts.two_or_more += 1,
+        }
+    }
+    counts
+}
+
+#[test]
+fn zone_loss_counts_distinct_verified_zones_without_assuming_other_copies() {
+    let observed = [
+        BTreeSet::new(),
+        ["a", "a"].map(String::from).into(),
+        ["a", "b"].map(String::from).into(),
+        ["b", "c"].map(String::from).into(),
+    ];
+    let losses = preview_zone_loss("a", &observed);
+    assert_eq!(
+        (
+            losses.none,
+            losses.one,
+            losses.two_or_more,
+            losses.newly_unverified
+        ),
+        (2, 1, 1, 1)
+    );
+    let other = preview_zone_loss("d", &observed);
+    assert_eq!(
+        (
+            other.none,
+            other.one,
+            other.two_or_more,
+            other.newly_unverified
+        ),
+        (1, 1, 2, 0)
+    );
+}
+
 fn coverage(node: &Node, v: &Value) -> io::Result<Value> {
     let seq = v["sequence"].as_u64().ok_or_else(invalid)?;
     if seq > node.visible_count() as u64 {
@@ -218,21 +273,38 @@ fn coverage(node: &Node, v: &Value) -> io::Result<Value> {
     let page = node.page(seq)?;
     let offset = v["offset"].as_u64().ok_or_else(invalid)? as usize;
     let mut checks = vec![];
+    let mut observed = vec![];
+    let mut by_zone = BTreeMap::<_, Vec<_>>::new();
+    let workers: Vec<_> = node
+        .workers()
+        .filter(|&i| node.eligible(i))
+        .map(|i| {
+            let zone = node.zone(i);
+            let member = &node.net.members[i];
+            by_zone.entry(zone.clone()).or_default().push(&member.name);
+            (i, zone, &member.name)
+        })
+        .collect();
     for object in page.index.dependencies.iter().skip(offset).take(16) {
         let dep = object.dep()?;
         let mut copies = vec![];
-        let mut zones = std::collections::BTreeSet::new();
-        for i in node.workers().filter(|&i| node.eligible(i)) {
-            if let Ok(receipt) = node.rpc(i, peer::Request::Check(seq, object.id.clone()), &[])
-                && history::verify_receipt(node, i, dep, &receipt).is_ok()
+        let mut zones = BTreeSet::new();
+        for (i, zone, member) in &workers {
+            if let Ok(receipt) = node.rpc(*i, peer::Request::Check(seq, object.id.clone()), &[])
+                && history::verify_receipt(node, *i, dep, &receipt).is_ok()
             {
-                copies.push(node.net.members[i].name.clone());
-                zones.insert(node.zone(i));
+                copies.push(*member);
+                zones.insert(zone.clone());
             }
         }
-        checks.push(json!({"id":object.id,"bytes":dep.bytes,"kind":object.kind,"copies":copies,"zones":zones.len()}))
+        checks.push(json!({"id":object.id,"bytes":dep.bytes,"kind":object.kind,"copies":copies,"zones":zones.len()}));
+        observed.push(zones);
     }
-    Ok(json!({"total":page.index.dependencies.len(),"objects":checks}))
+    let loss: Vec<_> = by_zone
+        .into_iter()
+        .map(|(zone, members)| json!({"members":members,"counts":preview_zone_loss(&zone, &observed)}))
+        .collect();
+    Ok(json!({"total":page.index.dependencies.len(),"objects":checks,"zone_loss":loss}))
 }
 fn send_roster(node: &Node) -> io::Result<Value> {
     let data = dashboard::export()?;
