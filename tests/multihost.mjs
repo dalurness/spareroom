@@ -544,6 +544,28 @@ try {
   }
   assert.ok(copies.every(n=>n>=2),JSON.stringify(copies));
   console.log('All snapshot chunks present on at least two surviving hosts without the source.');
+  // Reconnect only Bob, keeping Alice's source and state destroyed. Check
+  // the same snapshot via the recovery-only HTTPS listener in a new context.
+  // Rejoining by itself is not permission to delete either repaired copy.
+  compose(1,['start','node']);
+  await waitForNode(1);
+  const rejoined=await login(3,0,false,true);
+  await rejoined.waitForFunction(n=>document.querySelectorAll('#versions option').length===n,newest);
+  await download(rejoined,0,postRetirement);
+  const rejoinedLarge=rejoined.waitForEvent('download');
+  await rejoined.locator('.file').filter({hasText:'large.bin'}).getByRole('button').click();
+  assert.deepEqual(readFileSync(await (await rejoinedLarge).path()),Buffer.alloc(4194305,1));
+  await rejoined.close();
+  for(const i of [2,3]){
+    const report=compose(i,['exec','-T','node','find','/storage/chunks','-type','f',
+      '-exec','sha256sum','{}','+']).stdout.trimEnd().split('\n');
+    for(const id of chunks) {
+      assert.ok(report.includes(id+'  /storage/chunks/'+id.slice(0,2)+'/'+id),
+        'A repaired chunk is missing or damaged after the peer returned on '+hosts[i]);
+    }
+  }
+  assert.equal(compose(0,['ps','-q','node']).stdout.trim(),'','Source must stay unavailable');
+  console.log('Returning peer did not invalidate browser recovery or either repaired copy. Automatic cleanup was not tested.');
 } catch(error) {
   for(const context of browser?.contexts()??[])for(const page of context.pages()){
     console.error((await page.locator('body').innerText().catch(()=>'' )).slice(-900));
