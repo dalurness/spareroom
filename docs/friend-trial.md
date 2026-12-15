@@ -6,7 +6,7 @@ Use disposable files on a private network. Keep the originals and a separate kno
 
 Three separate locations can publish and restore with everyone online. **Four locations are preferable.** That gives the group a spare voting candidate and allows a source to reach two other storage zones while one peer is unavailable. Two computers in the same building belong in the same zone.
 
-Pick a founder who will keep their state volume available. Choose three voting machines in different zones that normally stay online. Decide how to reach each other if the private network is down. Each participant should have their own code, passphrase, source folder and storage allowance. Agree on disk and upload limits. SpareRoom currently limits the pace of quota migration, but has no user-set link speed cap.
+Pick a founder who will keep their state volume available. Choose three voting machines in different zones that normally stay online. Decide how to reach each other if the private network is down. Each participant should have their own code, passphrase, source folder and storage allowance. Agree on disk and upload limits. Set per-host upload and download limits in **Manage → Storage**. Record the limits alongside transfer times.
 
 ## Bring up the hosts
 
@@ -20,7 +20,7 @@ Pick a founder who will keep their state volume available. Choose three voting m
 1. Stop one source service. Keep its volumes intact. Using a fresh browser profile on another trusted machine, sign in to that host's local gateway with the original owner's trial credentials. The gateway operator can change the browser code, so use a unique trial passphrase.
 2. Restore both versions of the text file and the larger file. Compare checksums. Sign out and remove those disposable downloads.
 3. With four locations, test a second outage only after confirming where the copies are. Losing two voters should pause publication. Existing recovery still needs surviving objects. Restore connectivity, wait for the voting majority to recover and retry any pending capture.
-4. Exercise [quota migration](operations.md#rebalance-contributed-storage), [expiration](operations.md#expire-older-snapshots) and [voter replacement](operations.md#replace-one-voter) separately. Verify recovery after each change. Leave expiration disabled on anything that must survive.
+4. Exercise [quota migration](operations.md#rebalance-contributed-storage), [expiration](operations.md#expire-older-snapshots) and [voter replacement](operations.md#replace-one-voter) separately. Verify recovery after each change. Keep expiration disabled on anything that must survive. Exercise [permanent majority loss](majority-recovery.md) only in a disposable group whose old voters can be permanently isolated.
 
 ## Record the result
 

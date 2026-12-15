@@ -39,15 +39,65 @@ pub(super) struct Status {
     pub quota: u64,
 }
 
-fn send(mut stream: impl Write, data: &[u8]) -> io::Result<()> {
+// Reserve one small slice at a time across all connections. No sleeping
+// under a lock and no credit for idle time.
+use std::time::Instant;
+struct Pacer(Mutex<Option<Instant>>);
+static UP: Pacer = Pacer::new();
+static DOWN: Pacer = Pacer::new();
+impl Pacer {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+    fn reserve(&self, t: Instant, bytes: usize, kib: u64) -> Duration {
+        let mut next = self.0.lock().unwrap();
+        if kib == 0 {
+            *next = None;
+            return Duration::ZERO;
+        }
+        let end = next.unwrap_or(t).max(t)
+            + Duration::from_secs_f64(bytes as f64 / (1024.0 * kib as f64));
+        *next = Some(end);
+        end.duration_since(t)
+    }
+    fn pace(&self, bytes: usize, upload: bool) {
+        let delay = self.reserve(Instant::now(), bytes, admin::bandwidth(upload));
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+    }
+}
+impl Request {
+    fn upload(&self) -> bool {
+        matches!(self, Self::Put(_) | Self::Publish)
+    }
+    fn download(&self) -> bool {
+        matches!(self, Self::Get(..) | Self::Page(_))
+    }
+}
+fn send(stream: impl Write, data: &[u8]) -> io::Result<()> {
+    write_frame(stream, data, false)
+}
+fn write_frame(mut stream: impl Write, data: &[u8], bulk: bool) -> io::Result<()> {
     if data.len() > MAX_INDEX {
         return Err(invalid());
     }
     stream.write_all(&(data.len() as u32).to_be_bytes())?;
-    stream.write_all(data)?;
+    if bulk && admin::bandwidth(true) != 0 {
+        for part in data.chunks(8192) {
+            UP.pace(part.len(), true);
+            stream.write_all(part)?;
+            stream.flush()?;
+        }
+    } else {
+        stream.write_all(data)?;
+    }
     stream.flush()
 }
-fn receive(mut stream: impl Read, bound: usize) -> io::Result<Vec<u8>> {
+fn receive(stream: impl Read, bound: usize) -> io::Result<Vec<u8>> {
+    read_frame(stream, bound, false)
+}
+fn read_frame(mut stream: impl Read, bound: usize, bulk: bool) -> io::Result<Vec<u8>> {
     let mut len = [0; 4];
     stream.read_exact(&mut len)?;
     let size = u32::from_be_bytes(len) as usize;
@@ -55,7 +105,14 @@ fn receive(mut stream: impl Read, bound: usize) -> io::Result<Vec<u8>> {
         return Err(invalid());
     }
     let mut data = vec![0; size];
-    stream.read_exact(&mut data)?;
+    if bulk && admin::bandwidth(false) != 0 {
+        for part in data.chunks_mut(8192) {
+            DOWN.pace(part.len(), false);
+            stream.read_exact(part)?;
+        }
+    } else {
+        stream.read_exact(&mut data)?;
+    }
     Ok(data)
 }
 fn deadlines(socket: &TcpStream) -> io::Result<()> {
@@ -126,15 +183,28 @@ impl Network {
             _ => 1024,
         };
         if self.local.is_some() {
-            stream.write_all(b"SRP2")?;
+            if let Some(pin) = self.recovery {
+                stream.write_all(b"SRP3")?;
+                stream.write_all(&pin)?;
+            } else {
+                stream.write_all(b"SRP2")?;
+            }
             stream.write_all(&self.cluster)?;
             stream.write_all(&[namespace as u8])?;
         } else {
             stream.write_all(b"SRP1")?;
         }
         send(&mut stream, &serde_json::to_vec(&request)?)?;
-        send(&mut stream, body)?;
-        receive(stream, bound)
+        let remote = Some(slot) != self.local;
+        write_frame(&mut stream, body, remote && request.upload())?;
+        // A receiver may still be draining a buffered upload at its own
+        // configured rate. A copy or sync can include nested peer transfers.
+        if request.upload() || matches!(request, Request::Copy(..) | Request::Sync) {
+            stream
+                .sock
+                .set_read_timeout(Some(Duration::from_secs(300)))?;
+        }
+        read_frame(stream, bound, remote && request.download())
     }
 }
 impl Node {
@@ -392,7 +462,16 @@ impl Worker {
         let mut magic = [0; 4];
         stream.read_exact(&mut magic)?;
         let namespace = if net.local.is_some() {
-            if &magic != b"SRP2" {
+            if let Some(pin) = net.recovery {
+                if &magic != b"SRP3" {
+                    return Err(invalid());
+                }
+                let mut actual = [0; 32];
+                stream.read_exact(&mut actual)?;
+                if actual != pin {
+                    return Err(invalid());
+                }
+            } else if &magic != b"SRP2" {
                 return Err(invalid());
             }
             let mut cluster = [0; 16];
@@ -442,7 +521,8 @@ impl Worker {
             Request::Put(_) if source => spareroom_protocol::envelope::MAX_ENVELOPE,
             _ => 0,
         };
-        let body = receive(&mut stream, bound)?;
+        let body = read_frame(&mut stream, bound, sender != self.slot && request.upload())?;
+        let bulk = sender != self.slot && request.download();
         let result = match request {
             Request::Raft if net.local.is_some() && net.voters.contains(&sender) => {
                 net.consensus
@@ -541,7 +621,7 @@ impl Worker {
             }
             _ => return Err(invalid()),
         };
-        send(stream, &result)
+        write_frame(stream, &result, bulk)
     }
 }
 
@@ -653,4 +733,13 @@ mod tests {
         assert_eq!(receive(frame.as_slice(), 2).unwrap(), b"ok");
         assert!(receive(frame.as_slice(), 0).is_err());
     }
+}
+
+#[test]
+fn shared_pacing_and_unlimited_default() {
+    let clock = Pacer::new();
+    let t = std::time::Instant::now();
+    assert_eq!(clock.reserve(t, 8192, 128), Duration::from_micros(62500));
+    assert_eq!(clock.reserve(t, 8192, 128), Duration::from_millis(125));
+    assert_eq!(clock.reserve(t, 8192, 0), Duration::ZERO);
 }

@@ -34,7 +34,7 @@ window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); }
 
 async function api(op, data = {}) {
   const r = await fetch('/api', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({op, ...data}), signal: AbortSignal.timeout(60000)});
+    body: JSON.stringify({op, ...data}), signal: AbortSignal.timeout(op === 'object' ? 300000 : 60000)});
   if (!r.ok) {
     if (r.status === 403 && wrapping) location.replace('/');
     throw Error('Request failed');
@@ -127,7 +127,9 @@ async function signIn(e) {
     import('./manage.mjs').then(({mount}) => mount(expire, () => run(refresh), async (plan, password) => {
       const {cluster,owner,bundle,revision} = identity;
       const keys = await unlock(cluster + owner, password, bundle);
-      const text = ['SpareRoomExpire1',cluster + owner,revision,plan.through,plan.preview_tip,plan.created,plan.grace].join(':');
+      const text = plan.policy ?
+        ['SpareRoomRolling1',cluster + owner,revision,plan.policy.keep,plan.policy.start,plan.policy.authorized,plan.grace].join(':') :
+        ['SpareRoomExpire1',cluster + owner,revision,plan.through,plan.preview_tip,plan.created,plan.grace].join(':');
       const proof = hex(await crypto.subtle.sign('Ed25519', keys.signing, new TextEncoder().encode(text)));
       return {...plan, revision, proof};
     }))

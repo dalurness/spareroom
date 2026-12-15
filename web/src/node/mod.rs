@@ -93,6 +93,7 @@ struct Network {
     signing: SigningKey,
     voters: Vec<usize>,
     prior: Vec<Vec<usize>>,
+    recovery: Option<[u8; 32]>,
     barrier: Option<(u64, [u8; 32])>,
     consensus: OnceLock<quorum::Control>,
 }
@@ -123,49 +124,69 @@ fn legacy(name: &str) -> io::Result<Member> {
 
 impl Network {
     fn open() -> io::Result<Nodes> {
+        Self::open_with(None)
+    }
+    fn open_with(group: Option<enroll::Group>) -> io::Result<Nodes> {
         let role = fs::read_to_string("/state/role")?;
-        let (cluster, members, extra, me, local, retired, revision, voters, prior, barrier) =
-            if role == "host" {
-                let enroll::Group {
-                    cluster,
-                    members,
-                    local,
-                    retired,
-                    revision,
-                    voters,
-                    prior,
-                    barrier,
-                } = enroll::roster()?;
-                let me = members[local].clone();
-                (
-                    cluster,
-                    members,
-                    vec![],
-                    me,
-                    Some(local),
-                    retired,
-                    revision,
-                    voters,
-                    prior,
-                    barrier,
-                )
-            } else {
-                (
-                    read("/state/public/cluster")?,
-                    LOCAL_WORKERS
-                        .into_iter()
-                        .map(legacy)
-                        .collect::<io::Result<Vec<_>>>()?,
-                    vec![legacy("source")?, legacy("recovery")?],
-                    legacy(&role)?,
-                    None,
-                    Default::default(),
-                    0,
-                    vec![],
-                    vec![],
-                    None,
-                )
+        let (
+            cluster,
+            members,
+            extra,
+            me,
+            local,
+            retired,
+            revision,
+            voters,
+            prior,
+            recovery,
+            barrier,
+        ) = if role == "host" {
+            let enroll::Group {
+                cluster,
+                members,
+                local,
+                retired,
+                revision,
+                voters,
+                prior,
+                recovery,
+                barrier,
+            } = match group {
+                Some(g) => g,
+                None => enroll::roster()?,
             };
+            let me = members[local].clone();
+            (
+                cluster,
+                members,
+                vec![],
+                me,
+                Some(local),
+                retired,
+                revision,
+                voters,
+                prior,
+                recovery,
+                barrier,
+            )
+        } else {
+            (
+                read("/state/public/cluster")?,
+                LOCAL_WORKERS
+                    .into_iter()
+                    .map(legacy)
+                    .collect::<io::Result<Vec<_>>>()?,
+                vec![legacy("source")?, legacy("recovery")?],
+                legacy(&role)?,
+                None,
+                Default::default(),
+                0,
+                vec![],
+                vec![],
+                None,
+                None,
+            )
+        };
         let signing = SigningKey::from_bytes(&read("/state/signing")?);
         if signing.verifying_key() != me.key()? {
             return Err(invalid());
@@ -199,6 +220,7 @@ impl Network {
             retry_after,
             voters,
             prior,
+            recovery,
             barrier,
             consensus: OnceLock::new(),
         });
@@ -262,6 +284,16 @@ impl Node {
     }
 }
 
+fn instance_lock() -> io::Result<fs::File> {
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open("/state/instance-v1.lock")?;
+    lock.try_lock()
+        .map_err(|_| io::Error::other("Stop the node before offline recovery"))?;
+    Ok(lock)
+}
 pub fn run() -> io::Result<ExitCode> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if !args.is_empty() {
@@ -273,9 +305,15 @@ pub fn run() -> io::Result<ExitCode> {
     if std::env::var_os("SR_WIZARD").is_some() && !Path::new("/state/roster.json").try_exists()? {
         return http::wizard();
     }
+    let _instance = if Path::new("/state/roster.json").try_exists()? {
+        Some(instance_lock()?)
+    } else {
+        None
+    };
     let nodes = Network::open()?;
     let net = &nodes[0].net;
     if net.local.is_some() {
+        enroll::check_start(net.prior.len())?;
         admin::load_preferences()?;
         quorum::start(net)?;
     }

@@ -6,11 +6,30 @@ use serde_json::{Value, json};
 use spareroom_protocol::receipt::Signature;
 use std::collections::{BTreeMap, BTreeSet};
 
+const ROLLING: &str = "/state/rolling-policy-v1";
 const PLAN: &str = "/state/expiration-plan-v1";
 const COMMIT: &str = "/state/expiration-committing-v1";
 pub static CAPTURE: Mutex<()> = Mutex::new(());
 static STATUS: Mutex<String> = Mutex::new(String::new());
 
+#[derive(Serialize, Deserialize, Clone)]
+struct Policy {
+    keep: u64,
+    start: u64,
+    authorized: u64,
+}
+impl Policy {
+    fn cutoff(&self, tip: u64, expired: u64) -> Option<u64> {
+        let through = tip.saturating_sub(self.keep);
+        (self.keep > 0 && tip >= self.start && through > expired).then_some(through)
+    }
+    fn permits(&self, through: u64, tip: u64, created: u64) -> bool {
+        self.keep > 0
+            && tip >= self.start
+            && created >= self.authorized
+            && through == tip.saturating_sub(self.keep)
+    }
+}
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Plan {
     pub through: u64,
@@ -19,6 +38,8 @@ pub struct Plan {
     pub created: u64,
     pub grace: u64,
     pub proof: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy: Option<Policy>,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Fence {
@@ -68,17 +89,37 @@ pub fn unused(node: &Node, through: u64) -> io::Result<BTreeMap<String, (u64, De
 }
 impl Plan {
     pub fn verify(&self, node: &Node, key: VerifyingKey) -> io::Result<()> {
-        limits(self.through, self.preview_tip, self.grace)?;
-        let message = format!(
-            "SpareRoomExpire1:{}{}:{}:{}:{}:{}:{}",
-            hex(&node.scope.cluster),
-            hex(&node.scope.account),
-            self.revision,
-            self.through,
-            self.preview_tip,
-            self.created,
-            self.grace
-        );
+        let message = if let Some(policy) = &self.policy {
+            if !policy.permits(self.through, self.preview_tip, self.created)
+                || !(60..=31_536_000).contains(&self.grace)
+                || (self.preview_tip > 0
+                    && node.page(self.preview_tip)?.index.created > self.created)
+            {
+                return Err(invalid());
+            }
+            format!(
+                "SpareRoomRolling1:{}{}:{}:{}:{}:{}:{}",
+                hex(&node.scope.cluster),
+                hex(&node.scope.account),
+                self.revision,
+                policy.keep,
+                policy.start,
+                policy.authorized,
+                self.grace
+            )
+        } else {
+            limits(self.through, self.preview_tip, self.grace)?;
+            format!(
+                "SpareRoomExpire1:{}{}:{}:{}:{}:{}:{}",
+                hex(&node.scope.cluster),
+                hex(&node.scope.account),
+                self.revision,
+                self.through,
+                self.preview_tip,
+                self.created,
+                self.grace
+            )
+        };
         key.verify_strict(
             message.as_bytes(),
             &Signature::from_bytes(&fixed(&self.proof)?),
@@ -99,7 +140,7 @@ fn decision(node: &Node, f: &Fence) -> io::Result<Decision> {
     )
 }
 pub fn scheduled() -> bool {
-    Path::new(PLAN).exists() || Path::new(COMMIT).exists()
+    Path::new(ROLLING).exists() || Path::new(PLAN).exists() || Path::new(COMMIT).exists()
 }
 pub fn detail(node: &Node) -> io::Result<Value> {
     let plan: Option<Plan> = if Path::new(PLAN).try_exists()? {
@@ -107,23 +148,48 @@ pub fn detail(node: &Node) -> io::Result<Value> {
     } else {
         None
     };
-    Ok(json!({"expired":expired(node),"count":node.visible_count(),
+    let rolling = if Path::new(ROLLING).try_exists()? {
+        let p: Plan = serde_json::from_slice(&fs::read(ROLLING)?)?;
+        Some(json!({"keep":p.policy.ok_or_else(invalid)?.keep,"grace":p.grace}))
+    } else {
+        None
+    };
+    Ok(
+        json!({"rolling":rolling,"expired":expired(node),"count":node.visible_count(),
         "scheduled":plan.map(|p|json!({"through":p.through,"due":p.created+p.grace})),
-        "committing":Path::new(COMMIT).exists(),"status":*STATUS.lock().map_err(|_|invalid())?}))
+        "committing":Path::new(COMMIT).exists(),"status":*STATUS.lock().map_err(|_|invalid())?}),
+    )
 }
 pub fn preview(node: &Node, v: &Value) -> io::Result<Value> {
     let tip = node.visible_count() as u64;
     let keep = v["keep"].as_u64().ok_or_else(invalid)?;
     let through = tip.saturating_sub(keep);
     let grace = v["grace"].as_u64().ok_or_else(invalid)?;
-    limits(through, tip, grace)?;
+    let created = now()?;
+    let policy = if v["recurring"] == true {
+        if keep == 0 || !(60..=31_536_000).contains(&grace) {
+            return Err(invalid());
+        }
+        Some(Policy {
+            keep,
+            start: tip,
+            authorized: created,
+        })
+    } else {
+        limits(through, tip, grace)?;
+        None
+    };
     let previous = expired(node);
-    if through <= previous || scheduled() {
+    if (through <= previous && policy.is_none()) || scheduled() {
         return Err(io::Error::other(
             "No new snapshots to expire or a plan is already scheduled.",
         ));
     }
-    let dead = unused(node, through)?;
+    let dead = if through > previous {
+        unused(node, through)?
+    } else {
+        BTreeMap::new()
+    };
     let mut seen = BTreeSet::new();
     let mut bytes = 0u64;
     for seq in previous + 1..=through {
@@ -134,7 +200,7 @@ pub fn preview(node: &Node, v: &Value) -> io::Result<Value> {
         }
     }
     Ok(
-        json!({"through":through,"preview_tip":tip,"grace":grace,"created":now()?,"bytes":bytes,"first":previous+1,"objects":seen.len()}),
+        json!({"through":through,"preview_tip":tip,"grace":grace,"created":created,"policy":policy,"bytes":bytes,"first":previous+1,"objects":seen.len()}),
     )
 }
 pub fn schedule(
@@ -149,13 +215,21 @@ pub fn schedule(
         || p.created > time
         || time - p.created > 30
         || p.preview_tip != node.visible_count() as u64
-        || p.through <= expired(node)
+        || p.policy
+            .as_ref()
+            .is_some_and(|r| r.start != p.preview_tip || r.authorized != p.created)
+        || (p.through <= expired(node) && p.policy.is_none())
         || scheduled()
         || v["confirm"] != node.source.name
     {
         return Err(io::Error::other("Preview again and confirm your username."));
     }
-    install(Path::new(PLAN), &serde_json::to_vec(&p)?)?;
+    if p.policy.is_some() {
+        install(Path::new(ROLLING), &serde_json::to_vec(&p)?)?;
+    }
+    if p.through > expired(node) {
+        install(Path::new(PLAN), &serde_json::to_vec(&p)?)?;
+    }
     STATUS.lock().map_err(|_| invalid())?.clear();
     Ok(())
 }
@@ -172,6 +246,7 @@ pub fn cancel() -> io::Result<()> {
             "The commit has started and cannot be cancelled.",
         ));
     }
+    remove(ROLLING)?;
     remove(PLAN)?;
     STATUS.lock().map_err(|_| invalid())?.clear();
     Ok(())
@@ -206,6 +281,15 @@ fn head(node: &Node, seq: u64) -> io::Result<String> {
 }
 pub fn expired(node: &Node) -> u64 {
     node.expired.load(std::sync::atomic::Ordering::Acquire)
+}
+pub(super) fn certified_history(node: &Node) -> io::Result<Option<Decision>> {
+    let seq = expired(node);
+    if seq == 0 {
+        return Ok(None);
+    }
+    let cert: Certificate =
+        serde_json::from_slice(&fs::read(node.dir.join(format!("expire-{seq:020}.cert")))?)?;
+    Ok(Some(cert.decision))
 }
 pub fn restore(node: &Node) -> io::Result<u64> {
     if node.net.local.is_none() {
@@ -265,10 +349,34 @@ fn commit(node: &Node) -> io::Result<()> {
     let _capture = CAPTURE
         .try_lock()
         .map_err(|_| io::Error::other("Waiting for backup"))?;
+    if !blocked() && !Path::new(PLAN).try_exists()? {
+        if !Path::new(ROLLING).try_exists()? {
+            return Ok(());
+        }
+        let mut p: Plan = serde_json::from_slice(&fs::read(ROLLING)?)?;
+        let tip = node.visible_count() as u64;
+        let Some(through) = p
+            .policy
+            .as_ref()
+            .ok_or_else(invalid)?
+            .cutoff(tip, expired(node))
+        else {
+            return Ok(());
+        };
+        p.preview_tip = tip;
+        p.through = through;
+        p.created = now()?;
+        install(Path::new(PLAN), &serde_json::to_vec(&p)?)?;
+    }
     let fence: Fence = if blocked() {
         serde_json::from_slice(&fs::read(COMMIT)?)?
     } else {
         let plan: Plan = serde_json::from_slice(&fs::read(PLAN)?)?;
+        // A crash between removing the policy and cancelling its last
+        // uncommitted batch must leave the owner's cancellation in effect.
+        if plan.policy.is_some() && !Path::new(ROLLING).try_exists()? {
+            return remove(PLAN);
+        }
         if !plan.ready()? {
             return Ok(());
         }
@@ -322,6 +430,25 @@ pub fn process(node: &Node) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recurring_cutoff_respects_previous_expiration_and_new_grace() {
+        let policy = Policy {
+            keep: 3,
+            start: 4,
+            authorized: 100,
+        };
+        assert_eq!(policy.cutoff(5, 2), None);
+        assert_eq!(policy.cutoff(6, 2), Some(3));
+        assert!(!policy.permits(4, 6, 120));
+        assert!(!policy.permits(3, 6, 99));
+        assert!(policy.permits(3, 6, 120));
+        let legacy =
+            r#"{"through":1,"preview_tip":2,"revision":1,"created":1,"grace":60,"proof":""}"#;
+        assert_eq!(
+            serde_json::to_string(&serde_json::from_str::<Plan>(legacy).unwrap()).unwrap(),
+            legacy
+        );
+    }
     #[test]
     fn retirement_keeps_shared_and_newer_objects() {
         let old = vec!["a", "b", "c", "a"];

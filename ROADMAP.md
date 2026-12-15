@@ -2,7 +2,7 @@
 
 [Design and acceptance criteria](DESIGN.md) · Status: multi-host deployment with signed changes and three voters with one-at-a-time replacement
 
-Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placement.rs) and [receiver checks](src/tests.rs). The simulator assumes verified writes and uses synthetic byte counts. It prefers diverse owners and uses capacity-weighted rendezvous ranking with a synthetic cluster ID and stable quota and disk limits. The live service has opt-in quota migration and owner-approved prefix expiration. See [group operations](docs/operations.md). General receipt reconciliation, rolling retention and smoothing of healthy replicas remain open.
+Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placement.rs) and [receiver checks](src/tests.rs). The simulator assumes verified writes and uses synthetic byte counts. It prefers diverse owners and uses capacity-weighted rendezvous ranking with a synthetic cluster ID and stable quota and disk limits. The live service has opt-in quota migration and owner-approved prefix expiration. See [group operations](docs/operations.md). General receipt reconciliation and smoothing of healthy replicas remain open.
 
 ## Local pilot evidence
 
@@ -24,7 +24,8 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Drain published replicas on a zero-quota non-voter to two distinct eligible voters. Recheck signed replacements, commit generation-specific releases and prevent replay across worker restart. Retire the drained host, verify prior history and publish a new snapshot containing changed bytes.
 - [x] [Enroll four hosts in a browser](tests/dashboard.mjs), choose a non-default set of initial voters, check signed copies, deny administration on both recovery paths, change quota and schedule, drain a non-voter and distribute a signed TLS change with persistent settings.
 - [x] Replace one offline voter through the founder and both continuing voters. Publish with the promoted machine and one continuing voter while the other is offline.
-- [ ] Recover from permanent loss of a voter majority or founder, migrate compromised wrapping keys, pair multiple devices under one owner and automatically catch up offline hosts after membership changes.
+- [x] Restore publication after permanent loss of two voters with an offline signed checkpoint, restore old files and publish new ones. The [Docker drills](tests/dashboard.mjs) cover existing and fresh replacements.
+- [ ] Recover from loss of the founder, migrate compromised wrapping keys, pair multiple devices under one owner and automatically catch up offline hosts after membership changes.
 - [x] Back up three independent accounts. Deny a known object ID from another account. Keep the read-only listener separate from setup, private cookies and local backup controls.
 - [x] Stop two voters including the original source, recover a file through a surviving gateway and block a new publication despite two eligible storage zones. Restart the voters, elect a leader and complete the pending snapshot.
 - [x] Delete the disposable source files, private state and worker volume. Take another voter offline, restore a small file and a multi-chunk file byte for byte in a fresh browser and verify two surviving copies of every chunk.
@@ -77,14 +78,16 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] [Reject damaged ciphertext and repair from a verified peer](https://github.com/dalurness/spareroom/actions/runs/49341921874) without owner keys. Preserve the corrupt inode outside the reachable object namespace.
 - [ ] Add bounded periodic scrubbing and full reconciliation, including detection beyond reads and existing repair scans.
 - [x] Enable quota-driven migration on a non-voter and verify a release after reducing its quota to a positive limit. Show the retry state and moved count in Storage.
-- [ ] Change physical zones, balance healthy copies across spare capacity and provide configurable bandwidth limits.
+- [x] Configure per-host upload and download limits and time real replicated writes and restores.
+- [ ] Change physical zones and balance healthy copies across spare capacity.
 - [ ] Gate releases on committed placement decisions. Exercise partitions, lost voting majority, stale releases, interrupted writes and returning peers.
 
 ## 4. Operate the cluster
 
 - [ ] Show logical coverage, replica locations, hosted bytes, reservations, progress and simulated zone loss.
 - [x] Preview a one-time snapshot expiration, reject a wrong passphrase, cancel during grace, commit a new plan, reclaim exclusive ciphertext and restore a shared chunk through another gateway.
-- [ ] Add recurring retention policies and multi-device management.
+- [x] Persist an owner-signed recurring retention policy and exercise two expiration batches across restart, then disable it.
+- [ ] Add multi-device management.
 - [ ] Validate dashboard totals against fixtures and test large transfers under memory and disk pressure.
 
 ## 5. Prove disaster recovery

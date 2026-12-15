@@ -140,6 +140,16 @@ impl Decision {
         }
         Ok(())
     }
+    pub fn signed(&self, net: &Network) -> io::Result<String> {
+        if Some(self.issuer()?) != net.local {
+            return Err(invalid());
+        }
+        let signature = hex(&net.signing.sign(&self.message(false)?).to_bytes());
+        Ok(serde_json::to_string(&Proposal {
+            value: self.clone(),
+            signature,
+        })?)
+    }
     pub fn certify(&self, node: &Node) -> io::Result<BTreeMap<usize, String>> {
         self.certify_with(node, None)
     }
@@ -152,11 +162,7 @@ impl Decision {
         if self.issuer()? != node.namespace || !node.home() {
             return Err(invalid());
         }
-        let signature = hex(&net.signing.sign(&self.message(false)?).to_bytes());
-        let bytes = serde_json::to_vec(&Proposal {
-            value: self.clone(),
-            signature,
-        })?;
+        let bytes = self.signed(net)?.into_bytes();
         let mut votes = BTreeMap::new();
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15) {
@@ -178,7 +184,7 @@ impl Decision {
         Err(io::Error::other("snapshot pending a voting majority"))
     }
 }
-fn proposal(net: &Network, bytes: &[u8]) -> io::Result<Decision> {
+pub(super) fn proposal(net: &Network, bytes: &[u8]) -> io::Result<Decision> {
     let p: Proposal = serde_json::from_slice(bytes)?;
     if p.value.cluster != net.cluster || p.value.sequence == 0 {
         return Err(invalid());
@@ -257,7 +263,9 @@ impl Control {
             key = rotation::verify(&serde_json::from_str(data)?, key)?.0;
         }
         plan.verify(node, key.public)?;
-        if key.revision != plan.revision
+        if plan.through == 0
+            || plan.through >= plan.preview_tip
+            || key.revision != plan.revision
             || !plan.ready()?
             || plan.through != value.sequence
             || plan.preview_tip > fence.tip
@@ -348,8 +356,12 @@ impl Control {
     }
 }
 
-pub fn initialize(cluster: [u8; 16]) -> io::Result<()> {
-    let db = Connection::open(DB).map_err(io::Error::other)?;
+fn database(pin: Option<[u8; 32]>) -> String {
+    pin.map(|id| format!("/state/consensus-{}.sqlite", hex(&id)))
+        .unwrap_or_else(|| DB.into())
+}
+pub fn initialize(cluster: [u8; 16], pin: Option<[u8; 32]>) -> io::Result<()> {
+    let db = Connection::open(database(pin)).map_err(io::Error::other)?;
     db.execute_batch("PRAGMA synchronous=EXTRA;
         CREATE TABLE IF NOT EXISTS raft_state (id INTEGER PRIMARY KEY CHECK(id=1),cluster BLOB NOT NULL, hard BLOB NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS raft_log (idx INTEGER PRIMARY KEY, entry BLOB NOT NULL) STRICT;
@@ -408,15 +420,15 @@ fn activate_epoch(
     }
     tx.commit().map_err(io::Error::other)
 }
-fn restore(net: &Network) -> io::Result<(Connection, MemStorage)> {
-    let mut db = Connection::open_with_flags(DB, OpenFlags::SQLITE_OPEN_READ_WRITE)
+fn read_log(net: &Network) -> io::Result<(Connection, HardState, Vec<Entry>)> {
+    let db = Connection::open_with_flags(database(net.recovery), OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(io::Error::other)?;
     db.execute_batch(
         "PRAGMA synchronous=EXTRA; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;",
     )
     .map_err(io::Error::other)?;
     let hard:Vec<u8>=db.query_row("SELECT hard FROM raft_state WHERE id=1 AND cluster=?1 AND (SELECT user_version FROM pragma_user_version)=1",[net.cluster],|r|r.get(0)).map_err(io::Error::other)?;
-    let mut hs = HardState::parse_from_bytes(&hard).map_err(io::Error::other)?;
+    let hs = HardState::parse_from_bytes(&hard).map_err(io::Error::other)?;
     let mut log = vec![];
     {
         let mut stmt = db
@@ -436,6 +448,10 @@ fn restore(net: &Network) -> io::Result<(Connection, MemStorage)> {
     if hs.commit > log.len() as u64 {
         return Err(invalid());
     }
+    Ok((db, hs, log))
+}
+fn restore(net: &Network) -> io::Result<(Connection, MemStorage)> {
+    let (mut db, mut hs, mut log) = read_log(net)?;
     let barrier = if let Some((seq, hash)) = net.barrier
         && net.local != net.voters.last().copied()
     {
@@ -484,6 +500,88 @@ fn persist(db: &mut Connection, entries: &[Entry], hard: Option<&HardState>) -> 
         .map_err(io::Error::other)?;
     }
     tx.commit().map_err(io::Error::other)
+}
+// Export only the durable committed application prefix. Empty Raft
+// leadership entries, old terms, votes and any uncommitted tail stay local.
+pub(super) fn checkpoint(net: &Network) -> io::Result<Vec<String>> {
+    let (_db, hs, entries) = read_log(net)?;
+    entries
+        .into_iter()
+        .take(hs.commit as usize)
+        .filter(|e| !e.data.is_empty())
+        .map(|e| String::from_utf8(e.data.to_vec()).map_err(io::Error::other))
+        .collect()
+}
+pub(super) fn review(nodes: &Nodes, records: &[String], previous: [u8; 32]) -> io::Result<()> {
+    let net = &nodes[0].net;
+    let mut log = Log::new();
+    for bytes in records {
+        if bytes.len() > 65536 {
+            return Err(invalid());
+        }
+        apply(&mut log, proposal(net, bytes.as_bytes())?);
+    }
+    if log.contains_key(&(32, net.revision + 1))
+        || (net.revision > 0 && log.get(&(32, net.revision)).map(Decision::hash) != Some(previous))
+    {
+        return Err(io::Error::other("roster differs from committed log"));
+    }
+    let check = |d: Decision| -> io::Result<()> {
+        if log.get(&(d.source, d.sequence)) != Some(&d) {
+            return Err(io::Error::other(
+                "checkpoint conflicts with certified local history",
+            ));
+        }
+        Ok(())
+    };
+    for node in nodes.iter() {
+        for seq in 1..=node.count() as u64 {
+            let page = node.page(seq)?;
+            check(Decision::new(
+                node,
+                &page,
+                page.verified.ok_or_else(invalid)?,
+            )?)?;
+        }
+        for change in rotation::certified_history(node)? {
+            check(change)?;
+        }
+        if let Some(expiration) = retention::certified_history(node)? {
+            check(expiration)?;
+        }
+    }
+    Ok(())
+}
+// A new transport identity has its own database. An interrupted install
+// may repeat the exact seed before the atomic roster switch.
+pub(super) fn seed(net: &Network, pin: [u8; 32], records: &[String]) -> io::Result<()> {
+    initialize(net.cluster, Some(pin))?;
+    let mut db = Connection::open(database(Some(pin))).map_err(io::Error::other)?;
+    db.execute_batch("PRAGMA synchronous=EXTRA")
+        .map_err(io::Error::other)?;
+    let entries = records
+        .iter()
+        .enumerate()
+        .map(|(i, bytes)| Entry {
+            index: i as u64 + 1,
+            term: 1,
+            data: bytes.as_bytes().to_vec().into(),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let hs = HardState {
+        term: 2,
+        commit: entries.len() as u64,
+        ..Default::default()
+    };
+    persist(&mut db, &entries, Some(&hs))?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS raft_epoch_v1 (id INTEGER PRIMARY KEY CHECK(id=1),generation INTEGER NOT NULL) STRICT;").map_err(io::Error::other)?;
+    db.execute(
+        "INSERT OR REPLACE INTO raft_epoch_v1 VALUES(1,?1)",
+        [net.prior.len() as i64 + 1],
+    )
+    .map_err(io::Error::other)?;
+    fs::File::open("/state")?.sync_all()
 }
 pub fn start(net: &Arc<Network>) -> io::Result<()> {
     let local = net.local.ok_or_else(invalid)?;

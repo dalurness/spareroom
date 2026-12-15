@@ -98,8 +98,15 @@ pub(super) fn apply_package(next: Package) -> io::Result<u64> {
     let current: Package = load(ACTIVE)?;
     let root = load(ROOT)?;
     let me = load(ME)?;
-    let revision = current.local(&root, &me)?.revision;
-    let updated = next.local(&root, &me)?.revision;
+    let before = current.local(&root, &me)?;
+    check_start(before.prior.len())?;
+    let after = next.local(&root, &me)?;
+    require(
+        before.recovery == after.recovery,
+        "install the recovery checkpoint offline",
+    )?;
+    let revision = before.revision;
+    let updated = after.revision;
     require(
         updated >= revision && fingerprint(&next.genesis)? == fingerprint(&current.genesis)?,
         "roster rollback",

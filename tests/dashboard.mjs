@@ -1,6 +1,6 @@
 // Exercise the shipped UI and storage with disposable local volumes and distinct signing keys.
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
+import {execFileSync,spawnSync} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
@@ -9,12 +9,15 @@ import {chromium} from 'playwright-core';
 
 const prefix = 'srdash' + randomBytes(5).toString('hex');
 const hosts = ['alice','bob','carol','dan','eve'];
-const initial = 4;
+const disaster = process.argv.includes('--majority-loss');
+const fresh = process.argv.includes('--fresh-voter');
+const initial = disaster && !fresh ? 5 : 4;
 const projects = [];
 const secret = () => randomBytes(32).toString('hex');
 const codes = hosts.map(secret);
 const passwords = hosts.map(secret);
-const origin = (i, recovery = false) => 'http://localhost:' + ((recovery ? 18900 : 18700) + i);
+const port = fresh ? 20700 : disaster ? 19700 : 18700;
+const origin = (i, recovery = false) => 'http://localhost:' + ((recovery ? port+200 : port) + i);
 const address = i => prefix + i + '-node-1';
 const source = i => resolve('target', prefix, hosts[i]);
 const docker = (args, env = {}) => execFileSync('docker', args, {
@@ -23,8 +26,8 @@ const docker = (args, env = {}) => execFileSync('docker', args, {
 function compose(i, ...args) {
   docker(['compose','-p',prefix+i,'-f','compose.host.yaml','-f','compose.volume.yaml','-f','compose.recovery.yaml',...args], {
     SPAREROOM_SOURCE:source(i), SPAREROOM_BIND:'127.0.0.1', SPAREROOM_IMAGE:'spareroom:host',
-    SPAREROOM_RECOVERY_PORT:String(18900+i), SPAREROOM_RECOVERY_ORIGIN:origin(i,true),
-    SPAREROOM_PORT:String(18700+i), SPAREROOM_PEER_PORT:String(18800+i), SPAREROOM_INTERVAL:'0',
+    SPAREROOM_RECOVERY_PORT:String(port+200+i), SPAREROOM_RECOVERY_ORIGIN:origin(i,true),
+    SPAREROOM_PORT:String(port+i), SPAREROOM_PEER_PORT:String(port+100+i), SPAREROOM_INTERVAL:'0',
     SPAREROOM_SETUP_CODE:codes[i], SPAREROOM_QUOTA_BYTES:'10737418240',
   });
 }
@@ -137,7 +140,114 @@ try {
   await Promise.all(pages.map(p => submit(p, 'activate')));
   await Promise.all(pages.map(p => p.waitForSelector('#gate')));
   await wait(5500);
+  if (disaster) compose(3,'stop','-t','1','node');
   const alice = await login(0,0,true);
+  if (disaster) {
+    if (fresh) {
+      await open(4);
+      compose(4,'stop','-t','1','node');
+    }
+    await majorityLoss(alice,roster,pin);
+  } else await operations(alice,roster,pin);
+} catch (e) {
+  for (const i of projects) {
+    try { console.error(execFileSync('docker',['logs','--tail','6',address(i)],{encoding:'utf8'})); } catch {}
+  }
+  for (const p of browser.contexts().flatMap(c=>c.pages())) {
+    console.error(p.url(), await p.locator('#message,#job,#notice,#drain-result').allTextContents().catch(()=>[]));
+  }
+  throw e;
+} finally {
+  await browser.close();
+  for (const i of projects) compose(i,'down','--volumes','--timeout','1');
+}
+
+async function majorityLoss(alice,roster,cluster) {
+  const offline=(i,args,input='',error=null)=>{
+    const result=spawnSync('docker',['run','--rm','-i','--network','none','--entrypoint','sh',
+      '--mount','type=volume,source='+prefix+i+'_state,target=/state','spareroom:host','/app/host.sh',...args],
+      {input,encoding:'utf8',timeout:40000});
+    if(error){
+      assert.notEqual(result.status,0);
+      assert.match(result.stderr,error);
+    }else assert.equal(result.status,0,result.stderr);
+    return result;
+  };
+  const api=(p,op)=>p.evaluate(async op=>{
+    const r=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op})});
+    if(!r.ok)throw Error('Status '+r.status);
+    return r.json();
+  },op);
+  const first=await api(alice,'status');
+  assert.ok(first.pages.length);
+  offline(0,['recover-export','bob','eve'],'',/Stop the node/);
+  // Dan has been offline throughout publication. Every pair of copies has
+  // at least one survivor when Carol also disappears.
+  for(const i of [2,1,4,0]) compose(i,'stop','-t','1','node');
+  if(fresh) offline(4,['recover-join',secret()],roster,/cluster fingerprint/);
+  const candidate=fresh ? offline(4,['recover-join',cluster],roster).stdout : '';
+  const draft=offline(0,['recover-export','bob','eve',...(fresh?['--join']:[])],candidate);
+  if(fresh) assert.ok(draft.stderr.includes(JSON.parse(candidate).data.member.name));
+  const id=draft.stderr.match(/Recovery fingerprint ([0-9a-f]{64})/)[1];
+  const ack='OLD-VOTERS-FENCED';
+  const sign=['recover-sign',id,ack];
+  const install=['recover-install',id,ack];
+  offline(0,['recover-sign',secret(),ack],draft.stdout,/confirm the fingerprint/);
+  offline(1,['recover-inspect'],draft.stdout);
+  const changed=JSON.parse(draft.stdout);
+  assert.ok(changed.records.pop());
+  offline(0,sign,JSON.stringify(changed),/changed recovery log/);
+  let bundle=offline(0,sign,draft.stdout).stdout;
+  offline(0,install,bundle,/missing survivor approvals/);
+  for(const i of [1,4]) bundle=offline(i,sign,bundle).stdout;
+  const invalid=JSON.parse(bundle);
+  invalid.approvals[1]=invalid.approvals[0];
+  offline(1,install,JSON.stringify(invalid),/invalid cluster data/);
+  for(const i of [0,1,4]) offline(i,install,bundle);
+  assert.match(offline(1,install,bundle).stderr,/Already installed/);
+  console.log('Recovered a committed prefix with two voters lost. Rejected live export, tampering, wrong pin and incomplete approvals.');
+  for(const i of [1,4,0]) compose(i,'start','node');
+  await wait(8000);
+  const owner=await login(0,0);
+  const state=await api(owner,'status');
+  assert.deepEqual(state.peers.filter(p=>p.voter).map(p=>p.name),['alice','bob','eve']);
+  assert.deepEqual(state.peers.filter(p=>p.retired).map(p=>p.name),['carol','dan']);
+  assert.equal(state.pages[0].head,first.pages[0].head);
+  const remote=await login(1,0,false,true);
+  await remote.locator('#versions').selectOption('1');
+  const restore=remote.waitForEvent('download');
+  await remote.locator('.file').filter({hasText:'dashboard.txt'}).getByRole('button').click();
+  assert.equal(readFileSync(await (await restore).path(),'utf8'),'Synthetic browser setup alice');
+  await owner.click('#manage');
+  await owner.click('[data-tab=storage]');
+  await submit(owner,'save',{upload:'64'},true);
+  await submit(owner,'save',{upload:'256',download:'256'});
+  const before=await api(owner,'status');
+  const bytes=randomBytes(1024*1024);
+  writeFileSync(source(0)+'/paced.bin',bytes);
+  const start=Date.now();
+  await api(owner,'backup');
+  for(let i=0;i<60;i++){
+    await wait(600);
+    const next=await api(owner,'status');
+    if(next.job==='Complete' && next.pages.length>before.pages.length) break;
+    assert.ok(i<59,'post-recovery publication: '+next.job);
+  }
+  const upload=Date.now()-start;
+  assert.ok(upload>=7800,'two 1 MiB uploads at 256 KiB/s');
+  const reader=await login(0,0);
+  const file=reader.locator('.file').filter({hasText:'paced.bin'}).getByRole('button');
+  await file.waitFor();
+  const download=reader.waitForEvent('download');
+  const then=Date.now();
+  await file.click();
+  assert.deepEqual(readFileSync(await (await download).path()),bytes);
+  const elapsed=Date.now()-then;
+  assert.ok(elapsed>=3900,'one 1 MiB download at 256 KiB/s');
+  console.log('Verified pre-loss restore and post-recovery publication, timed upload and download (ms)',upload,elapsed);
+}
+
+async function operations(alice,roster,pin) {
   await alice.click('#manage');
   await alice.locator('.badge').filter({hasText:'3 of 3'}).waitFor();
   assert.match(await alice.locator('.host-row').nth(1).innerText(), /Member/);
@@ -155,7 +265,7 @@ try {
   const bob = await login(1,1,true);
   await bob.click('#manage');
   await bob.click('[data-tab=storage]');
-  await submit(bob, 'save', {quota:'0', interval:'3600'});
+  await submit(bob, 'save', {quota:'0', interval:'3600',upload:'128',download:'256'});
   await submit(bob, 'preview');
   assert.match(await drainResult(bob), /published allocations/);
   await submit(bob, 'drain', {confirm:'dan'}, true);
@@ -179,7 +289,10 @@ try {
   await updated.click('[data-tab=storage]');
   assert.equal(await updated.inputValue('[name=quota]'),'0');
   assert.equal(await updated.inputValue('[name=interval]'),'3600');
+  assert.equal(await updated.inputValue('[name=upload]'),'128');
+  assert.equal(await updated.inputValue('[name=download]'),'256');
   await submit(updated,'defaults');
+  assert.equal(await updated.inputValue('[name=upload]'),'0');
   assert.equal(await updated.inputValue('[name=quota]'),'10737418240');
   console.log('Live invitation and revocation, drain, signed TLS move, distribution, reload and persisted preferences passed.');
   const active = await login(0,0);
@@ -275,6 +388,7 @@ try {
   await submit(promoted,'expire',{confirm:'eve',password:secret()},true);
   await schedule();
   await submit(promoted,'cancel');
+  await promoted.check('#do-retention [name=recurring]');
   await plan();
   await schedule();
   assert.equal((await status(promoted)).expired,0);
@@ -319,15 +433,11 @@ try {
   const again=await call(restarted,{op:'index',seq:finalState.pages.length});
   assert.ok(!again.dependencies.some(d=>d.id===unique[0]));
   console.log('Voter restart preserved expiration and reintroduced content used a new allocation.');
-} catch (e) {
-  for (const i of projects) {
-    try { console.error(execFileSync('docker',['logs','--tail','6',address(i)],{encoding:'utf8'})); } catch {}
-  }
-  for (const p of browser.contexts().flatMap(c=>c.pages())) {
-    console.error(p.url(), await p.locator('#message,#job,#notice,#drain-result').allTextContents().catch(()=>[]));
-  }
-  throw e;
-} finally {
-  await browser.close();
-  for (const i of projects) compose(i,'down','--volumes','--timeout','1');
+  assert.equal((await info(restarted)).retention.rolling.keep,1);
+  await until(async () => (await status(restarted)).expired===finalState.pages.length-1,'second automatic expiration',105000);
+  await restarted.click('#manage');
+  await restarted.click('[data-tab=storage]');
+  await submit(restarted,'cancel');
+  assert.equal((await info(restarted)).retention.rolling,null);
+  console.log('Recurring policy expired a second batch after restart and was disabled.');
 }
