@@ -150,7 +150,7 @@ function retention() {
           '<label class="choice"><input name="recurring" type="checkbox">Repeat automatically as new backups arrive</label>', '') +
         '<div id="expiration-preview"></div>'));
 }
-function contribution(worker) {
+function contribution(worker, reserved) {
   const title = 'Local contribution';
   if (!worker) return card(title, note('Storage measurements unavailable. Refresh or check this host’s logs.'));
   const {occupied, temporary, quota, free} = worker;
@@ -160,13 +160,15 @@ function contribution(worker) {
     measure('used', 'Charged to quota', occupied + temporary) +
     measure('stored', 'Stored files and directories', occupied) +
     measure('staging', 'Temporary writes', temporary) +
+    (Number.isSafeInteger(reserved) ? measure('reserved', 'Reserved for active writes', reserved) :
+      '<dt>Reserved for active writes</dt><dd>Unavailable</dd>') +
     measure('quota', 'Storage quota', quota) +
     measure('free', 'Filesystem space available', free) + '</dl>' +
-    note('Quota charges include filesystem blocks and retained evidence, not the size of your backed-up files. Filesystem space can be shared with other apps. New writes may be refused even when there is space left.'));
+    note('Quota charges include filesystem blocks and retained evidence, not the size of your backed-up files. Filesystem space can be shared with other apps. Reservations can overlap temporary writes. Don’t add them to the disk charge. New writes may be refused even when there is space left.'));
 }
 function storage() {
   const {me, interval, maximum, quota, custom, local, voters, drain} = state;
-  return '<div class="columns"><div class="stack">' + contribution(state.workers[local]) + card('Storage and backups',
+  return '<div class="columns"><div class="stack">' + contribution(state.workers[local], state.localReserved) + card('Storage and backups',
     note('This host can offer up to ' + bytes(maximum) + ' under its Docker configuration. A lower quota limits new writes. Existing data stays in place.') +
     form('save', 'Save settings', field('quota', 'Storage quota in bytes', 'type="number" min="0" max="' + maximum + '" value="' + quota + '"') +
       field('interval', 'Backup interval in seconds', 'type="number" min="0" max="31536000" value="' + interval + '"') +

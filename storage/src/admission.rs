@@ -61,6 +61,13 @@ impl Admission {
         Ok(self)
     }
 
+    /// Point-in-time total of live permits, including allocation overhead.
+    /// Reporting must not wait behind the filesystem scan in reserve().
+    /// None means unavailable, not zero.
+    pub fn reserved_bytes(&self) -> Option<u64> {
+        self.state.try_lock().ok().map(|state| state.reserved)
+    }
+
     /// Existing streams retain their reservations. New admissions observe
     /// the changed limit immediately, even if existing usage exceeds it.
     pub fn set_quota(&self, quota: u64) -> Result<(), AdmissionError> {
@@ -132,6 +139,22 @@ mod tests {
             free: 900,
             capacity: 1000,
         })
+    }
+
+    #[test]
+    fn reservation_report_does_not_wait_on_an_admission_scan() {
+        let gate = Admission::new(100);
+        let permit = gate
+            .reserve([1; 16], 60, || {
+                assert_eq!(gate.reserved_bytes(), None);
+                sample()
+            })
+            .unwrap();
+        assert_eq!(gate.reserved_bytes(), Some(60));
+        gate.set_quota(0).unwrap();
+        assert_eq!(gate.reserved_bytes(), Some(60));
+        drop(permit);
+        assert_eq!(gate.reserved_bytes(), Some(0));
     }
 
     #[test]

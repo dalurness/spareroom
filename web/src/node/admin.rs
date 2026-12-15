@@ -194,6 +194,7 @@ fn detail(node: Option<&Node>) -> io::Result<Value> {
             .map_err(|_| invalid())?;
         let workers: Vec<_> = node.workers().map(|i| node.status(i).ok()).collect();
         info["workers"] = json!(workers);
+        info["localReserved"] = json!(peer::reserved_storage());
         info["local"] = json!(net.local);
         info["loaded"] = json!(net.revision);
         info["retention"] = retention::detail(node)?;

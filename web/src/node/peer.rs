@@ -754,6 +754,10 @@ impl Worker {
 }
 
 static ACTIVE_WORKER: OnceLock<Arc<Worker>> = OnceLock::new();
+pub(super) fn reserved_storage() -> Option<u64> {
+    ACTIVE_WORKER.get()?.gate.reserved_bytes()
+}
+
 pub fn set_quota(value: u64) -> io::Result<()> {
     let worker = ACTIVE_WORKER.get().ok_or_else(invalid)?;
     worker.gate.set_quota(value).map_err(|_| invalid())?;

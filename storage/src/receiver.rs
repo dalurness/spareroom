@@ -558,6 +558,41 @@ mod tests {
     }
 
     #[test]
+    fn receiver_reports_overhead_while_writing_and_clears_on_abort() -> Result<(), ReceiveError> {
+        struct Interrupt<'a>(&'a Admission, u64);
+
+        impl io::Read for Interrupt<'_> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                assert_eq!(self.0.reserved_bytes(), Some(self.1));
+                Err(io::Error::other("disposable transfer interrupted"))
+            }
+        }
+
+        let rig = Rig::new()?;
+        let receiver = rig.reopen()?;
+        let overhead = 32;
+        let total = rig.claim.bytes + overhead;
+        let gate = Admission::new(total);
+        let sample = || {
+            Ok(Usage {
+                occupied: 0,
+                temporary: 0,
+                free: 1000,
+                capacity: 1000,
+            })
+        };
+        assert_eq!(gate.reserved_bytes(), Some(0));
+        assert!(matches!(
+            receiver.receive_admitted(rig.claim, Interrupt(&gate, total), &gate, overhead, sample),
+            Err(ReceiveError::Io(e)) if e.to_string() == "disposable transfer interrupted"
+        ));
+        assert_eq!(gate.reserved_bytes(), Some(0));
+        receiver.receive_admitted(rig.claim, DATA, &gate, overhead, sample)?;
+        assert_eq!(gate.reserved_bytes(), Some(0));
+        Ok(())
+    }
+
+    #[test]
     fn replays_the_same_verified_receipt_after_lost_acknowledgment() -> Result<(), ReceiveError> {
         let rig = Rig::new()?;
         let receiver = rig.reopen()?;

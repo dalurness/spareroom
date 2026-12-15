@@ -272,6 +272,7 @@ async function checkStorage(page, host, quota) {
   assert.equal(await amount('staging'), staging);
   assert.equal(await amount('used'), occupied + staging);
   assert.equal(await amount('quota'), quota);
+  assert.equal(await amount('reserved'), 0, 'finished transfers have no active reservation');
   const free = await amount('free');
   assert.ok(free > 0 && free <= unit * blocks, 'expected available filesystem space, not quota');
 }
