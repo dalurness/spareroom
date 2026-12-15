@@ -494,6 +494,11 @@ try {
       'x-forwarded-proto':'https'}});
   assert.equal(invalidOrigin.status,403);
   assert.equal(invalidOrigin.headers['set-cookie'],undefined);
+  const oversized=await httpsRecovery.probe({path:'/api',method:'POST',
+    data:{op:'consent',padding:'x'.repeat(40000)}});
+  assert.equal(oversized.status,413);
+  assert.equal(oversized.headers['cache-control'],'no-store');
+  assert.equal(oversized.headers['set-cookie'],undefined);
   const fresh=await login(3,0,false,true);
   const cookies=await fresh.context().cookies(httpsRecovery.origin);
   assert.equal(cookies.length,1);

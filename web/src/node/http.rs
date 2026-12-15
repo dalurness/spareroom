@@ -292,6 +292,26 @@ fn single(h: &HeaderMap, name: header::HeaderName, expected: &str) -> bool {
         .is_some_and(|v| v.as_bytes() == expected.as_bytes())
         && values.next().is_none()
 }
+// Body collection is distinct from the blocking dispatch pool. A request
+// with valid headers still has to deliver its small JSON body promptly.
+const RECOVERY_BODY_BYTES: usize = 40_000;
+const RECOVERY_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+static RECOVERY_BODY_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+
+async fn read_recovery_body<T, E>(
+    readers: &tokio::sync::Semaphore,
+    deadline: Duration,
+    read: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, StatusCode> {
+    let _reader = readers
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tokio::time::timeout(deadline, read)
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)
+}
+
 async fn api(req: Request, public: bool) -> Response {
     let (parts, body) = req.into_parts();
     let h = parts.headers;
@@ -307,8 +327,21 @@ async fn api(req: Request, public: bool) -> Response {
     {
         return protected(StatusCode::FORBIDDEN.into_response());
     }
-    let Ok(data) = to_bytes(body, if public { 40000 } else { 2 * 1024 * 1024 }).await else {
-        return protected(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+    let data = if public {
+        read_recovery_body(
+            &RECOVERY_BODY_READS,
+            RECOVERY_BODY_TIMEOUT,
+            to_bytes(body, RECOVERY_BODY_BYTES),
+        )
+        .await
+    } else {
+        to_bytes(body, 2 * 1024 * 1024)
+            .await
+            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)
+    };
+    let data = match data {
+        Ok(data) => data,
+        Err(status) => return protected(status.into_response()),
     };
     let Ok(input) = serde_json::from_slice::<Value>(&data) else {
         return protected(StatusCode::BAD_REQUEST.into_response());
@@ -720,4 +753,62 @@ async fn setup_request(req: Request) -> Response {
             .await
             .unwrap_or_else(|_| denied()),
     )
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+    use laravel::axum::body::Body;
+    use std::future::{pending, ready};
+    use tokio::sync::Semaphore;
+
+    #[test]
+    fn recovery_body_budget_releases_capacity_on_every_exit() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let readers = Semaphore::new(1);
+                let held = readers.try_acquire().unwrap();
+                assert_eq!(
+                    read_recovery_body(&readers, RECOVERY_BODY_TIMEOUT, ready(Ok::<_, ()>(42)))
+                        .await,
+                    Err(StatusCode::SERVICE_UNAVAILABLE)
+                );
+                drop(held);
+
+                let incomplete = pending::<Result<(), ()>>();
+                assert_eq!(
+                    read_recovery_body(&readers, Duration::ZERO, incomplete).await,
+                    Err(StatusCode::REQUEST_TIMEOUT)
+                );
+                assert_eq!(readers.available_permits(), 1);
+                assert_eq!(
+                    read_recovery_body(
+                        &readers,
+                        RECOVERY_BODY_TIMEOUT,
+                        to_bytes(
+                            Body::from(vec![0; RECOVERY_BODY_BYTES + 1]),
+                            RECOVERY_BODY_BYTES
+                        )
+                    )
+                    .await,
+                    Err(StatusCode::PAYLOAD_TOO_LARGE)
+                );
+                let complete = Body::from(vec![0; RECOVERY_BODY_BYTES]);
+                assert_eq!(
+                    read_recovery_body(
+                        &readers,
+                        RECOVERY_BODY_TIMEOUT,
+                        to_bytes(complete, RECOVERY_BODY_BYTES)
+                    )
+                    .await
+                    .unwrap()
+                    .len(),
+                    RECOVERY_BODY_BYTES
+                );
+                assert_eq!(readers.available_permits(), 1);
+            });
+    }
 }

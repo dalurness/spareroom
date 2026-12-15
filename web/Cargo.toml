@@ -16,7 +16,7 @@ sha2 = "0.11"
 spareroom-protocol = { path = "../protocol" }
 ring = "0.17.14"
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["rt", "sync", "net"] }
+tokio = { version = "1", features = ["rt", "sync", "net", "time"] }
 spareroom-storage = { path = "../storage" }
 tempfile = "3"
 raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
