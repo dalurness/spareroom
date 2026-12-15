@@ -60,8 +60,7 @@ if ! grep -Fq 'unexpected nested mount at /backup/injected' <<<"$output"; then
 fi
 rmdir "$SPAREROOM_SOURCE/injected"
 docker compose up -d
-curl -fsS --retry 10 --retry-delay 1 --retry-connrefused \
-    "http://localhost:$SPAREROOM_PORT/healthz" | grep -qx ok
+bash tests/wait-source-health.sh "$SPAREROOM_PORT"
 docker compose exec -T source test ! -w /backup/other.txt
 docker compose exec -T source preflight --mount-token | grep -Eq '^[0-9a-f]{64}$'
 profile idle 5 source recovery worker1 worker2 worker3
