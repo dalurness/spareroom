@@ -271,7 +271,13 @@ fn coverage(node: &Node, v: &Value) -> io::Result<Value> {
         return Err(invalid());
     }
     let page = node.page(seq)?;
-    let offset = v["offset"].as_u64().ok_or_else(invalid)? as usize;
+    let offset =
+        usize::try_from(v["offset"].as_u64().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let total = page.index.dependencies.len();
+    let view = format!("{}:{}", node.net.revision, page.signature);
+    if offset >= total || (offset != 0 && v["view"].as_str() != Some(view.as_str())) {
+        return Err(invalid());
+    }
     let mut checks = vec![];
     let mut observed = vec![];
     let mut by_zone = BTreeMap::<_, Vec<_>>::new();
@@ -304,7 +310,7 @@ fn coverage(node: &Node, v: &Value) -> io::Result<Value> {
         .into_iter()
         .map(|(zone, members)| json!({"members":members,"counts":preview_zone_loss(&zone, &observed)}))
         .collect();
-    Ok(json!({"total":page.index.dependencies.len(),"objects":checks,"zone_loss":loss}))
+    Ok(json!({"view":view,"total":total,"objects":checks,"zone_loss":loss}))
 }
 fn send_roster(node: &Node) -> io::Result<Value> {
     let data = dashboard::export()?;

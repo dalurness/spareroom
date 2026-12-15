@@ -228,14 +228,23 @@ const ASSETS: &[(&str, &str, &str)] = &[
 fn asset(mime: &'static str, data: &'static str) -> Response {
     protected(([(header::CONTENT_TYPE, mime)], data).into_response())
 }
+fn management_assets(router: &mut Router) {
+    router.get("/manage.mjs", async || {
+        asset("text/javascript", include_str!("../../assets/manage.mjs"))
+    });
+    router.get("/coverage-progress.mjs", async || {
+        asset(
+            "text/javascript",
+            include_str!("../../assets/coverage-progress.mjs"),
+        )
+    });
+}
 fn routes(router: &mut Router) {
     router.get("/healthz", async || "ok");
     for &(path, mime, data) in ASSETS {
         router.get(path, move || async move { asset(mime, data) });
     }
-    router.get("/manage.mjs", async || {
-        asset("text/javascript", include_str!("../../assets/manage.mjs"))
-    });
+    management_assets(router);
     router.post("/api", |req: Request| api(req, false));
 }
 fn recovery_host(url: &str) -> io::Result<&str> {
@@ -705,9 +714,7 @@ pub fn wizard() -> io::Result<ExitCode> {
                         include_str!("../../assets/setup.html"),
                     )
                 });
-                r.get("/manage.mjs", async || {
-                    asset("text/javascript", include_str!("../../assets/manage.mjs"))
-                });
+                management_assets(r);
                 r.get("/app.css", async || {
                     asset("text/css", include_str!("../../assets/app.css"))
                 });

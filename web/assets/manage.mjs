@@ -1,7 +1,8 @@
+import {addPage} from './coverage-progress.mjs';
 // Served only on the private listener. Never store codes or signed transfers in browser storage.
 const $ = id => document.getElementById(id);
 const wizard = !!$('setup');
-let code, state, touch, timer, signPlan, plan, tab = 'overview';
+let code, state, touch, timer, signPlan, plan, scan, tab = 'overview';
 const escape = value => String(value).replace(/[&<>"']/g, c =>
   ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[c]);
 const card = (title, body) => '<section class="card"><h2>' + title + '</h2>' + body + '</section>';
@@ -188,6 +189,7 @@ function storage() {
 }
 
 function render() {
+  scan = null;
   const nav = ['overview','membership','storage'].map(name =>
     '<button data-tab="' + name + '" aria-pressed="' + (tab === name) + '">' +
     name[0].toUpperCase() + name.slice(1) + '</button>').join('');
@@ -226,8 +228,8 @@ function output(action, result) {
 }
 function lossPreview(rows) {
   if (!rows?.length) return '';
-  return '<details><summary>Simulate losing one zone (this page only)</summary>' +
-    note('Uses only copies verified by this check. Unreachable hosts may have other copies. This is not a restore test or an estimate of repair capacity.') +
+  return '<details><summary>Simulate losing one zone (objects checked so far)</summary>' +
+    note('Uses only observed copies. Pages are checked at different times. This is not a restore test or an estimate of repair capacity.') +
     '<ul id="zone-loss">' + rows.map(({members, counts}) => '<li><strong>Without the zone containing ' +
       escape(members.join(', ')) + ':</strong> ' + counts.none + ' without a verified copy (' +
       counts.newly_unverified + ' newly unverified), ' + counts.one + ' in one zone, ' +
@@ -235,13 +237,25 @@ function lossPreview(rows) {
 }
 async function check(offset) {
   const sequence = Number($('check-version').value);
-  const {objects, total, zone_loss} = await request('coverage', {sequence, offset});
-  const end = offset + objects.length;
-  $('coverage').innerHTML = note('Snapshot #' + sequence + ' · Objects ' + (offset + 1) + '–' + end + ' of ' + total) +
-    objects.map(o => '<div class="worker"><code title="' + escape(o.id) + '">' + escape(o.id.slice(0, 12)) +
-      '…</code> ' + bytes(o.bytes) + '<span>' + escape(o.copies.join(', ') || 'No verified copies') +
-      '</span><strong>' + o.zones + ' zones</strong></div>').join('') +
-    lossPreview(zone_loss) + (end < total ? '<button data-next="' + end + '">Check next objects</button>' : '');
+  if (offset === 0) { scan = null; $('coverage').replaceChildren(); }
+  const params = {sequence, offset};
+  if (scan) params.view = scan.view;
+  try {
+    const page = await request('coverage', params);
+    scan = addPage(scan, offset, page);
+    const {checked: end, total, rows} = scan;
+    const {objects} = page;
+    $('coverage').innerHTML = '<p id="coverage-progress">Checked ' + end + ' of ' + total + ' encrypted objects</p>' +
+      note('Snapshot #' + sequence + ' · Showing objects ' + (offset + 1) + '–' + end) +
+      objects.map(o => '<div class="worker"><code title="' + escape(o.id) + '">' + escape(o.id.slice(0, 12)) +
+        '…</code> ' + bytes(o.bytes) + '<span>' + escape(o.copies.join(', ') || 'No verified copies') +
+        '</span><strong>' + o.zones + ' zones</strong></div>').join('') +
+      lossPreview(rows) + (end < total ? '<button data-next="' + end + '">Check next objects</button>' : '');
+  } catch (error) {
+    scan = null;
+    $('coverage').replaceChildren();
+    throw Error(error.message + (offset ? ' Choose Check copies to start over.' : ''));
+  }
 }
 async function restart() {
   $('admin').innerHTML = '<section class="panel"><h1>Starting host…</h1><p>Sign in again when the dashboard opens.</p></section>';
@@ -339,7 +353,7 @@ $('admin').onsubmit = event => {
 };
 $('admin').onchange = event => {
   const input = event.target;
-  if (input.id === 'check-version') $('coverage').replaceChildren();
+  if (input.id === 'check-version') { scan = null; $('coverage').replaceChildren(); }
   if (input.type !== 'file' || !input.files.length) return;
   perform(async () => {
     const file = input.files[0];

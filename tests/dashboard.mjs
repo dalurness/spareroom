@@ -141,6 +141,9 @@ try {
   await Promise.all(pages.map(p => p.waitForSelector('#gate')));
   await wait(5500);
   if (disaster) compose(3,'stop','-t','1','node');
+  if (!disaster) {
+    for (let i = 0; i < 17; i++) writeFileSync(source(0)+'/coverage-'+i+'.txt','unique coverage fixture '+i);
+  }
   const alice = await login(0,0,true);
   if (disaster) {
     if (fresh) {
@@ -286,7 +289,16 @@ async function operations(alice,roster,pin) {
   await alice.setViewportSize({width:1280,height:900});
   await submit(alice,'coverage');
   assert.match(await alice.textContent('#coverage'), /[23] zones/);
-  await alice.getByText('Simulate losing one zone (this page only)', {exact:true}).click();
+  const progress = alice.locator('#coverage-progress');
+  const firstPage = (await progress.innerText()).match(/^Checked 16 of (\d+) encrypted objects$/);
+  assert.ok(firstPage && Number(firstPage[1]) > 16);
+  for (let next = 16; next < Number(firstPage[1]); next += 16) {
+    await alice.locator('[data-next]').click();
+    await alice.locator('#admin[aria-busy]').waitFor({state:'hidden'});
+    assert.equal(await alice.textContent('#message'),'');
+  }
+  assert.equal(await progress.innerText(), 'Checked '+firstPage[1]+' of '+firstPage[1]+' encrypted objects');
+  await alice.getByText('Simulate losing one zone (objects checked so far)', {exact:true}).click();
   const loss = alice.locator('#zone-loss li');
   assert.equal(await loss.count(), 3, 'only eligible remote zones');
   for (const name of ['bob', 'carol', 'dan']) {
@@ -298,6 +310,7 @@ async function operations(alice,roster,pin) {
   const recovery = await login(0,0,false,true);
   await denied(recovery);
   assert.equal((await recovery.request.get(origin(0,true)+'/manage.mjs')).status(),404);
+  assert.equal((await recovery.request.get(origin(0,true)+'/coverage-progress.mjs')).status(),404);
   console.log('Real snapshot receipts and both recovery access boundaries passed.');
   const bob = await login(1,1,true);
   await bob.click('#manage');
