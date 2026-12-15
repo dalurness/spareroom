@@ -178,17 +178,37 @@ damaged=$(docker compose exec -T worker2 sh -ec '
 [[ $damaged =~ ^[0-9a-f]{64}$ && $damaged != "$digest" ]]
 SPAREROOM_CORRUPT_OBJECT="$digest" SPAREROOM_THROTTLE_READ=1 node tests/browser.mjs recovery
 profile after_throttled_recovery 0 recovery worker2 worker3
-for _ in {1..260}; do
-    if docker compose exec -T worker2 sh -c '
+assert_repair() {
+    docker compose exec -T worker2 sh -c '
         test "$(sha256sum "$1" | cut -d" " -f1)" = "$2" &&
         test -d /storage/quarantine &&
         test "$(find /storage/quarantine -type f -name "$2" -exec sha256sum {} + | cut -d" " -f1)" = "$3"
-    ' sh "$object" "$digest" "$damaged"; then
-        profile after_repair 0 recovery worker2 worker3
-        echo 'Verified peer repair replaced corrupt ciphertext and retained the evidence.'
-        exit 0
+    ' sh "$object" "$digest" "$damaged"
+}
+for _ in {1..260}; do
+    if assert_repair; then
+        break
     fi
     sleep 1
 done
-echo 'Corrupt object was not repaired and quarantined' >&2
-exit 1
+assert_repair || { echo 'Corrupt object was not repaired and quarantined' >&2; exit 1; }
+profile after_repair 0 recovery worker2 worker3
+echo 'Verified peer repair replaced corrupt ciphertext and retained the evidence.'
+
+# Worker startup audits the volume before accepting peer traffic. A
+# successful browser fallback alone would mask a worker that never reopened.
+docker compose restart -t 2 worker2
+audited() {
+    docker compose logs --no-color worker2 |
+        grep -E 'inventory: .* occupied bytes \([1-9][0-9]* quarantined\)'
+}
+for _ in {1..30}; do
+    if audited; then
+        break
+    fi
+    sleep 1
+done
+audited || { echo 'Worker restart did not audit the quarantine' >&2; exit 1; }
+SPAREROOM_REPAIRED_OBJECT="$digest" node tests/browser.mjs recovery
+assert_repair
+echo 'Restarted worker served the verified object and kept the quarantined evidence.'

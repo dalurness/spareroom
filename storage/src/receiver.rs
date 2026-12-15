@@ -705,6 +705,15 @@ mod tests {
         assert_eq!(fs::read(evidence.join(id.hex()))?, b"truncated");
         drop(receiver);
         let reopened = rig.reopen()?;
+        // Worker startup runs this audit before binding the peer listener.
+        let report = reopened.inventory()?;
+        assert_eq!(report.files.len(), 2);
+        assert_eq!(report.quarantined, b"truncated".len() as u64);
+        assert_eq!(report.occupied, rig.claim.bytes + report.quarantined);
+        assert_eq!(
+            report.files[evidence.join(id.hex()).strip_prefix(&rig.objects).unwrap()],
+            inventory::Status::Quarantined
+        );
         assert_eq!(reopened.resume(rig.claim)?, original);
         assert_eq!(
             reopened.repair_admitted(rig.claim, Unread, &Admission::new(0), 0, usage)?,

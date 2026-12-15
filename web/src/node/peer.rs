@@ -627,10 +627,11 @@ pub(super) fn serve(nodes: Nodes) -> io::Result<()> {
     .map_err(io::Error::other)?;
     let audit = receiver.inventory().map_err(io::Error::other)?;
     eprintln!(
-        "{} inventory: {} objects, {} bytes, {} staging bytes",
+        "{} inventory: {} entries, {} occupied bytes ({} quarantined), {} staging bytes",
         net.me.name,
         audit.files.len(),
         audit.occupied,
+        audit.quarantined,
         audit.temporary
     );
     let worker = Arc::new(Worker {

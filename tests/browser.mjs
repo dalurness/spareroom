@@ -16,14 +16,17 @@ const page = await browser.newPage();
 page.setDefaultTimeout(15000);
 page.on('pageerror', e => console.error(e.message));
 const corruptObject=process.env.SPAREROOM_CORRUPT_OBJECT;
-if (corruptObject) assert.match(corruptObject,/^[0-9a-f]{64}$/);
-const faultResponses=[];
+const repairedObject=process.env.SPAREROOM_REPAIRED_OBJECT;
+assert.ok(!(corruptObject && repairedObject));
+const trackedObject=corruptObject ?? repairedObject;
+if (trackedObject) assert.match(trackedObject,/^[0-9a-f]{64}$/);
+const trackedResponses=[];
 page.on('response', r => {
   const request=r.request();
   const data=request.method()==='POST' ? request.postDataJSON() : null;
   if (!r.ok()) console.log('HTTP',r.status(),r.url(),data?.op);
-  if (corruptObject && data?.op==='object' && data.kind===1 && data.id===corruptObject) {
-    faultResponses.push([data.attempt,r.status()]);
+  if (trackedObject && data?.op==='object' && data.kind===1 && data.id===trackedObject) {
+    trackedResponses.push([data.attempt,r.status()]);
   }
 });
 const reads = [];
@@ -101,10 +104,12 @@ try {
     const paths=selected.map(id=>'/storage/chunks/'+id.slice(0,2)+'/'+id);
     await writeFile(process.env.SPAREROOM_SELECTED_OBJECTS,paths.join('\n')+'\n',{flag:'wx'});
   }
-  if (corruptObject) {
-    assert.ok(!source && selected.includes(corruptObject));
-    assert.deepEqual(faultResponses,[[0,503],[1,200]]);
-    console.log('The browser retried the rejected ciphertext and verified the full download.');
+  if (trackedObject) {
+    assert.ok(!source && selected.includes(trackedObject));
+    assert.deepEqual(trackedResponses, corruptObject ? [[0,503],[1,200]] : [[0,200]]);
+    console.log(corruptObject
+      ? 'The browser retried the rejected ciphertext and verified the full download.'
+      : 'After restart, the repaired worker served the selected object on the first attempt.');
   }
   console.log(mode,'verified single and multi-chunk files, metadata-only browsing, retries',reads.filter(r=>r.attempt>0).length);
   if (process.env.SPAREROOM_PRESSURE_READ === '1') {

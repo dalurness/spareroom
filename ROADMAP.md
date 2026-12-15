@@ -78,6 +78,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] [Reject damaged ciphertext and repair from a verified peer](https://github.com/dalurness/spareroom/actions/runs/49341921874) without owner keys. Preserve the corrupt inode outside the reachable object namespace.
 - [x] [Verify rolling repair across multiple ticks](https://github.com/dalurness/spareroom/actions/runs/49424445669): both surviving workers finished with all 105 correct chunk digests.
 - [x] [Catch up nine missed signed indexes in two background passes](https://github.com/dalurness/spareroom/actions/runs/49442915934) and restore the latest file. That run passed catch-up but stopped later at a drain.
+- The startup audit recognizes quarantined evidence, accounts for its bytes, and never treats it as a live object. The Docker drill restarts the repaired worker and checks that it serves the same selected object.
 - [ ] Extend scrubbing to orphans, staging and full inventory reconciliation.
 - [x] Enable quota-driven migration on a non-voter and verify a release after reducing its quota to a positive limit. Show the retry state and moved count in Storage.
 - [ ] Change physical zones, balance healthy copies across spare capacity and provide configurable bandwidth limits.

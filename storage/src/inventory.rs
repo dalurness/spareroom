@@ -2,7 +2,7 @@
 //! The caller supplies verified journal records and the store's digest verifier.
 //! Results never authorize deletion or replace a signed receipt.
 
-use crate::{Kind, ObjectId};
+use crate::{EVIDENCE_PREFIX, Kind, ObjectId, QUARANTINE_DIR};
 use std::{
     collections::BTreeMap,
     fs, io,
@@ -33,6 +33,7 @@ pub enum Status {
     Missing,
     Corrupt,
     Staging,
+    Quarantined,
     Unexpected,
 }
 
@@ -44,6 +45,8 @@ pub struct Report {
     /// Hard-linked staging bytes count twice. Add filesystem overhead separately.
     pub occupied: u64,
     pub temporary: u64,
+    /// Evidence bytes, already included in occupied.
+    pub quarantined: u64,
 }
 
 fn lower_hex(name: &str) -> bool {
@@ -87,6 +90,47 @@ fn directory(path: &Path) -> io::Result<bool> {
     Ok(m.is_dir())
 }
 
+// The repair writer creates one private directory per damaged inode.
+// An empty directory is a valid crash remnant. Evidence never participates
+// in verification, never satisfies an expected receipt, and is not deleted.
+fn audit_quarantine(root: &Path, path: &Path, report: &mut Report) -> io::Result<()> {
+    let absolute = root.join(path);
+    if !directory(&absolute)? {
+        return Err(invalid());
+    }
+    for entry in fs::read_dir(absolute)? {
+        let entry = entry?;
+        let tag = entry.file_name();
+        let suffix = tag
+            .to_str()
+            .and_then(|name| name.strip_prefix(EVIDENCE_PREFIX))
+            .ok_or_else(invalid)?;
+        if suffix.is_empty()
+            || !suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+            || !directory(&entry.path())?
+        {
+            return Err(invalid());
+        }
+        let mut evidence = fs::read_dir(entry.path())?;
+        if let Some(file) = evidence.next().transpose()? {
+            let name = file.file_name();
+            if !name.to_str().is_some_and(|s| s.len() == 64 && lower_hex(s))
+                || directory(&file.path())?
+                || evidence.next().transpose()?.is_some()
+            {
+                return Err(invalid());
+            }
+            let len = file.metadata()?.len();
+            report.occupied = report.occupied.checked_add(len).ok_or_else(invalid)?;
+            report.quarantined = report.quarantined.checked_add(len).ok_or_else(invalid)?;
+            report
+                .files
+                .insert(path.join(tag).join(name), Status::Quarantined);
+        }
+    }
+    Ok(())
+}
+
 /// Run with all writers stopped and an independently validated mount.
 /// Fail closed on unexpected directories, links, special files or I/O errors.
 /// A verified receipt for any allocation takes precedence over a pending retry.
@@ -114,6 +158,10 @@ pub fn inspect(
             let path = parent.join(entry.file_name());
             let filename = entry.file_name();
             let name = filename.to_str().unwrap_or("");
+            if parent.as_os_str().is_empty() && name == QUARANTINE_DIR {
+                audit_quarantine(root, &path, &mut report)?;
+                continue;
+            }
             if directory(&entry.path())? {
                 match (group, shard.as_ref()) {
                     (None, None) => {
@@ -292,6 +340,54 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
             fs::create_dir(root.join("extra"))?;
             assert!(inspect(root, [], |_, _, _| Ok(())).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn evidence_is_charged_but_cannot_satisfy_a_receipt() -> io::Result<()> {
+        fixture("evidence", |root| {
+            let r = record(7);
+            let quarantine = root.join("quarantine");
+            fs::create_dir(&quarantine)?;
+            // Older workers used tempfile's default directory prefix.
+            let directory = tempfile::tempdir_in(&quarantine)?.keep();
+            fs::create_dir(quarantine.join(".tmpEmpty"))?;
+            let file = directory.join(r.id.hex());
+            fs::write(&file, b"test")?;
+            let report = inspect(root, [r], |_, _, _| unreachable!())?;
+            assert_eq!(report.files[&r.path()], Status::Missing);
+            assert_eq!(
+                report.files[file.strip_prefix(root).unwrap()],
+                Status::Quarantined
+            );
+            assert_eq!(report.occupied, 4);
+            assert_eq!(report.quarantined, 4);
+            assert_eq!(report.temporary, 0);
+            assert_eq!(fs::read(file)?, b"test");
+            fs::create_dir(directory.join("ab".repeat(32)))?;
+            assert!(inspect(root, [r], |_, _, _| unreachable!()).is_err());
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_links_are_never_followed() -> io::Result<()> {
+        fixture("evidence-links", |root| {
+            use std::os::unix::fs::symlink;
+            let quarantine = root.join("quarantine");
+            symlink(root, &quarantine)?;
+            assert!(inspect(root, [], |_, _, _| unreachable!()).is_err());
+            fs::remove_file(&quarantine)?;
+            fs::create_dir(&quarantine)?;
+            let entry = quarantine.join(".tmpLink");
+            symlink(root, &entry)?;
+            assert!(inspect(root, [], |_, _, _| unreachable!()).is_err());
+            fs::remove_file(&entry)?;
+            fs::create_dir(&entry)?;
+            symlink(root, entry.join("ab".repeat(32)))?;
+            assert!(inspect(root, [], |_, _, _| unreachable!()).is_err());
             Ok(())
         })
     }

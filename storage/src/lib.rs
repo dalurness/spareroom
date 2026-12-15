@@ -17,6 +17,9 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+const QUARANTINE_DIR: &str = "quarantine";
+const EVIDENCE_PREFIX: &str = ".tmp";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
     Chunk,
@@ -150,10 +153,12 @@ impl Store {
         // Preserve the old inode before replacing its serving name. A crash
         // before publication leaves it where it was; a crash after leaves
         // the verified new object and an unreadable-by-API evidence copy.
-        let quarantine = self.root.join("quarantine");
+        let quarantine = self.root.join(QUARANTINE_DIR);
         fs::create_dir_all(&quarantine)?;
         sync_dir(&self.root)?;
-        let evidence = tempfile::tempdir_in(&quarantine)?;
+        let evidence = tempfile::Builder::new()
+            .prefix(EVIDENCE_PREFIX)
+            .tempdir_in(&quarantine)?;
         fs::hard_link(&path, evidence.path().join(id.hex()))?;
         sync_dir(evidence.path())?;
         let _ = evidence.keep();
