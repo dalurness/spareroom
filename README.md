@@ -10,6 +10,8 @@ SpareRoom backs up a read-only folder to encrypted storage on friends' servers. 
 
 For a first test with friends, use the [private trial checklist](docs/friend-trial.md). Four locations let you try a voter handoff and keep two remote storage zones available during one outage.
 
+For an amd64 friend trial, [load the exact image tested in CI](docs/tested-image.md) instead of building it on each host.
+
 For an operator-led test across independent machines, follow the [four-zone rehearsal](docs/four-zone-rehearsal.md).
 
 ## Try it on one machine

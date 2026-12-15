@@ -48,3 +48,14 @@ jobs:
       - run: docker build -t spareroom:host .
       - run: node tests/multihost.mjs
       - run: node tests/dashboard.mjs
+      - name: Package and reload the tested host image
+        if: github.event_name == 'push'
+        run: bash tests/package-image.sh "$RUNNER_TEMP/spareroom-host-image"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: spareroom-host-linux-amd64
+          path: ${{ runner.temp }}/spareroom-host-image/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
