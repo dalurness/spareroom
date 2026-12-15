@@ -168,6 +168,7 @@ impl Node {
 // numbered from one; finish the current sweep before adopting a newer tip.
 const REPAIR_OBJECTS_PER_TICK: usize = 64;
 const REPAIR_PAGES_PER_TICK: usize = 8;
+const REPAIR_SYNC_PAGES_PER_TICK: usize = 8;
 
 #[derive(Default)]
 struct RepairCursor {
@@ -219,7 +220,7 @@ impl Worker {
         if node.home() {
             return Ok(());
         }
-        node.sync()?;
+        node.sync_with_budget(REPAIR_SYNC_PAGES_PER_TICK)?;
         if !node.eligible(self.slot) {
             return Ok(());
         }

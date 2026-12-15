@@ -75,7 +75,8 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 ## 3. Repair and rebalance
 
 - [x] [Reject damaged ciphertext and repair from a verified peer](https://github.com/dalurness/spareroom/actions/runs/49341921874) without owner keys. Preserve the corrupt inode outside the reachable object namespace.
-- [ ] Verify bounded rolling repair of published objects across multiple ticks and a growing snapshot history. Extend scrubbing to orphans, staging and full inventory reconciliation.
+- [x] [Verify rolling repair across multiple ticks](https://github.com/dalurness/spareroom/actions/runs/49424445669): both surviving workers finished with all 105 correct chunk digests.
+- [ ] Verify bounded background catch-up when a returning worker is several snapshots behind. Extend scrubbing to orphans, staging and full inventory reconciliation.
 - [ ] Extend explicit non-voter drains to quota-driven rebalancing, zone changes, voter migration and bounded bandwidth. Report blocked migrations in the dashboard.
 - [ ] Gate releases on committed placement decisions. Exercise partitions, lost voting majority, stale releases, interrupted writes and returning peers.
 

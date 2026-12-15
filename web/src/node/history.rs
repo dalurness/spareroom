@@ -354,6 +354,29 @@ impl Target for &mut Uploads<'_> {
     }
 }
 
+// Charge attempted page fetches, including an unavailable peer. A later
+// peer starts at the persisted prefix, not at the failed request's successor.
+fn pull_missing_pages(
+    local_count: usize,
+    remote_count: usize,
+    remaining: &mut usize,
+    mut fetch_and_append: impl FnMut(usize) -> io::Result<bool>,
+) -> io::Result<()> {
+    if local_count >= remote_count {
+        return Ok(());
+    }
+    for n in (local_count + 1)..=remote_count {
+        if *remaining == 0 {
+            break;
+        }
+        *remaining -= 1;
+        if !fetch_and_append(n)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
 impl Node {
     pub fn count(&self) -> usize {
         self.history.lock().unwrap().len()
@@ -416,6 +439,10 @@ impl Node {
     }
 
     pub fn sync(&self) -> io::Result<()> {
+        self.sync_with_budget(usize::MAX)
+    }
+
+    pub(super) fn sync_with_budget(&self, mut remaining: usize) -> io::Result<()> {
         for worker in self.workers() {
             if Some(worker) == self.net.slot()
                 || (self.net.local.is_some() && worker == self.namespace)
@@ -427,13 +454,13 @@ impl Node {
             };
             self.check_tip(&status)?;
             // Each new page must extend the locally verified predecessor.
-            let start = self.count() + 1;
-            for n in start..=status.count {
+            pull_missing_pages(self.count(), status.count, &mut remaining, |n| {
                 let Ok(data) = self.rpc(worker, Request::Page(n as u64), &[]) else {
-                    break;
+                    return Ok(false);
                 };
                 self.append(&data)?;
-            }
+                Ok(true)
+            })?;
         }
         Ok(())
     }
@@ -606,6 +633,61 @@ fn require_same_mount(before: &str, after: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn catch_up_spends_one_shared_budget_without_skipping_a_failed_page() {
+        let mut budget = 3;
+        let mut attempted = vec![];
+        let mut durable = 10;
+        pull_missing_pages(durable, 100, &mut budget, |page| {
+            attempted.push(page);
+            if page == 12 {
+                return Ok(false);
+            }
+            durable = page;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!((durable, budget), (11, 1));
+
+        pull_missing_pages(durable, 100, &mut budget, |page| {
+            attempted.push(page);
+            durable = page;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!((durable, budget), (12, 0));
+        assert_eq!(attempted, [11, 12, 12]);
+
+        pull_missing_pages(durable, 100, &mut budget, |_| {
+            panic!("exhausted budget must not fetch from a later peer")
+        })
+        .unwrap();
+        let mut next_tick_budget = 3;
+        pull_missing_pages(durable, 14, &mut next_tick_budget, |page| {
+            attempted.push(page);
+            durable = page;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!((durable, next_tick_budget), (14, 1));
+        assert_eq!(attempted, [11, 12, 12, 13, 14]);
+    }
+
+    #[test]
+    fn catch_up_stops_on_a_rejected_page() {
+        let mut budget = 8;
+        let error = pull_missing_pages(3, 10, &mut budget, |page| {
+            assert_eq!(page, 4);
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad signed index",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(budget, 7);
+    }
+
     #[test]
     fn mount_change_aborts_publication() {
         assert!(require_same_mount("old", "new").is_err());
