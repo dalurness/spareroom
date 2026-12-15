@@ -290,14 +290,20 @@ async function operations(alice,roster,pin) {
   await submit(alice,'coverage');
   assert.match(await alice.textContent('#coverage'), /[23] zones/);
   const progress = alice.locator('#coverage-progress');
-  const firstPage = (await progress.innerText()).match(/^Checked 16 of (\d+) encrypted objects$/);
-  assert.ok(firstPage && Number(firstPage[1]) > 16);
-  for (let next = 16; next < Number(firstPage[1]); next += 16) {
+  const observed = () => progress.innerText().then(text => text.match(/^Checked (\d+) of (\d+) encrypted objects$/));
+  const firstPage = await observed();
+  const total = Number(firstPage?.[2]);
+  let checked = Number(firstPage?.[1]);
+  assert.ok(checked > 0 && checked <= 16 && total > 16);
+  for (let step = 0; step < total && checked < total; step++) {
     await alice.locator('[data-next]').click();
     await alice.locator('#admin[aria-busy]').waitFor({state:'hidden'});
     assert.equal(await alice.textContent('#message'),'');
+    const next = await observed();
+    assert.ok(next && Number(next[1]) > checked && Number(next[2]) === total);
+    checked = Number(next[1]);
   }
-  assert.equal(await progress.innerText(), 'Checked '+firstPage[1]+' of '+firstPage[1]+' encrypted objects');
+  assert.equal(checked,total);
   await alice.getByText('Simulate losing one zone (objects checked so far)', {exact:true}).click();
   const loss = alice.locator('#zone-loss li');
   assert.equal(await loss.count(), 3, 'only eligible remote zones');

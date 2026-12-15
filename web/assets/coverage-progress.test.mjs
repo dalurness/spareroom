@@ -16,6 +16,13 @@ test('combines sequential counts for the same zone membership only', () => {
   assert.equal(first.rows[0].counts.none, 1);
 });
 
+test('resumes after a shortened page without counting the interrupted object', () => {
+  const shorter = addPage(null, 0, page(4, 0));
+  const complete = addPage(shorter, 4, page(14, 2));
+  assert.equal(complete.checked, 18);
+  assert.equal(complete.rows[0].counts.newly_unverified, 2);
+});
+
 test('rejects duplicates, jumps, changed views, changed totals and inconsistent counts', () => {
   const first = addPage(null, 0, page(16, 0));
   assert.throws(() => addPage(null, 16, page(2, 0)));

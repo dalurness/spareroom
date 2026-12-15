@@ -250,6 +250,7 @@ async function check(offset) {
       objects.map(o => '<div class="worker"><code title="' + escape(o.id) + '">' + escape(o.id.slice(0, 12)) +
         '…</code> ' + bytes(o.bytes) + '<span>' + escape(o.copies.join(', ') || 'No verified copies') +
         '</span><strong>' + o.zones + ' zones</strong></div>').join('') +
+      (page.short_page ? note('Slow peer checks shortened this page. Continue to check the remaining objects.') : '') +
       lossPreview(rows) + (end < total ? '<button data-next="' + end + '">Check next objects</button>' : '');
   } catch (error) {
     scan = null;

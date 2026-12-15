@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
 };
 static CONTROL: Mutex<()> = Mutex::new(());
 static RELOADING: AtomicBool = AtomicBool::new(false);
@@ -265,6 +266,45 @@ fn zone_loss_counts_distinct_verified_zones_without_assuming_other_copies() {
     );
 }
 
+// A page yields only objects for which every eligible peer was attempted.
+fn probe_coverage<T, R>(
+    workers: &[T],
+    mut time_remains: impl FnMut() -> bool,
+    mut verified: impl FnMut(&T) -> Option<R>,
+) -> Option<Vec<R>> {
+    let mut hits = Vec::new();
+    for worker in workers {
+        if !time_remains() {
+            return None;
+        }
+        hits.extend(verified(worker));
+    }
+    Some(hits)
+}
+
+#[test]
+fn coverage_budget_stops_new_probes_without_certifying_a_partial_object() {
+    use std::cell::Cell;
+
+    let attempts = Cell::new(0);
+    assert_eq!(
+        probe_coverage(
+            &[1, 2, 3],
+            || attempts.get() < 2,
+            |&i| {
+                attempts.set(attempts.get() + 1);
+                Some(i)
+            }
+        ),
+        None
+    );
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(
+        probe_coverage(&[1, 2, 3], || true, |&i| (i != 2).then_some(i)),
+        Some(vec![1, 3])
+    );
+}
+
 fn coverage(node: &Node, v: &Value) -> io::Result<Value> {
     let seq = v["sequence"].as_u64().ok_or_else(invalid)?;
     if seq > node.visible_count() as u64 {
@@ -291,26 +331,41 @@ fn coverage(node: &Node, v: &Value) -> io::Result<Value> {
             (i, zone, &member.name)
         })
         .collect();
-    for object in page.index.dependencies.iter().skip(offset).take(16) {
+    // Stop scheduling new peer RPCs after the soft budget. An RPC already
+    // started can extend the response; this is not a socket or DNS deadline.
+    let start = Instant::now();
+    let limit = Duration::from_secs(12);
+    let page_len = (total - offset).min(16);
+    for object in page.index.dependencies.iter().skip(offset).take(page_len) {
         let dep = object.dep()?;
-        let mut copies = vec![];
-        let mut zones = BTreeSet::new();
-        for (i, zone, member) in &workers {
-            if let Ok(receipt) = node.rpc(*i, peer::Request::Check(seq, object.id.clone()), &[])
-                && history::verify_receipt(node, *i, dep, &receipt).is_ok()
-            {
-                copies.push(*member);
-                zones.insert(zone.clone());
-            }
-        }
+        let Some(hits) = probe_coverage(
+            &workers,
+            || start.elapsed() < limit,
+            |(i, zone, member)| {
+                let receipt = node
+                    .rpc(*i, peer::Request::Check(seq, object.id.clone()), &[])
+                    .ok()?;
+                history::verify_receipt(node, *i, dep, &receipt).ok()?;
+                Some((zone.clone(), *member))
+            },
+        ) else {
+            break;
+        };
+        let (zones, copies): (BTreeSet<_>, Vec<_>) = hits.into_iter().unzip();
         checks.push(json!({"id":object.id,"bytes":dep.bytes,"kind":object.kind,"copies":copies,"zones":zones.len()}));
         observed.push(zones);
     }
+    if checks.is_empty() {
+        return Err(io::Error::other(
+            "The copy check ran out of time before finishing one object. Check peer connectivity and try again.",
+        ));
+    }
+    let short_page = checks.len() < page_len;
     let loss: Vec<_> = by_zone
         .into_iter()
         .map(|(zone, members)| json!({"members":members,"counts":preview_zone_loss(&zone, &observed)}))
         .collect();
-    Ok(json!({"view":view,"total":total,"objects":checks,"zone_loss":loss}))
+    Ok(json!({"view":view,"total":total,"objects":checks,"zone_loss":loss,"short_page":short_page}))
 }
 fn send_roster(node: &Node) -> io::Result<Value> {
     let data = dashboard::export()?;
