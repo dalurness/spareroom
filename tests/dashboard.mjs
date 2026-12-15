@@ -247,6 +247,35 @@ async function majorityLoss(alice,roster,cluster) {
   console.log('Verified pre-loss restore and post-recovery publication, timed upload and download (ms)',upload,elapsed);
 }
 
+async function checkStorage(page, host, quota) {
+  // Independently measure the dedicated synthetic volume, including directory
+  // blocks and the logical floor for sparse files. Never inspect file contents.
+  const lines = docker(['exec',address(host),'find','/storage','-exec','stat',
+    '--printf','%s %b %n\\n','{}','+']).trim().split('\n');
+  let occupied = 0, staging = 0;
+  for (const line of lines) {
+    const match = line.match(/^(\d+) (\d+) (\/storage(?:\/.*)?)$/);
+    assert.ok(match, 'expected a disposable volume stat line');
+    const charge = Math.max(Number(match[1]), Number(match[2]) * 512);
+    if (match[3].split('/').at(-1).startsWith('.tmp')) staging += charge;
+    else occupied += charge;
+  }
+  const size = docker(['exec',address(host),'stat','-f','-c','%S %b','/storage']);
+  const [unit, blocks] = size.trim().split(' ').map(Number);
+  const amount = async id => {
+    const value = await page.locator('#contribution-'+id).getAttribute('value');
+    assert.match(value, /^\d+$/);
+    return Number(value);
+  };
+  assert.ok(occupied > 0);
+  assert.equal(await amount('stored'), occupied);
+  assert.equal(await amount('staging'), staging);
+  assert.equal(await amount('used'), occupied + staging);
+  assert.equal(await amount('quota'), quota);
+  const free = await amount('free');
+  assert.ok(free > 0 && free <= unit * blocks, 'expected available filesystem space, not quota');
+}
+
 async function operations(alice,roster,pin) {
   await alice.click('#manage');
   await alice.locator('.badge').filter({hasText:'3 of 3'}).waitFor();
@@ -266,6 +295,8 @@ async function operations(alice,roster,pin) {
   await bob.click('#manage');
   await bob.click('[data-tab=storage]');
   await submit(bob, 'save', {quota:'0', interval:'3600',upload:'128',download:'256'});
+  await checkStorage(bob, 1, 0);
+  console.log('Dashboard storage charges matched the disposable volume at zero quota.');
   await submit(bob, 'preview');
   assert.match(await drainResult(bob), /published allocations/);
   await submit(bob, 'drain', {confirm:'dan'}, true);
