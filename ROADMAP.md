@@ -88,7 +88,8 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [ ] Show logical coverage, replica locations, hosted bytes, reservations, progress and simulated zone loss.
 - [x] Preview a one-time snapshot expiration, reject a wrong passphrase, cancel during grace, commit a new plan, reclaim exclusive ciphertext and restore a shared chunk through another gateway.
 - [ ] Add recurring retention policies and multi-device management.
-- [ ] Validate dashboard totals against fixtures and test large transfers under memory and disk pressure.
+- [ ] Validate dashboard totals against fixtures and run large transfers under disk pressure across independent machines.
+- The [worker disk-pressure drill](tests/disk-pressure.sh) uses an isolated 8 MiB Linux filesystem. It checks refusal when physical space is already low, a real out-of-space write after admission, receipt replay, and successful retry after space returns. This complements the memory-capped browser drill; it is not a multi-host full-disk test.
 
 ## 5. Prove disaster recovery
 

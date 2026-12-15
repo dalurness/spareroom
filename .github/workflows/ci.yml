@@ -12,6 +12,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked -p spareroom-framework-bench --no-default-features --features laravel-app -- -D warnings
       - run: cargo test --workspace --locked
+      - run: bash tests/disk-pressure.sh
       - run: bash tests/peer_tls.sh
       - uses: actions/setup-node@v4
         with:
