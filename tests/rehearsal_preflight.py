@@ -2,7 +2,9 @@
 import argparse
 import ipaddress
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -24,8 +26,15 @@ def check(config, project, root):
     services = config["services"]
     require(set(services) == {"node"}, "Expected only the SpareRoom host service.")
     node = services["node"]
-    require(not node.get("network_mode") and not node.get("privileged"),
+    require(not node.get("network_mode") and not node.get("privileged") and not node.get("container_name"),
             "The rehearsal node must use the normal unprivileged Compose network.")
+    networks = config["networks"]
+    require(set(networks) == {"default"} and set(node["networks"]) == {"default"},
+            "Use only the rehearsal project's default network.")
+    network = networks["default"]
+    require(network.get("name") == f"{project}_default" and not network.get("external")
+            and network.get("driver") in (None, "bridge") and not network.get("driver_opts"),
+            "The default network must be project-scoped and have no driver overrides.")
     mounts = {mount["target"]: mount for mount in node["volumes"]}
     require(len(node["volumes"]) == 3 and set(mounts) == {"/backup", "/state", "/storage"},
             "Expected only the backup, state, and contributed storage mounts.")
@@ -81,13 +90,46 @@ def check(config, project, root):
                 "The optional recovery listener needs a trusted HTTPS origin.")
 
 
+def docker_output(*args):
+    try:
+        return subprocess.run(("docker", *args), check=True, capture_output=True,
+                              text=True, timeout=12).stdout.strip()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise UnsafeConfig("Could not query Docker. Confirm the local Linux engine is reachable.") from None
+
+
+def check_unused(config, project, query=docker_output, environ=os.environ):
+    # Bind paths were validated on this machine, not on an SSH/TCP daemon.
+    endpoint = None if environ.get("DOCKER_CONTEXT") else environ.get("DOCKER_HOST")
+    if not endpoint:
+        endpoint = query("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+    require(endpoint.startswith("unix:///") and "\n" not in endpoint,
+            "Run this check on the Linux host using its local Docker socket.")
+    label = f"label=com.docker.compose.project={project}"
+    message = "Existing Docker resources use the rehearsal project. Choose a new project name."
+    require(not query("ps", "--all", "--quiet", "--filter", label), message)
+    for resource, expected in (
+        ("volume", {v["name"] for v in config["volumes"].values()}),
+        ("network", {config["networks"]["default"]["name"]}),
+    ):
+        require(not query(resource, "ls", "--quiet", "--filter", label), message)
+        # Also catch leftovers or manually created resources with no Compose label.
+        candidates = query(resource, "ls", "--filter", f"name={project}_", "--format", "{{.Name}}")
+        require(expected.isdisjoint(candidates.splitlines()), message)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project")
     parser.add_argument("root", type=Path)
+    parser.add_argument("--require-unused", action="store_true",
+                        help="also check the local Docker engine before first startup")
     args = parser.parse_args()
     try:
-        check(json.load(sys.stdin), args.project, args.root)
+        config = json.load(sys.stdin)
+        check(config, args.project, args.root)
+        if args.require_unused:
+            check_unused(config, args.project)
     except UnsafeConfig as error:
         print(error, file=sys.stderr)
         return 1
@@ -95,7 +137,10 @@ def main():
         # Do not echo untrusted Compose data, which can contain setup codes.
         print("Could not validate the rendered rehearsal configuration.", file=sys.stderr)
         return 1
-    print("Rehearsal configuration checks passed. Confirm the project and disks are unused before startup.")
+    if args.require_unused:
+        print("Rehearsal checks passed. No matching Docker resources found. Confirm the disks are dedicated.")
+    else:
+        print("Rehearsal configuration checks passed. Confirm the project and disks are unused before startup.")
     return 0
 
 

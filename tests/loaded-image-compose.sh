@@ -37,7 +37,11 @@ cleanup() {
     rm -rf -- "$scratch"
     if (( ! status && teardown )); then exit "$teardown"; fi
 }
-compose config --format json | python3 "$root/tests/rehearsal_preflight.py" "$project" "$scratch"
+preflight() {
+    compose config --format json |
+        python3 "$root/tests/rehearsal_preflight.py" "$project" "$scratch" --require-unused
+}
+preflight
 [[ $(compose config --images) == "$tag" ]]
 trap cleanup EXIT
 compose up -d --no-build --pull never
@@ -46,4 +50,9 @@ cid=$(compose ps -q node)
 [[ $(docker inspect --format '{{.Image}}' "$cid") == "$image_id" ]]
 bash "$root/tests/wait-source-health.sh" 22080 setup
 compose exec -T node sh -ec 'test -r /backup/check.txt && test -w /storage && test -w /state'
+if check=$(preflight 2>&1); then
+    echo 'Preflight accepted a project with an existing container' >&2
+    exit 1
+fi
+[[ $check == 'Existing Docker resources use the rehearsal project. Choose a new project name.' ]]
 echo "Compose started the pinned image $tag and reached the setup listener"

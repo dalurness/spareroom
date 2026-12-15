@@ -1,6 +1,6 @@
 # Four-zone SpareRoom rehearsal
 
-This is a **disposable-data test**, not deployment for real backups. The [five-host CI drill](../tests/multihost.mjs) uses one Docker machine. This rehearsal measures the same failure on four independent machines, storage devices and network paths. Separate containers or VMs on one physical box do not count as separate zones. Nobody should connect this test to an existing SpareRoom cluster or mount an existing backup.
+This is a **disposable-data test**, not deployment for real backups. For a simpler healthy-cluster restore without deliberately isolating hosts, use the [friend smoke test](friend-trial.md) instead. The [five-host CI drill](../tests/multihost.mjs) uses one Docker machine. This rehearsal measures the same failure on four independent machines, storage devices and network paths. Separate containers or VMs on one physical box do not count as separate zones. Nobody should connect this test to an existing SpareRoom cluster or mount an existing backup.
 
 ## 1. Assign roles and isolate the rehearsal
 
@@ -26,10 +26,10 @@ sr_compose() { docker compose -p "$COMPOSE_PROJECT_NAME" -f compose.host.yaml "$
 # before "$@" in sr_compose. Set SPAREROOM_INTERVAL=0 in the rehearsal .env.
 set -o pipefail
 sr_compose config --format json |
-    python3 tests/rehearsal_preflight.py "$COMPOSE_PROJECT_NAME" "$REHEARSAL_ROOT"
+    python3 tests/rehearsal_preflight.py "$COMPOSE_PROJECT_NAME" "$REHEARSAL_ROOT" --require-unused
 ```
 
-Do not save or share the raw rendered configuration; it can contain the setup code. The checker does not inspect existing containers, volumes, underlying disks, routing, or the HTTPS certificate. Confirm the recorded project and disks really are dedicated and unused, and test the recovery URL in a browser before disconnecting anything.
+Do not save or share the raw rendered configuration; it can contain the setup code. With `--require-unused`, the checker queries the local Docker engine for older project resources and conflicting volume or network names. It does not change or reserve them. If it refuses, choose a new project name rather than deleting existing Docker resources. Run it only before the first startup, not on a running rehearsal. Confirm the underlying disks are dedicated, and test routing and the HTTPS certificate in a browser before disconnecting anything.
 
 Stop if any bind points to real data, an existing Compose project appears in the configuration, another person must share their credentials, or you would need to bypass a browser certificate warning.
 

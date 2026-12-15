@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from rehearsal_preflight import UnsafeConfig, check
+from rehearsal_preflight import UnsafeConfig, check, check_unused
 
 
 class RehearsalPreflightTest(unittest.TestCase):
@@ -23,6 +23,7 @@ class RehearsalPreflightTest(unittest.TestCase):
             "name": self.project,
             "services": {"node": {
                 "environment": {"BACKUP_INTERVAL": "0", "SPAREROOM_SETUP_CODE": "fixture-private"},
+                "networks": {"default": None},
                 "volumes": [
                     {"type": "volume", "source": "state", "target": "/state"},
                     self.bind("/backup", self.source, True),
@@ -34,6 +35,7 @@ class RehearsalPreflightTest(unittest.TestCase):
                 ],
             }},
             "volumes": {"state": {"name": self.project + "_state"}},
+            "networks": {"default": {"name": self.project + "_default"}},
         }
 
     @staticmethod
@@ -86,6 +88,34 @@ class RehearsalPreflightTest(unittest.TestCase):
             config["services"]["node"]["ports"][index]["host_ip"] = host
             with self.subTest(index=index, host=host), self.assertRaises(UnsafeConfig):
                 check(config, self.project, self.root)
+
+    def test_refuses_external_network(self):
+        self.config["networks"]["default"]["external"] = True
+        with self.assertRaises(UnsafeConfig):
+            check(self.config, self.project, self.root)
+
+    def test_unused_rejects_labeled_resources_and_unlabeled_exact_names(self):
+        def query_with(collision):
+            def query(*args):
+                if args[0] == "context":
+                    return "unix:///var/run/docker.sock"
+                if args[0] == collision and "--quiet" in args:
+                    return "some-id"
+                if args[0] == "volume" and "--format" in args:
+                    return self.project + ("_state" if collision == "exact" else "_state-old")
+                return ""
+            return query
+
+        check_unused(self.config, self.project, query_with(None), {})
+        for collision in ("ps", "volume", "network", "exact"):
+            with self.subTest(collision=collision), self.assertRaises(UnsafeConfig):
+                check_unused(self.config, self.project, query_with(collision), {})
+
+    def test_refuses_remote_engine_before_listing_resources(self):
+        def should_not_query(*args):
+            self.fail("must not query a remote daemon")
+        with self.assertRaises(UnsafeConfig):
+            check_unused(self.config, self.project, should_not_query, {"DOCKER_HOST": "ssh://test"})
 
     def test_cli_does_not_echo_untrusted_config(self):
         node = self.config["services"]["node"]

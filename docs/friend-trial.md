@@ -15,6 +15,8 @@ Pick a founder who will keep their state volume available. Choose three voting m
 3. Put a small text file and a disposable file larger than 4 MiB in each source. Record SHA-256 checksums outside the source. Use `Get-FileHash -Algorithm SHA256` on Windows or `sha256sum` on Linux.
 4. Wait for a completed backup. Change the text file, record the new checksum and back up again. Check **Manage → Overview → Check copies** on each machine. Record the reachable voters and verified zones. Keep going through every page of objects.
 
+This smoke test can run with three sites. For the acceptance drill that disconnects the source and a voter while independently verifying both survivors, use the [four-zone rehearsal](four-zone-rehearsal.md); passing this smoke test is not a substitute.
+
 ## Test the loss of a machine
 
 1. Stop one source service. Keep its volumes intact. Using a fresh browser profile on another trusted machine, sign in to that host's local gateway with the original owner's trial credentials. The gateway operator can change the browser code, so use a unique trial passphrase.
