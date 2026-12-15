@@ -1,4 +1,4 @@
-import {addPage} from './coverage-progress.mjs';
+import {addPage, baselineText} from './coverage-progress.mjs';
 // Served only on the private listener. Never store codes or signed transfers in browser storage.
 const $ = id => document.getElementById(id);
 const wizard = !!$('setup');
@@ -198,6 +198,14 @@ function render() {
       (state.loaded !== state.revision ? '<p class="badge">New roster saved. Open Membership to distribute and reload it.</p>' : '') +
       ({overview, membership, storage})[tab]());
 }
+function downloadText(contents, filename, type) {
+  const a = document.createElement('a');
+  const url = URL.createObjectURL(new Blob([contents], {type}));
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
 function output(action, result) {
   const kind = ({invite:'Invitation', claim:'Claim', prepare:'Move'})[action] || 'Roster';
   const box = $('transfer');
@@ -210,11 +218,7 @@ function output(action, result) {
     '<div class="actions"><button data-copy>Copy</button><button data-download>Download JSON</button></div>';
   $('transfer-text').value = result.output;
   box.querySelector('[data-download]').onclick = () => {
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([result.output], {type:'application/json'}));
-    a.download = 'spareroom-' + kind.toLowerCase() + '.json';
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    downloadText(result.output, 'spareroom-' + kind.toLowerCase() + '.json', 'application/json');
   };
   box.querySelector('[data-copy]').onclick = async e => {
     const button = e.currentTarget;
@@ -251,7 +255,9 @@ async function check(offset) {
         '…</code> ' + bytes(o.bytes) + '<span>' + escape(o.copies.join(', ') || 'No verified copies') +
         '</span><strong>' + o.zones + ' zones</strong></div>').join('') +
       (page.short_page ? note('Slow peer checks shortened this page. Continue to check the remaining objects.') : '') +
-      lossPreview(rows) + (end < total ? '<button data-next="' + end + '">Check next objects</button>' : '');
+      lossPreview(rows) + (end < total ? '<button data-next="' + end + '">Check next objects</button>' :
+        scan.baseline ? '<button data-baseline>Download baseline IDs</button>' +
+          note('Keep this rehearsal file private. It lists ciphertext IDs, not a restore result.') : '');
   } catch (error) {
     scan = null;
     $('coverage').replaceChildren();
@@ -366,6 +372,10 @@ $('admin').onclick = e => {
   const data = e.target.dataset;
   if (data.tab) { tab = data.tab; render(); }
   if (data.next) perform(() => check(Number(data.next)));
+  if ('baseline' in data) {
+    const contents = baselineText(scan);
+    if (contents) downloadText(contents, 'baseline.ids', 'text/plain');
+  }
   if (data.revoke) perform(() => apply('revoke', {pin:data.revoke}));
   if ('refresh' in data) perform(refresh);
 };

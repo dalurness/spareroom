@@ -1,5 +1,7 @@
 // A scan is a sequence of observations, not a simultaneous availability proof.
 const fields = ['none', 'one', 'two_or_more', 'newly_unverified'];
+const BASELINE_LIMIT = 4096;
+const fullId = id => typeof id === 'string' && id.length === 64 && /^[0-9a-f]{64}$/.test(id);
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const fail = () => { throw Error('Snapshot check changed or arrived out of order.'); };
 
@@ -20,5 +22,19 @@ export function addPage(prior, offset, {view, total, objects, zone_loss: rows}) 
     for (const k of fields) merged[k] = counts[k] + (before?.counts[k] ?? 0);
     return {members, counts: merged};
   });
-  return {view, total, checked: offset + objects.length, rows: next};
+  let baseline = null;
+  if (total <= BASELINE_LIMIT && (!prior || prior.baseline)) {
+    const ids = new Set(prior?.baseline);
+    for (const object of objects) {
+      if (!fullId(object?.id) || !count(object.zones) || object.zones < 2 || ids.has(object.id)) break;
+      ids.add(object.id);
+    }
+    if (ids.size === offset + objects.length) baseline = ids;
+  }
+  return {view, total, checked: offset + objects.length, rows: next, baseline};
+}
+
+export function baselineText(scan) {
+  if (!scan?.baseline || scan.checked !== scan.total || scan.baseline.size !== scan.total) return null;
+  return [...scan.baseline].sort().join('\n') + '\n';
 }

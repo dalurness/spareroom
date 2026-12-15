@@ -292,6 +292,7 @@ async function operations(alice,roster,pin) {
   const progress = alice.locator('#coverage-progress');
   const observed = () => progress.innerText().then(text => text.match(/^Checked (\d+) of (\d+) encrypted objects$/));
   const firstPage = await observed();
+  assert.equal(await alice.locator('[data-baseline]').count(), 0, 'partial checks cannot be exported');
   const total = Number(firstPage?.[2]);
   let checked = Number(firstPage?.[1]);
   assert.ok(checked > 0 && checked <= 16 && total > 16);
@@ -304,6 +305,20 @@ async function operations(alice,roster,pin) {
     checked = Number(next[1]);
   }
   assert.equal(checked,total);
+  const exported = alice.waitForEvent('download');
+  await alice.getByRole('button', {name:'Download baseline IDs'}).click();
+  const file = await exported;
+  assert.equal(file.suggestedFilename(), 'baseline.ids');
+  const seq = Number(await alice.inputValue('#check-version'));
+  const signedIndex = await alice.evaluate(async seq => {
+    const result = await fetch('/api', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({op:'index',seq})});
+    if (!result.ok) throw Error('Signed index unavailable');
+    return result.json();
+  },seq);
+  const ids = signedIndex.dependencies.map(object => object.id).sort();
+  assert.equal(ids.length,total);
+  assert.equal(readFileSync(await file.path(),'utf8'), ids.join('\n')+'\n');
   await alice.getByText('Simulate losing one zone (objects checked so far)', {exact:true}).click();
   const loss = alice.locator('#zone-loss li');
   assert.equal(await loss.count(), 3, 'only eligible remote zones');

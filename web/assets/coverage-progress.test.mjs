@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {addPage} from './coverage-progress.mjs';
+import {addPage, baselineText} from './coverage-progress.mjs';
 
 const page = (n, lost, view = 'signed-view') => ({
   view, total: 18, objects: Array(n).fill({}),
@@ -34,4 +34,30 @@ test('rejects duplicates, jumps, changed views, changed totals and inconsistent 
   changed.zone_loss[0].members = ['carol'];
   assert.throws(() => addPage(first, 16, changed));
   assert.throws(() => addPage(first, 16, page(2, 3)));
+});
+
+const digest = i => i.toString(16).padStart(64, '0');
+function protectedPage(offset, size) {
+  return {...page(size, 0), objects: Array.from({length: size}, (_, i) => ({id:digest(i+offset), zones:2}))};
+}
+
+test('formats a complete verified baseline as plain lowercase IDs', () => {
+  const first = addPage(null, 0, protectedPage(0,16));
+  assert.equal(baselineText(first), null);
+  const last = addPage(first, 16, protectedPage(16,2));
+  assert.equal(baselineText(last), Array.from({length:18}, (_, i) => digest(i)).join('\n') + '\n');
+  assert.equal(baselineText(first), null);
+});
+
+test('blocks baseline export for weak, duplicate, invalid or oversized observations', () => {
+  for (const update of [{zones:1}, {id:digest(4)}, {id:'malformed'}, {id:digest(8)+'\n'}]) {
+    const first = protectedPage(0,16);
+    Object.assign(first.objects[8], update);
+    const last = addPage(addPage(null, 0, first), 16, protectedPage(16,2));
+    assert.equal(baselineText(last), null);
+  }
+  const across = addPage(addPage(null, 0, protectedPage(0,16)), 16, protectedPage(15,2));
+  assert.equal(baselineText(across), null);
+  const oversized = addPage(null, 0, {...protectedPage(0,16), total:4097});
+  assert.equal(oversized.baseline, null);
 });
