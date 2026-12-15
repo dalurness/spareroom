@@ -269,6 +269,45 @@ impl RepairCursor {
     }
 }
 
+// Quota migration is a background scan, not the explicit operator drain.
+const BALANCE_REFS_PER_TICK: usize = 64;
+const BALANCE_PAGES_PER_TICK: usize = 8;
+
+#[derive(Default)]
+struct BalanceCursor {
+    source: usize,
+    position: Option<(u64, usize)>,
+    saw_verified: bool,
+}
+impl BalanceCursor {
+    fn position(&mut self, tip: u64, expired: u64) -> Option<(u64, usize)> {
+        let &(seq, offset) = self.position.get_or_insert((tip, 0));
+        (seq > expired).then_some((seq, offset))
+    }
+
+    // Record only completed checks. A selected allocation advances the
+    // cursor before protection so a blocked move cannot starve later ones.
+    fn examined(&mut self, page_len: usize) {
+        let (seq, offset) = self.position.unwrap();
+        self.position = Some(if offset + 1 >= page_len {
+            (seq - 1, 0)
+        } else {
+            (seq, offset + 1)
+        });
+    }
+
+    // Return whether a completed sweep encountered a verified allocation.
+    fn advance_source(&mut self, sources: usize) -> Option<bool> {
+        self.position = None;
+        self.source += 1;
+        if self.source == sources {
+            self.source = 0;
+            return Some(std::mem::take(&mut self.saw_verified));
+        }
+        None
+    }
+}
+
 fn pressure(enabled: bool, occupied: u64, quota: u64) -> bool {
     enabled && occupied > quota
 }
@@ -298,10 +337,11 @@ impl Worker {
 
     // Move at most one published allocation per pass. Exclude staging
     // bytes from the trigger so temporary writes don't force evacuation.
-    fn balance(&self, cursor: &mut usize) -> io::Result<()> {
+    fn balance(&self, cursor: &mut BalanceCursor) -> io::Result<()> {
         let net = &self.nodes[0].net;
         let quota = self.quota.load(Ordering::Acquire);
-        if !pressure(admin::balancing(), self.volume.sample()?.occupied, quota) {
+        if !admin::balancing() || !pressure(true, self.volume.sample()?.occupied, quota) {
+            *cursor = BalanceCursor::default();
             BALANCE.lock().unwrap().1.clear();
             return Ok(());
         }
@@ -311,39 +351,66 @@ impl Worker {
                     .into();
             return Ok(());
         }
-        let mut items = vec![];
-        let mut seen = std::collections::BTreeSet::new();
-        for n in self.nodes.iter().filter(|n| n.eligible(self.slot)) {
-            for seq in (retention::expired(n) + 1..=n.count() as u64).rev() {
-                for obj in &n.page(seq)?.index.dependencies {
-                    if seen.insert((n.namespace, obj.id.clone()))
-                        && !self.resume(n, obj.dep()?)?.is_empty()
-                    {
-                        items.push((n, seq, obj.id.clone()))
+
+        let mut pages = BALANCE_PAGES_PER_TICK;
+        let mut refs = BALANCE_REFS_PER_TICK;
+        while pages > 0 && refs > 0 {
+            let node = &self.nodes[cursor.source];
+            let position = if node.eligible(self.slot) {
+                cursor.position(node.count() as u64, retention::expired(node))
+            } else {
+                None
+            };
+            let Some((seq, start)) = position else {
+                if let Some(saw_verified) = cursor.advance_source(self.nodes.len()) {
+                    if !saw_verified {
+                        BALANCE.lock().unwrap().1 =
+                            "No more verified allocations to move. Staging and unverified files are retained."
+                                .into();
                     }
+                    return Ok(());
+                }
+                continue;
+            };
+            pages -= 1;
+            let page = node.page(seq)?;
+            let dependencies = &page.index.dependencies;
+            if dependencies.is_empty() {
+                cursor.examined(0);
+                continue;
+            }
+            let pending = dependencies.get(start..).ok_or_else(invalid)?;
+            for object in pending.iter().take(refs) {
+                refs -= 1;
+                let receipt = self.resume(node, object.dep()?)?;
+                cursor.examined(dependencies.len());
+                if !receipt.is_empty() {
+                    cursor.saw_verified = true;
+                    return self.move_for_quota(node, seq, object);
                 }
             }
         }
-        if items.is_empty() {
-            BALANCE.lock().unwrap().1 =
-                "No more verified allocations to move. Staging and unverified files are retained."
-                    .into();
-            return Ok(());
+
+        let mut state = BALANCE.lock().unwrap();
+        if state.1.is_empty() || state.1.starts_with("No more verified allocations") {
+            state.1 = "Checking retained allocations for quota migration.".into();
         }
-        let (node, seq, id) = &items[*cursor % items.len()];
-        *cursor = cursor.wrapping_add(1);
-        let page = node.page(*seq)?;
-        let object = page.object(id)?;
+        Ok(())
+    }
+
+    fn move_for_quota(&self, node: &Node, seq: u64, object: &history::Object) -> io::Result<()> {
         let claim = history::claim(node, self.slot, object.dep()?)?;
         let _guard = admin::exclusive()?;
-        if !pressure(
-            admin::balancing(),
-            self.volume.sample()?.occupied,
-            self.quota.load(Ordering::Acquire),
-        ) {
+        if seq <= retention::expired(node)
+            || !pressure(
+                admin::balancing(),
+                self.volume.sample()?.occupied,
+                self.quota.load(Ordering::Acquire),
+            )
+        {
             return Ok(());
         }
-        drain::protect(&self.nodes, node, *seq, object, self.slot)?;
+        drain::protect(&self.nodes, node, seq, object, self.slot)?;
         self.receiver
             .lock()
             .map_err(|_| invalid())?
@@ -730,11 +797,11 @@ pub(super) fn serve(nodes: Nodes) -> io::Result<()> {
         std::thread::scope(|scope| {
             if worker.nodes[0].net.local.is_some() {
                 scope.spawn(|| {
-                    let mut cursor=0;
+                    let mut cursor=BalanceCursor::default();
                     loop {
                         std::thread::sleep(Duration::from_secs(10));
                         retention::process(&worker.nodes[worker.slot]);
-                        if admin::balancing() && worker.balance(&mut cursor).is_err() {
+                        if worker.balance(&mut cursor).is_err() {
                             let message="Waiting for two eligible voter copies, quota and agreement. Retrying automatically.";
                             BALANCE.lock().unwrap().1=message.into();
                         }
@@ -811,6 +878,32 @@ mod tests {
 
         cursor.begin(5);
         assert_eq!(cursor.sequence, 5);
+    }
+
+    #[test]
+    fn balance_cursor_resumes_after_a_candidate_and_rotates_sources() {
+        let mut cursor = BalanceCursor::default();
+        assert_eq!(cursor.position(3, 0), Some((3, 0)));
+        for _ in 0..BALANCE_REFS_PER_TICK {
+            cursor.examined(67);
+        }
+        assert_eq!(cursor.position(8, 0), Some((3, 64)));
+        cursor.examined(67); // A candidate was selected for a move.
+        cursor.saw_verified = true;
+        assert_eq!(cursor.position(8, 0), Some((3, 65)));
+        cursor.examined(67);
+        cursor.examined(67);
+        assert_eq!(cursor.position(8, 1), Some((2, 0)));
+        cursor.examined(0); // Empty page.
+        assert_eq!(cursor.position(8, 1), None); // Now expired.
+        assert_eq!(cursor.advance_source(2), None);
+        assert_eq!(cursor.source, 1);
+        assert_eq!(cursor.position(1, 0), Some((1, 0)));
+        cursor.examined(1);
+        assert_eq!(cursor.position(1, 0), None);
+        assert_eq!(cursor.advance_source(2), Some(true));
+        assert_eq!(cursor.source, 0);
+        assert_eq!(cursor.position(8, 0), Some((8, 0)));
     }
 
     #[test]

@@ -37,7 +37,7 @@ A replacement preserves the three-voter group size. It does not restore lost dat
 
 In **Manage → Storage**, set the quota and opt into **Automatically rebalance when over quota**. The default is off. On a non-voter, a background pass attempts one published allocation at a time when occupied bytes exceed the quota. At zero, enabling the option requests a full drain. The worker waits at least ten seconds between attempts and uses the [same replacement checks as a manual drain](#drain-contributed-storage). Refresh to see the count since startup and any blocking condition. Disable the option to stop future attempts.
 
-Current voters keep protected copies. If a voter needs to shrink, first replace it or add storage. Unverified files, quarantine, staging and filesystem overhead can leave a host over quota. The pass has no guaranteed completion time. Spare capacity on a new host also affects where new uploads go. Equalizing existing healthy copies across hosts remains open.
+Current voters keep protected copies. If a voter needs to shrink, first replace it or add storage. Unverified files, quarantine, staging and filesystem overhead can leave a host over quota. The quota-migration scan checks up to eight snapshot pages and 64 allocation references across all sources per pass. It resumes on the next pass and attempts at most one move. Full-volume accounting and the network checks for that move can still take time. Spare capacity on a new host also affects where new uploads go. Equalizing existing healthy copies across hosts remains open.
 
 ## Limit peer bandwidth
 
