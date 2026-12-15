@@ -4,6 +4,7 @@ mod admin;
 mod drain;
 mod enroll;
 mod quorum;
+mod retention;
 mod rotation;
 use enroll::Member;
 use std::path::PathBuf;
@@ -91,6 +92,8 @@ struct Network {
     retry_after: Vec<AtomicU64>,
     signing: SigningKey,
     voters: Vec<usize>,
+    prior: Vec<Vec<usize>>,
+    barrier: Option<(u64, [u8; 32])>,
     consensus: OnceLock<quorum::Control>,
 }
 
@@ -101,6 +104,7 @@ struct Node {
     scope: Scope,
     dir: PathBuf,
     history: Mutex<Vec<Arc<history::Page>>>,
+    expired: AtomicU64,
 }
 
 fn legacy(name: &str) -> io::Result<Member> {
@@ -120,41 +124,48 @@ fn legacy(name: &str) -> io::Result<Member> {
 impl Network {
     fn open() -> io::Result<Nodes> {
         let role = fs::read_to_string("/state/role")?;
-        let (cluster, members, extra, me, local, retired, revision, voters) = if role == "host" {
-            let enroll::Group {
-                cluster,
-                members,
-                local,
-                retired,
-                revision,
-                voters,
-            } = enroll::roster()?;
-            let me = members[local].clone();
-            (
-                cluster,
-                members,
-                vec![],
-                me,
-                Some(local),
-                retired,
-                revision,
-                voters,
-            )
-        } else {
-            (
-                read("/state/public/cluster")?,
-                LOCAL_WORKERS
-                    .into_iter()
-                    .map(legacy)
-                    .collect::<io::Result<Vec<_>>>()?,
-                vec![legacy("source")?, legacy("recovery")?],
-                legacy(&role)?,
-                None,
-                Default::default(),
-                0,
-                vec![],
-            )
-        };
+        let (cluster, members, extra, me, local, retired, revision, voters, prior, barrier) =
+            if role == "host" {
+                let enroll::Group {
+                    cluster,
+                    members,
+                    local,
+                    retired,
+                    revision,
+                    voters,
+                    prior,
+                    barrier,
+                } = enroll::roster()?;
+                let me = members[local].clone();
+                (
+                    cluster,
+                    members,
+                    vec![],
+                    me,
+                    Some(local),
+                    retired,
+                    revision,
+                    voters,
+                    prior,
+                    barrier,
+                )
+            } else {
+                (
+                    read("/state/public/cluster")?,
+                    LOCAL_WORKERS
+                        .into_iter()
+                        .map(legacy)
+                        .collect::<io::Result<Vec<_>>>()?,
+                    vec![legacy("source")?, legacy("recovery")?],
+                    legacy(&role)?,
+                    None,
+                    Default::default(),
+                    0,
+                    vec![],
+                    vec![],
+                    None,
+                )
+            };
         let signing = SigningKey::from_bytes(&read("/state/signing")?);
         if signing.verifying_key() != me.key()? {
             return Err(invalid());
@@ -187,6 +198,8 @@ impl Network {
             revision,
             retry_after,
             voters,
+            prior,
+            barrier,
             consensus: OnceLock::new(),
         });
         let sources = if local.is_some() {
@@ -213,8 +226,10 @@ impl Network {
                 scope,
                 dir,
                 history: Mutex::new(vec![]),
+                expired: AtomicU64::new(0),
             });
             node.load()?;
+            retention::restore(&node)?;
             nodes.push(node)
         }
         Ok(Arc::new(nodes))

@@ -37,6 +37,7 @@ pub(crate) fn describe() -> io::Result<Value> {
         let group = roster()?;
         view["revision"] = json!(group.revision);
         view["retired"] = json!(group.retired);
+        view["prior"] = json!(group.prior);
         view["voters"] = json!(group.voters);
         view["pending"] = json!(Path::new("/state/next-edit").try_exists()?);
         members = group.members;

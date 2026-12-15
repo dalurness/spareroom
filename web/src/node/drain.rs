@@ -1,7 +1,6 @@
-//! A voluntary zero-quota drain can release non-voter copies only.
-//! Two eligible fixed voters must retain the bytes. A voter can never
-//! execute a release or be retired, so simultaneous drains cannot count
-//! each other as replacements. No snapshot references are retired.
+//! Manual drains and automatic quota migration release non-voter copies.
+//! Two eligible current voters must retain the bytes. Concurrent drains
+//! cannot count one another as replacements. Expiration is separate.
 use super::*;
 use peer::Request;
 use quorum::Decision;
@@ -47,12 +46,14 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
                 history::verify_receipt(node, slot, dep, &receipt)?;
                 bytes += obj.bytes;
                 total += 1;
-                if execute
-                    && node
-                        .rpc(slot, Request::Release(seq, obj.id.clone()), &[])
-                        .is_ok_and(|v| v == b"ok")
-                {
-                    released += 1;
+                if execute {
+                    match node.rpc(slot, Request::Release(seq, obj.id.clone()), &[]) {
+                        Ok(response) if response == b"ok" => released += 1,
+                        Ok(_) => eprintln!("Drain could not confirm release for snapshot {seq}"),
+                        Err(error) => eprintln!(
+                            "Drain could not complete release for snapshot {seq}: {error}"
+                        ),
+                    }
                 }
             }
         }

@@ -221,6 +221,7 @@ enum Edit {
     Add(Member),
     Move(Signed<Relocation>),
     Retire(usize),
+    ReplaceVoter(usize, usize),
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Relocation {
@@ -247,6 +248,54 @@ pub(super) struct Group {
     pub revision: u64,
     pub retired: BTreeSet<usize>,
     pub voters: Vec<usize>,
+    pub prior: Vec<Vec<usize>>,
+    pub barrier: Option<(u64, [u8; 32])>,
+}
+fn continuing(old: &[usize], out: usize) -> io::Result<[usize; 2]> {
+    let pair: [usize; 2] = old
+        .iter()
+        .copied()
+        .filter(|&i| i != out)
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| invalid())?;
+    require(
+        old.len() == 3 && pair[0] != pair[1],
+        "invalid outgoing voter",
+    )?;
+    Ok(pair)
+}
+impl Group {
+    // Each handoff is a log barrier signed by BOTH remaining machines.
+    // The incoming machine has never run Raft and must learn the prefix.
+    fn edit(&mut self, change: &Edit) -> io::Result<()> {
+        if let Edit::ReplaceVoter(out, new) = *change {
+            let keep = continuing(&self.voters, out)?;
+            require(
+                new < self.members.len()
+                    && !self.retired.contains(&new)
+                    && !self.voters.contains(&new)
+                    && !self.prior.iter().any(|set| set.contains(&new)),
+                "choose an active member who has never voted",
+            )?;
+            let next = select_voters(
+                &self.members.iter().map(Member::zone_id).collect::<Vec<_>>(),
+                Some([keep[0], keep[1], new]),
+            )?;
+            self.prior.push(std::mem::replace(&mut self.voters, next));
+        } else {
+            apply_edit(
+                &mut self.members,
+                &mut self.retired,
+                &self.voters,
+                self.cluster,
+                self.revision + 1,
+                change,
+            )?;
+        }
+        self.revision += 1;
+        Ok(())
+    }
 }
 fn apply_edit(
     members: &mut Vec<Member>,
@@ -257,6 +306,7 @@ fn apply_edit(
     edit: &Edit,
 ) -> io::Result<()> {
     match edit {
+        Edit::ReplaceVoter(..) => return Err(invalid()),
         Edit::Add(m) => members.push(m.clone()),
         Edit::Retire(slot) => {
             require(
@@ -295,7 +345,7 @@ fn apply_edit(
 impl Package {
     fn project(&self, root: &Root) -> io::Result<(Group, [u8; 32])> {
         verify(&self.genesis, root.issuer)?;
-        let mut members = self.genesis.data.members.clone();
+        let members = self.genesis.data.members.clone();
         validate_group(&members)?;
         require(
             self.genesis.data.root == *root && members[0].signing == root.issuer,
@@ -305,7 +355,16 @@ impl Package {
             &members.iter().map(Member::zone_id).collect::<Vec<_>>(),
             self.genesis.data.voters,
         )?;
-        let mut retired = BTreeSet::new();
+        let mut group = Group {
+            cluster: root.cluster,
+            members,
+            local: 0,
+            revision: 0,
+            retired: BTreeSet::new(),
+            voters,
+            prior: vec![],
+            barrier: None,
+        };
         let mut previous = [0; 32];
         for (i, step) in self.edits.iter().enumerate() {
             verify(&step.change, root.issuer)?;
@@ -317,28 +376,20 @@ impl Package {
                 previous,
                 &(fingerprint(&self.genesis)?, &step.change),
             )?;
-            decision.verify_members(&members, &voters, &step.votes)?;
-            apply_edit(
-                &mut members,
-                &mut retired,
-                &voters,
-                root.cluster,
-                seq,
-                &step.change.data,
-            )?;
+            decision.verify_members(&group.members, &group.voters, &step.votes)?;
+            if let Edit::ReplaceVoter(out, _) = step.change.data {
+                group.barrier = Some((seq, decision.hash()));
+                require(
+                    continuing(&group.voters, out)?
+                        .iter()
+                        .all(|i| step.votes.contains_key(i)),
+                    "incomplete handoff",
+                )?;
+            }
+            group.edit(&step.change.data)?;
             previous = decision.hash();
         }
-        Ok((
-            Group {
-                cluster: root.cluster,
-                members,
-                local: 0,
-                revision: self.edits.len() as u64,
-                retired,
-                voters,
-            },
-            previous,
-        ))
+        Ok((group, previous))
     }
     fn local(&self, root: &Root, me: &Member) -> io::Result<Group> {
         let (mut group, _) = self.project(root)?;
@@ -364,14 +415,11 @@ impl Package {
         let root = &self.genesis.data.root;
         let (mut group, prev) = self.project(root)?;
         let seq = group.revision + 1;
-        apply_edit(
-            &mut group.members,
-            &mut group.retired,
-            &founder.net.voters,
-            root.cluster,
-            seq,
-            &edit,
-        )?;
+        let required = match edit {
+            Edit::ReplaceVoter(out, _) => Some(continuing(&group.voters, out)?),
+            _ => None,
+        };
+        group.edit(&edit)?;
         let change = sign(edit)?;
         let decision = quorum::Decision::administrative(
             root.cluster,
@@ -383,7 +431,7 @@ impl Package {
         // Persist the exact request before proposing. No second edit can
         // overtake a committed change after a crash or a lost response.
         save("/state/next-edit", &change)?;
-        let votes = decision.certify(founder)?;
+        let votes = decision.certify_with(founder, required)?;
         self.edits.push(Step { change, votes });
         self.replace()?;
         fs::remove_file("/state/next-edit")?;
@@ -505,6 +553,17 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
                     "incorrect move fingerprint",
                 )?;
                 package.extend(Edit::Move(request))?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            "replace-voter" => {
+                let slot = |name: &str| {
+                    group
+                        .members
+                        .iter()
+                        .position(|m| m.name == name)
+                        .ok_or_else(invalid)
+                };
+                package.extend(Edit::ReplaceVoter(slot(get(1)?)?, slot(get(2)?)?))?;
                 return Ok(ExitCode::SUCCESS);
             }
             "retire" => {
@@ -690,6 +749,13 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn handoff_requires_both_continuing_voters() {
+        let old = [0, 1, 2];
+        assert_eq!(continuing(&old, 1).unwrap(), [0, 2]);
+        assert!(continuing(&old, 4).is_err());
+        assert!(continuing(&[0, 1, 1], 1).is_err());
+    }
     #[test]
     fn voters_must_be_three_distinct_slots_and_zones() {
         let zones = ["north", "north", "east", "west"];

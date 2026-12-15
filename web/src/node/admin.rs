@@ -16,6 +16,8 @@ static PREFS: OnceLock<Mutex<Preferences>> = OnceLock::new();
 struct Preferences {
     quota: Option<u64>,
     interval: Option<u64>,
+    #[serde(default)]
+    balance: bool,
 }
 fn env_number(key: &str) -> io::Result<u64> {
     std::env::var(key)
@@ -46,6 +48,13 @@ pub fn quota() -> io::Result<u64> {
         .unwrap_or(max)
         .min(max))
 }
+pub fn balancing() -> bool {
+    PREFS
+        .get()
+        .is_some_and(|p| p.lock().is_ok_and(|c| c.balance))
+        && DRAIN.lock().is_ok_and(|d| d.as_deref() != Some("Running"))
+        && !reloading()
+}
 fn configure(v: &Value) -> io::Result<()> {
     let next = if v["defaults"] == true {
         Preferences::default()
@@ -60,6 +69,7 @@ fn configure(v: &Value) -> io::Result<()> {
         Preferences {
             quota: Some(quota),
             interval: Some(interval),
+            balance: v["balance"] == true,
         }
     };
     let mut current = PREFS
@@ -163,9 +173,12 @@ fn detail(node: Option<&Node>) -> io::Result<Value> {
         info["workers"] = json!(workers);
         info["local"] = json!(net.local);
         info["loaded"] = json!(net.revision);
+        info["retention"] = retention::detail(node)?;
         info["quota"] = json!(quota()?);
         info["maximum"] = json!(env_number("QUOTA_BYTES")?);
         info["interval"] = json!(interval()?);
+        info["balance"] = json!(prefs.balance);
+        info["balanceStatus"] = peer::balance_status()?;
         info["custom"] = json!(prefs.interval.is_some());
         info["drain"] = json!(*DRAIN.lock().map_err(|_| invalid())?);
     }
@@ -306,6 +319,13 @@ pub fn operate(node: Option<&Node>, v: &Value) -> io::Result<Value> {
                 "retire" if founder && text("confirm")? == name()? => {
                     invoke(&["retire", name()?], None)?
                 }
+                "replace" if founder && text("confirm")? == name()? => {
+                    let incoming = text("incoming")?;
+                    if !enroll::label(incoming) {
+                        return Err(invalid());
+                    }
+                    invoke(&["replace-voter", name()?, incoming], None)?
+                }
                 "retry" if founder => invoke(&["retry"], None)?,
                 "move" if founder => invoke(&["move", pin()?], Some(data()?))?,
                 "prepare" => {
@@ -316,6 +336,11 @@ pub fn operate(node: Option<&Node>, v: &Value) -> io::Result<Value> {
                 }
                 "save" => {
                     configure(v)?;
+                    String::new()
+                }
+                "retention" => return retention::preview(home, v),
+                "cancel" => {
+                    retention::cancel()?;
                     String::new()
                 }
                 "coverage" => return coverage(home, v),

@@ -51,7 +51,9 @@ const contents = i => Buffer.from('Private file on ' + hosts[i]);
 console.log('Testing',prefix);
 function docker(args, env = {}, input, fail = false) {
   const p = spawnSync('docker', args, {env:{...process.env,...env},encoding:'utf8',input,timeout:90000});
-  if (fail ? !p.status : p.status !== 0) throw Error('Unexpected docker result: ' + p.stderr.slice(-1400));
+  if (p.error || p.status===null || (fail!=='either' && (fail ? !p.status : p.status!==0))) {
+    throw Error('Unexpected docker result: '+(p.error?.message??p.stderr.slice(-1400)));
+  }
   return p;
 }
 function compose(i, args, input, fail) {
@@ -384,10 +386,25 @@ try {
   await delay(2000);
   const preview=live(4,['drain','preview']).stdout;
   assert.match(preview,/^[1-9]\d* published/);
-  const drain=live(4,['drain','apply']).stdout;
-  assert.match(drain,/[1-9]\d* released/);
+  let released=0;
+  let finished=false;
+  for (let attempt=0;attempt<3;attempt++) {
+    const result=live(4,['drain','apply'],undefined,'either');
+    const counts=result.stdout.match(/^(\d+) published allocations .*?, (\d+) released/m);
+    assert.ok(counts,result.stderr);
+    released+=Number(counts[2]);
+    if (result.status===0) {
+      assert.equal(counts[1],counts[2]);
+      finished=true;
+      break;
+    }
+    assert.match(result.stderr,/drain incomplete/);
+    console.log('Drain kept unverified copies and will retry:',result.stdout.trim());
+    await delay(3500);
+  }
+  assert.ok(finished&&released>0,'Drain must finish with verified replacements');
   assert.match(live(4,['drain','preview']).stdout,/^0 published/);
-  console.log('Drain verified current voter copies and released the outgoing generations.',drain.trim());
+  console.log('Drain verified current voter copies and released',released,'outgoing generations.');
   await carol.close();
   const before=await login(0,0);
   const prior=(await (await request(before,0,{op:'status'})).json()).pages.length;
@@ -402,7 +419,14 @@ try {
   writeFileSync(path(0)+'/alice.txt',postRetirement);
   const vaultStage=resolve('target',prefix,'vault-stage');
   mkdirSync(vaultStage);
-  const vaultVersion=execFileSync('python3',['plugins/vault/export.py',
+  // The exporter needs Linux directory fsync. Use the actual exporter
+  // inside Docker Desktop on Windows with only this fixture tree writable.
+  const vaultVersion=process.platform==='win32' ? docker(['run','--rm','--network','none','--user','10001:10001',
+    '--mount','type=bind,src='+resolve('plugins/vault/export.py')+',dst=/export.py,readonly',
+    '--mount','type=bind,src='+resolve('tests/fixtures/bitwarden-synthetic.csv')+',dst=/test.csv,readonly',
+    '--mount','type=bind,src='+resolve('target',prefix)+',dst=/drill',
+    'python:3.14-slim','python3','/export.py','/test.csv','/drill/alice','/drill/vault-stage']).stdout.trim()
+    : execFileSync('python3',['plugins/vault/export.py',
     'tests/fixtures/bitwarden-synthetic.csv',path(0),vaultStage],{encoding:'utf8'}).trim();
   assert.match(vaultVersion,/^vault-\d{8}T\d{6}Z-[0-9a-f]{32}$/);
   const vaultDirectory=resolve(path(0),vaultVersion);

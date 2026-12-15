@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
-import {mkdirSync, writeFileSync} from 'node:fs';
+import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {setTimeout as wait} from 'node:timers/promises';
 import {chromium} from 'playwright-core';
@@ -58,6 +58,8 @@ async function open(i) {
 async function login(i, owner, create = false, recovery = false) {
   const p = await browser.newPage();
   p.setDefaultTimeout(40000);
+  // Exercise the browser download path without an OS save dialog.
+  await p.addInitScript(()=>{delete window.showSaveFilePicker;});
   p.on('pageerror', err => console.error(err.message));
   await p.goto(origin(i, recovery));
   await p.click('#continue');
@@ -97,6 +99,7 @@ try {
   for (let i=0; i<hosts.length; i++) {
     mkdirSync(source(i),{recursive:true});
     writeFileSync(source(i)+'/dashboard.txt', 'Synthetic browser setup ' + hosts[i]);
+    if (i===4) writeFileSync(source(i)+'/shared.txt','retained shared chunk');
     projects.unshift(i);
     compose(i,'up','-d','--no-build');
     let ready = false;
@@ -201,6 +204,121 @@ try {
     method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({op:'admin',action:'invite',name:'test'}),
   })).status),400);
   console.log('Existing group approved a fifth host, which published a backup and could not issue invitations.');
+
+  // Remove a voter before the handoff. The two continuing voters must
+  // persist the barrier and the incoming voter must learn the old log.
+  const coordinator = await login(0,0);
+  await coordinator.click('#manage');
+  await coordinator.click('[data-tab=membership]');
+  compose(3,'stop','-t','1','node');
+  await coordinator.selectOption('#do-replace [name=name]','dan');
+  await coordinator.selectOption('#do-replace [name=incoming]','eve');
+  await submit(coordinator,'replace',{confirm:'dan'});
+  const handoff = JSON.parse(await transfer(coordinator));
+  assert.deepEqual(Object.keys(handoff.edits.at(-1).votes),['0','2']);
+  await submit(coordinator,'send');
+  assert.match(await coordinator.textContent('#notice'),/retry for dan$/);
+  await submit(coordinator,'activate');
+  await wait(8500);
+  const promoted = await login(4,4);
+  const call = (p,data) => p.evaluate(async input => {
+    const response=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(input)});
+    return response.ok ? response.json() : {failure:response.status};
+  },data);
+  const status = p => call(p,{op:'status'});
+  const until = async (check,description,ms=40000) => {
+    const end=Date.now()+ms;
+    while(Date.now()<end){
+      if(await check())return;
+      await wait(1200);
+    }
+    throw Error('Timed out waiting for '+description);
+  };
+  await until(async ()=>(await status(promoted)).job!=='Backing up','post-handoff catch-up');
+  const old = await status(promoted);
+  assert.equal(old.peers[4].voter,true);
+  assert.equal(old.peers[3].voter,false);
+  const chunks = async seq => (await call(promoted,{op:'index',seq})).dependencies.filter(d=>d.kind===1).map(d=>d.id);
+  assert.equal((await chunks(1)).length,2);
+  // One continuing voter also goes offline. A new publication now needs Eve.
+  compose(2,'stop','-t','1','node');
+  writeFileSync(source(4)+'/dashboard.txt','new file after voter replacement');
+  await call(promoted,{op:'backup'});
+  await until(async () => {
+    const s=await status(promoted);
+    return s.job==='Complete' && s.pages.length>old.pages.length;
+  },'new voter to certify a snapshot',55000);
+  const baseline=(await status(promoted)).pages.length;
+  // The first degraded backup can legitimately re-encrypt a chunk whose
+  // previous replicas went offline. Compare two captures on the same pair.
+  const first=await chunks(baseline);
+  writeFileSync(source(4)+'/dashboard.txt','second version on the surviving pair');
+  await call(promoted,{op:'backup'});
+  await until(async () => {
+    const s=await status(promoted);
+    return s.job==='Complete' && s.pages.length>baseline;
+  },'retention fixture',55000);
+  const newest=(await status(promoted)).pages.length;
+  const latest=await chunks(newest);
+  const shared=first.filter(id=>latest.includes(id));
+  const unique=first.filter(id=>!latest.includes(id));
+  assert.equal(shared.length,1);
+  assert.equal(unique.length,1);
+  compose(2,'start','node');
+  console.log('Replaced an offline voter and published with the promoted voter and one survivor.');
+  await wait(6500);
+  await promoted.click('#manage');
+  await promoted.click('[data-tab=storage]');
+  const plan=async()=>submit(promoted,'retention',{keep:'1',grace:'1'});
+  const schedule=async()=>submit(promoted,'expire',{confirm:'eve',password:passwords[4]});
+  await plan();
+  await submit(promoted,'expire',{confirm:'eve',password:secret()},true);
+  await schedule();
+  await submit(promoted,'cancel');
+  await plan();
+  await schedule();
+  assert.equal((await status(promoted)).expired,0);
+  console.log('Owner proof, cancellation and grace period verified.');
+  const worker=await login(1,1);
+  await worker.click('#manage');
+  await worker.click('[data-tab=storage]');
+  await worker.check('#do-save [name=balance]');
+  await submit(worker,'save',{quota:'1',interval:'0'});
+  const info=p=>call(p,{op:'admin',action:'info'});
+  await until(async () => (await info(worker)).balanceStatus?.moved>0,'a quota-triggered release');
+  console.log('Automatic migration released an allocation after a nonzero quota reduction.');
+  await until(async () => (await status(promoted)).expired===newest-1,'signed tombstone',95000);
+  assert.ok((await call(promoted,{op:'index',seq:1})).failure);
+  const files=()=>[0,1,2].map(i=>docker(['exec',address(i),'find','/storage/chunks','-type','f']));
+  await until(async()=>files().every(list=>!list.includes(unique[0])),'exclusive chunk reclamation',55000);
+  assert.ok(files().filter(list=>list.includes(shared[0])).length>=2);
+  const survivor=await login(0,4,false,true);
+  await survivor.locator('.file').filter({hasText:'shared.txt'}).waitFor();
+  assert.equal(await survivor.locator('#versions option').count(),1);
+  const download=survivor.waitForEvent('download');
+  await survivor.locator('.file').filter({hasText:'shared.txt'}).getByRole('button').click();
+  assert.equal(readFileSync(await (await download).path(),'utf8'),'retained shared chunk');
+  console.log('Reclaimed only expired ciphertext and restored a shared chunk through a different gateway.');
+  // Restore previously expired plaintext on the source. A restarted voter
+  // must preserve its log and expiration, and allocate fresh ciphertext.
+  writeFileSync(source(4)+'/dashboard.txt','new file after voter replacement');
+  compose(4,'restart','-t','1','node');
+  await until(async () => {
+    try { return (await (await fetch(origin(4)+'/healthz')).text()).trim()==='ok'; }
+    catch { return false; }
+  }, 'restarted voter');
+  const restarted=await login(4,4);
+  await until(async () => {
+    const s=await status(restarted);
+    if (s.job==='Complete' && s.pages.length>newest) return true;
+    if (s.job!=='Backing up') await call(restarted,{op:'backup'});
+    return false;
+  },'publication after restarting the new voter',65000);
+  const finalState=await status(restarted);
+  assert.equal(finalState.expired,newest-1);
+  const again=await call(restarted,{op:'index',seq:finalState.pages.length});
+  assert.ok(!again.dependencies.some(d=>d.id===unique[0]));
+  console.log('Voter restart preserved expiration and reintroduced content used a new allocation.');
 } catch (e) {
   for (const i of projects) {
     try { console.error(execFileSync('docker',['logs','--tail','6',address(i)],{encoding:'utf8'})); } catch {}

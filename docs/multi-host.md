@@ -50,7 +50,7 @@ docker compose -f compose.host.yaml -f compose.volume.yaml up -d --build
 1. Open [the private dashboard](http://localhost:8000) on each host using its configured port. Check the origin, acknowledge the warning and enter the code. Choose a permanent lowercase username, the reachable peer address including its port and an optional shared zone. Hosts in the same failure domain must enter the same zone. Blank means an independent owner zone.
 2. On exactly one host choose **Create cluster**. Make one invitation per username. Save each immediately and send it privately to the intended friend. Send the cluster fingerprint through a separate authenticated channel. Invitations expire after 24 hours. Revoke a lost invitation and issue another.
 3. On each joining host, import the invitation JSON, check the cluster fingerprint and create a signed claim. Send that claim back. Confirm the device fingerprint with the founder independently. The founder enters it when approving the claim.
-4. The founder chooses exactly three reliable machines in distinct zones and seals the roster. The founder can be a non-voter. The chosen voters stay fixed. Two of the three machines must agree to commit new decisions. Keep the founder available for membership changes.
+4. The founder chooses exactly three reliable machines in distinct zones and seals the roster. The founder can be a non-voter. The founder can later [replace a single voter](operations.md#replace-one-voter) with both continuing voters online. Two of the three machines must agree to commit new decisions. Keep the founder available for membership changes.
 5. Send the signed roster to every approved host. Each joining host imports it. Click **Start host** on each machine. Once the hosts are online, accept the warning again, use the **same local installation code** and choose a separate strong passphrase. Finish the [backup and recovery check](#start-back-up-and-recover).
 6. Remove the setup variable from each local `.env` after account creation. The saved roster disables browser enrollment and creating the account consumes the setup file. Recreating the container at the next maintenance window removes the old variable from its environment. Keep state intact. Use **Manage** on your own private dashboard for [ongoing operations](operations.md#manage-in-the-browser).
 
@@ -120,7 +120,7 @@ sr_node approve CAROL_DEVICE_FINGERPRINT < carol.claim
 sr_node seal > friends.roster
 ```
 
-Include all initial voters **before** sealing. Hosts added later cannot vote. To choose three voters explicitly, replace the last command with `sr_node seal alice bob carol > friends.roster` using your preferred names from three distinct zones. Without names, the CLI chooses the first three distinct zones, starting with the founder and continuing in login order. Existing rosters keep their original voters. The founder installs the signed roster at seal time. Recover the public file with `sr_node export > friends.roster`. Send it privately to the other participants. Each non-founder runs
+Include all initial voters **before** sealing. Later additions join as non-voters until explicitly promoted. To choose three voters explicitly, replace the last command with `sr_node seal alice bob carol > friends.roster` using your preferred names from three distinct zones. Without names, the CLI chooses the first three distinct zones, starting with the founder and continuing in login order. Existing rosters keep their original voters. The founder installs the signed roster at seal time. Recover the public file with `sr_node export > friends.roster`. Send it privately to the other participants. Each non-founder runs
 
 ```sh
 sr_node install < friends.roster
@@ -157,7 +157,7 @@ The [five-host CI drill](https://github.com/dalurness/spareroom/actions/runs/493
 
 - The source signs each snapshot. Publication requires signed receipts from two distinct remote zones per object, a committed Raft decision with two voter signatures and two remote history acknowledgments before the source reports completion. Zone labels are self-reported. Check physical separation yourself.
 - A minority cannot publish. Keep the pending state and bring back the **original** voters. Retry **Back up now** to finish the pending snapshot, then run again to capture subsequent changes. A completed snapshot still depends on surviving readable ciphertext. Metadata targets three copies when available.
-- Repairs copy verified ciphertext without owner credentials, including during a partition. Excess replicas can remain. Lowering a quota limits new writes. There is no automatic drain, cleanup or retention expiration. Monitor free space on the separate state volume too. History and the consensus log grow without compaction.
+- Repairs copy verified ciphertext without owner credentials, including during a partition. Excess replicas can remain. Lowering a quota limits new writes. Use [automatic quota rebalancing](operations.md#rebalance-contributed-storage) or [schedule a specific expiration](operations.md#expire-older-snapshots) in Storage. Both default to off. Monitor free space on the separate state volume too. History and the consensus log grow without compaction.
 - Use `sr_compose stop` and `sr_compose start` to pause and resume. Keep the state volume and storage together. Never clone a voter, delete its journal, rerun initialization to recover, or use `down -v`. Protect local state like the original files. It contains identity keys and local reuse keys.
 - TLS leaf certificates expire after 825 days. There is no automatic renewal. Use [the signed move procedure](operations.md#move-a-host-or-renew-its-tls-certificate) to renew a pin before expiry. Voters and the founder must be trusted to follow the protocol. Raft assumes crash failures and partitions. Malicious voters are outside its threat model.
 
@@ -169,7 +169,7 @@ Allocation identifiers derive from SHA-256 over ASCII `SpareRoomAllocation`, byt
 
 ### Administrative decision streams
 
-Existing snapshot decisions omit `data` and use source slots 0 through 31. Administrative decisions use the same signed framing with a compact JSON string in `data`. Both digest fields contain SHA-256 of the UTF-8 bytes of that string. The original three voters stay fixed. A decision needs two distinct voter signatures. The Raft projection rejects a sibling at a previously committed sequence.
+Existing snapshot decisions omit `data` and use source slots 0 through 31. Administrative decisions use the same signed framing with a compact JSON string in `data`. Both digest fields contain SHA-256 of the UTF-8 bytes of that string. A voter handoff changes one slot at a time. A decision needs two distinct voter signatures. The Raft projection rejects a sibling at a previously committed sequence.
 
 | Stream | Signer | Meaning |
 | --- | --- | --- |
@@ -178,6 +178,7 @@ Existing snapshot decisions omit `data` and use source slots 0 through 31. Admin
 | 65–96 | Outgoing worker | A [drain release](operations.md#drain-contributed-storage) for one exact allocation and roster revision |
 | 97 | Founder | Issuance of a signed invitation containing a challenge public key |
 | 98 | Founder | Acceptance of one signed device claim or cancellation of that invitation |
+| 99–130 | Account’s source | Owner-signed prefix expiration, sequenced by the final snapshot to retire |
 
 The independent release and invitation decisions use the first eight bytes of the transfer ID or challenge public key as an unsigned big-endian sequence, mapping zero to one. A collision blocks a conflicting change. Complete identities and signature checks remain mandatory. With explicit selection, the signed founding data contains `voters`, an array of three zero-based member slots in different zones. Omitting it preserves the original signed representation and deterministic selection. Upgrade every host before using explicit selection. The old on-disk roster has no edits. Later versions append signed changes and voter certificates. The roster size limit is 1 MiB. Keep a current copy, including after TLS moves.
 

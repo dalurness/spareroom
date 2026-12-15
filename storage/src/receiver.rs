@@ -289,8 +289,9 @@ impl Receiver {
         }
     }
 
-    /// Only call with a quorum-committed authorization after rechecking the
-    /// two independent survivors. Writers share the same exclusive receiver.
+    /// Requires a committed authorization. Recheck both survivors for a
+    /// move, or prove the absence of retained and in-flight references for
+    /// an owner-authorized expiration. Writers share this exclusive receiver.
     pub fn release(&self, claim: Receipt) -> Result<(), ReceiveError> {
         self.check_scope(claim)?;
         if !matches!(self.lookup(claim)?, Transfer::Complete(_)) {

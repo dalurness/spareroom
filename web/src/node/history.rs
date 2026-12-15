@@ -224,6 +224,7 @@ struct Uploads<'a> {
     objects: BTreeMap<[u8; 32], Object>,
     logical: u64,
     ordinal: usize,
+    available: Vec<u64>,
 }
 impl<'a> Uploads<'a> {
     fn open(node: &'a Node) -> io::Result<Self> {
@@ -236,8 +237,26 @@ impl<'a> Uploads<'a> {
         ) STRICT;",
             )
             .map_err(io::Error::other)?;
+        // Sample headroom once per capture and debit successful writes.
+        // Worker admission still enforces real disk and reservation limits.
+        let available = node
+            .workers()
+            .map(|i| {
+                if node.net.local.is_none() || !node.eligible(i) {
+                    return 0;
+                }
+                node.status(i)
+                    .map(|s| {
+                        s.quota
+                            .saturating_sub(s.occupied.saturating_add(s.temporary))
+                            .min(s.free)
+                    })
+                    .unwrap_or(0)
+            })
+            .collect();
         Ok(Self {
             node,
+            available,
             cache,
             objects: BTreeMap::new(),
             logical: 0,
@@ -257,8 +276,15 @@ impl<'a> Uploads<'a> {
         let mut receipts = BTreeMap::new();
         let mut zones = std::collections::BTreeSet::new();
         let count = self.node.net.members.len();
-        for n in self.node.workers() {
-            let slot = (self.ordinal + n) % count;
+        let mut order: Vec<_> = self
+            .node
+            .workers()
+            .map(|n| (self.ordinal + n) % count)
+            .collect();
+        if body.is_some() && self.node.net.local.is_some() {
+            order.sort_by_key(|&i| std::cmp::Reverse(self.available[i]));
+        }
+        for slot in order {
             if !self.node.eligible(slot) || zones.contains(&self.node.zone(slot)) {
                 continue;
             }
@@ -271,6 +297,9 @@ impl<'a> Uploads<'a> {
                 && verify_receipt(self.node, slot, dep, &signed).is_ok()
             {
                 zones.insert(self.node.zone(slot));
+                if body.is_some() {
+                    self.available[slot] = self.available[slot].saturating_sub(dep.bytes);
+                }
                 receipts.insert(slot, hex(&signed));
             }
             if receipts.len() == 3 || (dep.kind == ObjectKind::Chunk && receipts.len() == 2) {
@@ -523,6 +552,10 @@ impl Node {
         Ok(())
     }
     pub fn backup(&self) -> io::Result<()> {
+        let _capture = retention::CAPTURE.lock().map_err(|_| invalid())?;
+        if retention::blocked() {
+            return Err(io::Error::other("Waiting for the expiration commit."));
+        }
         if !self.home() {
             return Err(invalid());
         }
