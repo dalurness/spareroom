@@ -14,7 +14,9 @@ pub(super) enum Request {
     Page(u64),
     Publish,
     Raft,
+    RaftEpoch(usize),
     Attest,
+    Expiration,
     Credential(u64),
     Cached(u64),
     Cache,
@@ -119,7 +121,7 @@ impl Network {
         peer_tls::peer_leaf(&stream.conn, &decode(&worker.cert)?)?;
         let bound = match request {
             Request::Page(_) => MAX_INDEX,
-            Request::Credential(_) | Request::Cached(_) => 65536,
+            Request::Expiration | Request::Credential(_) | Request::Cached(_) => 65536,
             Request::Get(..) => spareroom_protocol::envelope::MAX_ENVELOPE,
             _ => 1024,
         };
@@ -164,6 +166,14 @@ impl Node {
         Ok(data)
     }
 }
+fn pressure(enabled: bool, occupied: u64, quota: u64) -> bool {
+    enabled && occupied > quota
+}
+static BALANCE: Mutex<(u64, String)> = Mutex::new((0, String::new()));
+pub fn balance_status() -> io::Result<serde_json::Value> {
+    let state = BALANCE.lock().map_err(|_| invalid())?;
+    Ok(serde_json::json!({"moved":state.0,"message":state.1}))
+}
 struct Worker {
     nodes: Nodes,
     slot: usize,
@@ -183,6 +193,81 @@ impl Worker {
         Ok(signed)
     }
 
+    // Move at most one published allocation per pass. Exclude staging
+    // bytes from the trigger so temporary writes don't force evacuation.
+    fn balance(&self, cursor: &mut usize) -> io::Result<()> {
+        let net = &self.nodes[0].net;
+        let quota = self.quota.load(Ordering::Acquire);
+        if !pressure(admin::balancing(), self.volume.sample()?.occupied, quota) {
+            BALANCE.lock().unwrap().1.clear();
+            return Ok(());
+        }
+        if net.voters.contains(&self.slot) {
+            BALANCE.lock().unwrap().1 =
+                "A voter cannot release protected copies. Increase capacity or replace this voter."
+                    .into();
+            return Ok(());
+        }
+        let mut items = vec![];
+        let mut seen = std::collections::BTreeSet::new();
+        for n in self.nodes.iter().filter(|n| n.eligible(self.slot)) {
+            for seq in (retention::expired(n) + 1..=n.count() as u64).rev() {
+                for obj in &n.page(seq)?.index.dependencies {
+                    if seen.insert((n.namespace, obj.id.clone()))
+                        && !self.resume(n, obj.dep()?)?.is_empty()
+                    {
+                        items.push((n, seq, obj.id.clone()))
+                    }
+                }
+            }
+        }
+        if items.is_empty() {
+            BALANCE.lock().unwrap().1 =
+                "No more verified allocations to move. Staging and unverified files are retained."
+                    .into();
+            return Ok(());
+        }
+        let (node, seq, id) = &items[*cursor % items.len()];
+        *cursor = cursor.wrapping_add(1);
+        let page = node.page(*seq)?;
+        let object = page.object(id)?;
+        let claim = history::claim(node, self.slot, object.dep()?)?;
+        let _guard = admin::exclusive()?;
+        if !pressure(
+            admin::balancing(),
+            self.volume.sample()?.occupied,
+            self.quota.load(Ordering::Acquire),
+        ) {
+            return Ok(());
+        }
+        drain::protect(&self.nodes, node, *seq, object, self.slot)?;
+        self.receiver
+            .lock()
+            .map_err(|_| invalid())?
+            .release(claim)
+            .map_err(io::Error::other)?;
+        let mut state = BALANCE.lock().unwrap();
+        state.0 += 1;
+        state.1 = "Rebalancing toward the local quota.".into();
+        Ok(())
+    }
+    fn reclaim(&self, node: &Node) -> io::Result<()> {
+        if node.home() || !node.eligible(self.slot) {
+            return Ok(());
+        }
+        node.sync()?;
+        let Some(through) = retention::refresh(node)? else {
+            return Ok(());
+        };
+        for (_, dep) in retention::unused(node, through)?.values() {
+            let claim = history::claim(node, self.slot, *dep)?;
+            let receiver = self.receiver.lock().map_err(|_| invalid())?;
+            if receiver.resume(claim).is_ok() {
+                receiver.release(claim).map_err(io::Error::other)?;
+            }
+        }
+        Ok(())
+    }
     fn repair(&self, node: &Node) -> io::Result<()> {
         if node.home() {
             return Ok(());
@@ -192,7 +277,7 @@ impl Worker {
             return Ok(());
         }
         let mut seen = std::collections::BTreeSet::new();
-        for seq in (1..=node.count() as u64).rev() {
+        for seq in (retention::expired(node) + 1..=node.count() as u64).rev() {
             let page = node.page(seq)?;
             for object in &page.index.dependencies {
                 let dep = object.dep()?;
@@ -343,6 +428,11 @@ impl Worker {
             sender == net.members.len()
         };
         let request: Request = serde_json::from_slice(&receive(&mut stream, 256)?)?;
+        let request = match request {
+            Request::Raft if !net.prior.is_empty() => return Err(invalid()),
+            Request::RaftEpoch(epoch) if epoch == net.prior.len() && epoch > 0 => Request::Raft,
+            other => other,
+        };
         let bound = match request {
             Request::Update if sender == 0 && net.local.is_some() => 1024 * 1024,
             Request::Raft if net.voters.contains(&sender) && net.local.is_some() => 2 * 1024 * 1024,
@@ -366,6 +456,9 @@ impl Worker {
                 .get()
                 .ok_or_else(invalid)?
                 .attest(&self.nodes, node, &body)?,
+            Request::Expiration if net.local.is_some() => {
+                net.consensus.get().ok_or_else(invalid)?.expiration(node)?
+            }
             Request::Credential(seq) if net.local.is_some() => net
                 .consensus
                 .get()
@@ -493,6 +586,29 @@ pub(super) fn serve(nodes: Nodes) -> io::Result<()> {
     // Bound concurrent frames and filesystem work, including unauthenticated handshakes.
     std::thread::spawn(move || {
         std::thread::scope(|scope| {
+            if worker.nodes[0].net.local.is_some() {
+                scope.spawn(|| {
+                    let mut cursor=0;
+                    loop {
+                        std::thread::sleep(Duration::from_secs(10));
+                        retention::process(&worker.nodes[worker.slot]);
+                        if admin::balancing() && worker.balance(&mut cursor).is_err() {
+                            let message="Waiting for two eligible voter copies, quota and agreement. Retrying automatically.";
+                            BALANCE.lock().unwrap().1=message.into();
+                        }
+                    }
+                });
+                scope.spawn(|| {
+                    loop {
+                        std::thread::sleep(Duration::from_secs(20));
+                        for n in worker.nodes.iter() {
+                            if let Err(e) = worker.reclaim(n) {
+                                eprintln!("Expiration pending: {e}");
+                            }
+                        }
+                    }
+                });
+            }
             scope.spawn(|| {
                 loop {
                     std::thread::sleep(Duration::from_secs(45));
@@ -519,6 +635,13 @@ pub(super) fn serve(nodes: Nodes) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn balancing_needs_opt_in_and_real_pressure() {
+        assert!(!super::pressure(false, 100, 0));
+        assert!(!super::pressure(true, 100, 100));
+        assert!(super::pressure(true, 100, 99));
+        assert!(super::pressure(true, 1, 0));
+    }
     use super::*;
     #[test]
     fn frames_reject_overflow_and_short_payloads_before_dispatch() {

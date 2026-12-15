@@ -512,11 +512,28 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
     }
     if op == "rotate" && source && !public && net.local.is_some() {
         let _guard = admin::exclusive()?;
+        if retention::scheduled() {
+            return Err(io::Error::other(
+                "Finish or cancel expiration before rotating credentials.",
+            ));
+        }
         let prepared = current.prepare(node, serde_json::from_value(input["change"].clone())?)?;
         drop(auth);
         return Ok(match prepared.commit(node) {
             Ok(copies) => reply(public, json!({"copies":copies}), None, 0)?,
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        });
+    }
+    if op == "admin" && input["action"] == "expire" && !public && source && net.local.is_some() {
+        let _guard = admin::exclusive()?;
+        let result = retention::schedule(node, &input, current.owner_key()?);
+        return Ok(match result {
+            Ok(()) => Json(json!({})).into_response(),
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":e.to_string()})),
+            )
+                .into_response(),
         });
     }
     drop(auth);
@@ -555,6 +572,10 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
             } else {
                 "Read-only recovery".to_string()
             };
+            if !source {
+                let _ = retention::refresh(node);
+            }
+            let expired = retention::expired(node);
             let count = node.visible_count();
             let history = node.history.lock().unwrap();
             let pages: Vec<_> = history
@@ -569,14 +590,14 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
                     })
                 })
                 .collect();
-            Ok(
-                Json(json!({"pages":pages,"job":job,"workers":workers,"peers":peers}))
-                    .into_response(),
+            Ok(Json(
+                json!({"expired":expired,"pages":pages,"job":job,"workers":workers,"peers":peers}),
             )
+            .into_response())
         }
         "index" | "object" => {
             let seq = input["seq"].as_u64().ok_or_else(invalid)?;
-            if seq > node.visible_count() as u64 {
+            if seq <= retention::expired(node) || seq > node.visible_count() as u64 {
                 return Err(invalid());
             }
             let page = node.page(seq)?;

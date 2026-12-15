@@ -4,9 +4,11 @@ SpareRoom backs up a read-only folder to encrypted storage on friends' servers. 
 
 **[Set up a multi-host group](docs/multi-host.md)** with [one container per machine](compose.host.yaml). Use 3–32 hosts across at least three independent zones, reachable on a private network. Enrollment requires signed invitations and fingerprint checks. Use [browser setup](docs/multi-host.md#set-up-in-the-browser) to choose three Raft voters in distinct zones before sealing. New snapshots need a voting majority. Existing certified backups can be read without the source or a leader if the objects survive.
 
-**[Manage an existing group](docs/operations.md)** to add a host, move an intact device to new hardware, renew its TLS certificate, change a passphrase, drain contributed storage or retire a non-voter. Open **Manage** on your private host to invite members, distribute signed updates, check snapshot copies and change your storage quota and backup schedule. Applying a roster update restarts the service. The three voter identities stay fixed.
+**[Manage an existing group](docs/operations.md)** to add a host, move an intact device to new hardware, renew its TLS certificate, change a passphrase, drain contributed storage or retire a non-voter. Open **Manage** on your private host to invite members, distribute signed updates, check snapshot copies and change your storage quota and backup schedule. Applying a roster update restarts the service. The founder can [replace one voter](docs/operations.md#replace-one-voter) with approval from both continuing voters. Owners can [rebalance contributed storage](docs/operations.md#rebalance-contributed-storage) and [expire older snapshots](docs/operations.md#expire-older-snapshots) after a preview and grace period.
 
-**Early release for disposable data.** Keep independent backups. Each host has one owner and one device. Lost voter state cannot be replaced. Snapshot expiration, migration after key compromise and independent security review remain open.
+**Early release for disposable data.** Keep independent backups. Each host has one owner and one device. Losing the founder blocks roster changes. Losing two voting states blocks publication. Key compromise migration and independent security review remain open.
+
+For a first test with friends, use the [private trial checklist](docs/friend-trial.md). Four locations let you try a voter handoff and keep two remote storage zones available during one outage.
 
 ## Try it on one machine
 
@@ -39,7 +41,7 @@ Use a current Edge or Chrome for streaming saves. Browsers without a save picker
 - Run `docker compose ps` and `docker compose logs --tail 50` to inspect the cluster. The source and gateway expose `/healthz` for liveness only.
 - Run `docker compose stop` and `docker compose start` to pause and resume. Rebuild with `docker compose build source` followed by `docker compose up -d`. Never remove the named volumes or run `docker compose down -v` on a cluster you intend to keep. Initialization refuses nonempty state.
 - The read-only bind must exist and be readable by UID 10001. Use stable directory trees. Missing, empty or unstable sources can pause a run. Links and special files are skipped. Nested mounts are rejected. Changes on the host during a scan can still yield an inconsistent view. Use a filesystem snapshot or atomic export for changing data.
-- Every completed snapshot stays in history. Unchanged chunks can be reused after workers verify the bytes and return signed receipts. New metadata, interrupted writes and abandoned reservations on disk can consume space. No automatic deletion or quota drain runs. Storage usage includes filesystem blocks and staging files. State volumes are separate.
+- Every completed snapshot stays in history by default. Unchanged chunks can be reused after workers verify the bytes and return signed receipts. New metadata, interrupted writes and abandoned reservations on disk can consume space. The single-machine deployment has no automatic deletion or quota drain. Storage usage includes filesystem blocks and staging files. State volumes are separate.
 - After a worker outage, surviving workers check the history and repair missing encrypted copies approximately every 45 seconds, subject to quota. Verify with `docker compose logs worker1 worker2 worker3`. An offline worker, a full disk or corruption can still make an object unavailable. The worker repair counter resets on restart.
 - For a local outage drill, wait for a completed backup, run `docker compose stop source worker1`, then restore through port 8001. Bring the services back with `docker compose start worker1 source`.
 
@@ -65,14 +67,14 @@ tests/node_modules/.bin/playwright-core install --with-deps chromium
 bash tests/container.sh
 ```
 
-For the [five-host drill](tests/multihost.mjs), use the same browser dependencies, Docker and free loopback ports 18400–18404, 18500–18504 and 18600–18604. The drill enrolls four hosts, adds a fifth, exercises signed changes and tests recovery under failure. Independent Compose projects communicate through a TCP forwarder on separate bridges. The test creates disposable data and removes the test containers and volumes.
+For the [five-host drill](tests/multihost.mjs), use the same browser dependencies, Docker and free loopback ports 18400–18404, 18500–18504 and 18600–18604. The vault fixture uses Python 3 on Linux or the Docker image `python:3.14-slim` on Windows. The drill enrolls four hosts, adds a fifth, exercises signed changes and tests recovery under failure. Independent Compose projects communicate through a TCP forwarder on separate bridges. The test creates disposable data and removes the test containers and volumes.
 
 ```sh
 docker build -t spareroom:host .
 node tests/multihost.mjs
 ```
 
-Run `node tests/dashboard.mjs` against the same image to [set up four separate hosts through the browser](tests/dashboard.mjs), select voters, test both recovery boundaries, check receipts, drain storage, roll out a TLS change and add a fifth host. Reserve loopback ports 18700–18704, 18800–18804 and 18900–18904.
+Run `node tests/dashboard.mjs` against the same image to [set up four separate hosts through the browser](tests/dashboard.mjs), select voters, test both recovery boundaries, check receipts, drain storage, roll out a TLS change, add a fifth host, replace a voter, migrate over-quota data and reclaim expired objects while restoring a shared chunk. Reserve loopback ports 18700–18704, 18800–18804 and 18900–18904.
 
 See [local formats and limitations](docs/local-cluster.md), the [design](DESIGN.md), [roadmap](ROADMAP.md) and [development checks](AGENTS.md). The placement simulator remains a test and research tool. The running services use real files, sockets and receipts.
 

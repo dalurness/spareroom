@@ -71,13 +71,14 @@ impl Decision {
     fn issuer(&self) -> io::Result<usize> {
         match (self.source, &self.data) {
             (0..=31, None) => Ok(self.source),
-            (32..=98, Some(s))
+            (32..=130, Some(s))
                 if <[u8; 32]>::from(Sha256::digest(s.as_bytes())) == self.head
                     && self.head == self.page =>
             {
                 Ok(match self.source {
                     32 | 97 | 98 => 0,
                     33..=64 => self.source - 33,
+                    99..=130 => self.source - 99,
                     _ => self.source - 65,
                 })
             }
@@ -110,7 +111,12 @@ impl Decision {
         net: &Network,
         cert: &BTreeMap<usize, String>,
     ) -> io::Result<()> {
-        self.verify_members(&net.members, &net.voters, cert)
+        // A certificate must belong to one complete generation. Never mix
+        // individual votes from separate configurations.
+        std::iter::once(&net.voters)
+            .chain(&net.prior)
+            .find_map(|v| self.verify_members(&net.members, v, cert).ok())
+            .ok_or_else(invalid)
     }
     pub fn verify_members(
         &self,
@@ -135,6 +141,13 @@ impl Decision {
         Ok(())
     }
     pub fn certify(&self, node: &Node) -> io::Result<BTreeMap<usize, String>> {
+        self.certify_with(node, None)
+    }
+    pub fn certify_with(
+        &self,
+        node: &Node,
+        required: Option<[usize; 2]>,
+    ) -> io::Result<BTreeMap<usize, String>> {
         let net = &node.net;
         if self.issuer()? != node.namespace || !node.home() {
             return Err(invalid());
@@ -151,6 +164,7 @@ impl Decision {
                 if !votes.contains_key(&slot)
                     && let Ok(answer) = node.rpc(slot, peer::Request::Attest, &bytes)
                     && let Ok(sig) = <&[u8; 64]>::try_from(answer.as_slice())
+                    && required.is_none_or(|pair| pair.contains(&slot))
                     && self.witness(net, slot, sig).is_ok()
                 {
                     votes.insert(slot, hex(sig));
@@ -223,8 +237,57 @@ impl Control {
         }
         self.tx.try_send(Event::Wire(msg)).map_err(|_| invalid())
     }
+    fn validate_expiration(log: &Log, node: &Node, value: &Decision) -> io::Result<()> {
+        let fence: retention::Fence =
+            serde_json::from_str(value.data.as_deref().ok_or_else(invalid)?)?;
+        let plan = &fence.plan;
+        let account = node.page(1)?.index.account.signed()?.record;
+        let mut key = spareroom_web::recovery_login::AccountKey {
+            cluster: account.cluster,
+            account: account.account,
+            revision: account.revision,
+            active: true,
+            public: account.credential.ok_or_else(invalid)?.public,
+        };
+        while key.revision < plan.revision {
+            let data = log
+                .get(&(33 + node.namespace, key.revision))
+                .and_then(|d| d.data.as_deref())
+                .ok_or_else(invalid)?;
+            key = rotation::verify(&serde_json::from_str(data)?, key)?.0;
+        }
+        plan.verify(node, key.public)?;
+        if key.revision != plan.revision
+            || !plan.ready()?
+            || plan.through != value.sequence
+            || plan.preview_tip > fence.tip
+            || value.previous != [0; 32]
+            || log
+                .get(&(node.namespace, fence.tip))
+                .is_none_or(|v| hex(&v.head) != fence.head)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    pub fn expiration(&self, node: &Node) -> io::Result<Vec<u8>> {
+        let log = self.applied.lock().map_err(|_| invalid())?;
+        if log.contains_key(&(32, node.net.revision + 1)) {
+            return Err(invalid());
+        }
+        let source = 99 + node.namespace;
+        let Some((_, value)) = log.range((source, 1)..=(source, u64::MAX)).next_back() else {
+            return Ok(vec![]);
+        };
+        Self::validate_expiration(&log, node, value)?;
+        let sig = hex(&node.net.signing.sign(&value.message(true)?).to_bytes());
+        Ok(serde_json::to_vec(&(value, sig))?)
+    }
     pub fn credential(&self, node: &Node, seq: u64) -> io::Result<Vec<u8>> {
         let log = self.applied.lock().map_err(|_| invalid())?;
+        if log.contains_key(&(32, node.net.revision + 1)) {
+            return Err(invalid());
+        }
         let Some(value) = log.get(&(33 + node.namespace, seq)) else {
             return Ok(vec![]);
         };
@@ -248,6 +311,20 @@ impl Control {
         if (65..97).contains(&value.source)
             && (node.net.voters.contains(&node.namespace) || value.previous != [0; 32])
         {
+            return Err(invalid());
+        }
+        if value.source >= 99 {
+            Self::validate_expiration(&log, node, &value)?;
+            let f: retention::Fence =
+                serde_json::from_str(value.data.as_deref().ok_or_else(invalid)?)?;
+            if !log.contains_key(&(value.source, value.sequence))
+                && (log.contains_key(&(33 + node.namespace, f.plan.revision))
+                    || log.contains_key(&(node.namespace, f.tip.saturating_add(1))))
+            {
+                return Err(invalid());
+            }
+        }
+        if value.source == 32 && value.sequence != node.net.revision + 1 {
             return Err(invalid());
         }
         if value.source != 32 && log.contains_key(&(32, node.net.revision + 1)) {
@@ -284,15 +361,62 @@ pub fn initialize(cluster: [u8; 16]) -> io::Result<()> {
     .map_err(io::Error::other)?;
     Ok(())
 }
+// Even an old majority may exchange Raft traffic until the last restart.
+// No decision beyond the handoff can get both signatures. Start the new
+// transport epoch from exactly the certified prefix, once per database.
+fn activate_epoch(
+    db: &mut Connection,
+    epoch: usize,
+    hs: &mut HardState,
+    entries: &mut Vec<Entry>,
+    barrier: Option<u64>,
+) -> io::Result<()> {
+    let tx = db.transaction().map_err(io::Error::other)?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS raft_epoch_v1 (id INTEGER PRIMARY KEY CHECK(id=1),generation INTEGER NOT NULL) STRICT; INSERT OR IGNORE INTO raft_epoch_v1 VALUES(1,0);").map_err(io::Error::other)?;
+    let epoch = epoch as i64;
+    let old: i64 = tx
+        .query_row("SELECT generation FROM raft_epoch_v1 WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .map_err(io::Error::other)?;
+    if old > epoch {
+        return Err(invalid());
+    }
+    if old < epoch {
+        match barrier {
+            Some(idx) if idx > 0 && idx <= hs.commit && idx <= entries.len() as u64 => {
+                entries.truncate(idx as usize);
+                hs.commit = idx;
+                hs.term = entries[idx as usize - 1]
+                    .term
+                    .checked_add(1)
+                    .ok_or_else(invalid)?;
+                hs.vote = 0;
+                tx.execute("DELETE FROM raft_log WHERE idx>?1", [idx as i64])
+                    .map_err(io::Error::other)?;
+                tx.execute(
+                    "UPDATE raft_state SET hard=?1 WHERE id=1",
+                    [hs.write_to_bytes().map_err(io::Error::other)?],
+                )
+                .map_err(io::Error::other)?;
+            }
+            None if old == 0 && entries.is_empty() && hs.term == 0 && hs.commit == 0 => {}
+            _ => return Err(io::Error::other("Missing committed voter handoff")),
+        }
+        tx.execute("UPDATE raft_epoch_v1 SET generation=?1 WHERE id=1", [epoch])
+            .map_err(io::Error::other)?;
+    }
+    tx.commit().map_err(io::Error::other)
+}
 fn restore(net: &Network) -> io::Result<(Connection, MemStorage)> {
-    let db = Connection::open_with_flags(DB, OpenFlags::SQLITE_OPEN_READ_WRITE)
+    let mut db = Connection::open_with_flags(DB, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(io::Error::other)?;
     db.execute_batch(
         "PRAGMA synchronous=EXTRA; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;",
     )
     .map_err(io::Error::other)?;
     let hard:Vec<u8>=db.query_row("SELECT hard FROM raft_state WHERE id=1 AND cluster=?1 AND (SELECT user_version FROM pragma_user_version)=1",[net.cluster],|r|r.get(0)).map_err(io::Error::other)?;
-    let hs = HardState::parse_from_bytes(&hard).map_err(io::Error::other)?;
+    let mut hs = HardState::parse_from_bytes(&hard).map_err(io::Error::other)?;
     let mut log = vec![];
     {
         let mut stmt = db
@@ -312,6 +436,21 @@ fn restore(net: &Network) -> io::Result<(Connection, MemStorage)> {
     if hs.commit > log.len() as u64 {
         return Err(invalid());
     }
+    let barrier = if let Some((seq, hash)) = net.barrier
+        && net.local != net.voters.last().copied()
+    {
+        Some(
+            log.iter()
+                .find_map(|entry| {
+                    let d = proposal(net, &entry.data).ok()?;
+                    (d.source == 32 && d.sequence == seq && d.hash() == hash).then_some(entry.index)
+                })
+                .ok_or_else(invalid)?,
+        )
+    } else {
+        None
+    };
+    activate_epoch(&mut db, net.prior.len(), &mut hs, &mut log, barrier)?;
     let voters = net.voters.iter().map(|s| *s as u64 + 1).collect::<Vec<_>>();
     let store = MemStorage::new_with_conf_state((voters, vec![]));
     store.wl().append(&log).map_err(io::Error::other)?;
@@ -383,7 +522,12 @@ pub fn start(net: &Arc<Network>) -> io::Result<()> {
         std::thread::spawn(move || {
             for message in recv {
                 if let Ok(bytes) = message.write_to_bytes() {
-                    let _ = net.rpc(0, slot, peer::Request::Raft, &bytes);
+                    let request = if net.prior.is_empty() {
+                        peer::Request::Raft
+                    } else {
+                        peer::Request::RaftEpoch(net.prior.len())
+                    };
+                    let _ = net.rpc(0, slot, request, &bytes);
                 }
             }
         });
@@ -499,6 +643,31 @@ mod tests {
                 .issuer()
                 .is_err()
         );
+    }
+    #[test]
+    fn handoff_discards_old_tail_once_and_never_rewinds_new_votes() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE raft_log(idx INTEGER PRIMARY KEY); INSERT INTO raft_log VALUES(1),(2),(3); CREATE TABLE raft_state(id INTEGER PRIMARY KEY,hard BLOB); INSERT INTO raft_state VALUES (1,x'');").unwrap();
+        let mut hs = HardState {
+            term: 8,
+            vote: 3,
+            commit: 3,
+            ..Default::default()
+        };
+        let mut entries: Vec<Entry> = (1..=3)
+            .map(|index| Entry {
+                index,
+                term: index,
+                ..Default::default()
+            })
+            .collect();
+        assert!(activate_epoch(&mut db, 1, &mut hs, &mut entries, Some(4)).is_err());
+        activate_epoch(&mut db, 1, &mut hs, &mut entries, Some(2)).unwrap();
+        assert_eq!((entries.len(), hs.commit, hs.vote), (2, 2, 0));
+        hs.vote = 4;
+        activate_epoch(&mut db, 1, &mut hs, &mut entries, Some(2)).unwrap();
+        assert_eq!(hs.vote, 4);
+        assert!(activate_epoch(&mut db, 0, &mut hs, &mut entries, Some(1)).is_err());
     }
     #[test]
     fn replay_never_replaces_a_committed_sibling_or_skips_a_parent() {

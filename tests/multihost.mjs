@@ -247,7 +247,14 @@ try {
   writeFileSync(path(0)+'/alice.txt',postRetirement);
   const vaultStage=resolve('target',prefix,'vault-stage');
   mkdirSync(vaultStage);
-  const vaultVersion=execFileSync('python3',['plugins/vault/export.py',
+  // The exporter needs Linux directory fsync. Use the actual exporter
+  // inside Docker Desktop on Windows with only this fixture tree writable.
+  const vaultVersion=process.platform==='win32' ? docker(['run','--rm','--network','none','--user','10001:10001',
+    '--mount','type=bind,src='+resolve('plugins/vault/export.py')+',dst=/export.py,readonly',
+    '--mount','type=bind,src='+resolve('tests/fixtures/bitwarden-synthetic.csv')+',dst=/test.csv,readonly',
+    '--mount','type=bind,src='+resolve('target',prefix)+',dst=/drill',
+    'python:3.14-slim','python3','/export.py','/test.csv','/drill/alice','/drill/vault-stage']).stdout.trim()
+    : execFileSync('python3',['plugins/vault/export.py',
     'tests/fixtures/bitwarden-synthetic.csv',path(0),vaultStage],{encoding:'utf8'}).trim();
   assert.match(vaultVersion,/^vault-\d{8}T\d{6}Z-[0-9a-f]{32}$/);
   const vaultDirectory=resolve(path(0),vaultVersion);
@@ -257,6 +264,16 @@ try {
   chmodSync(resolve(vaultDirectory,'vault.srvault.json'),0o644);
   for (const i of [1,2,3]) compose(i,['restart','-t','1','node']);
   compose(0,['start','node']);
+  // Docker can accept TCP before journal replay and listener startup finish.
+  const startup=Date.now()+40000;
+  while (true) {
+    try {
+      const health=await fetch(origin(0)+'/healthz',{signal:AbortSignal.timeout(1500)});
+      if (health.ok && (await health.text()).trim()==='ok') break;
+    } catch { /* listener is starting */ }
+    if (Date.now()>=startup) throw Error('Founder did not become ready after retirement');
+    await delay(300);
+  }
   const after=await login(0,0);
   await after.locator('#workers').filter({hasText:'Retired'}).waitFor();
   // A startup attempt can legitimately pause while peers reconnect. Wait

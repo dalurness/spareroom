@@ -124,7 +124,13 @@ async function signIn(e) {
   if (identity.multi && identity.role === 'source') {
     $('securityForm').replaceWith($('securityForm').content.cloneNode(true));
     $('rotate').onsubmit = changePassphrase;
-    import('./manage.mjs').then(({mount}) => mount(expire, () => run(refresh)))
+    import('./manage.mjs').then(({mount}) => mount(expire, () => run(refresh), async (plan, password) => {
+      const {cluster,owner,bundle,revision} = identity;
+      const keys = await unlock(cluster + owner, password, bundle);
+      const text = ['SpareRoomExpire1',cluster + owner,revision,plan.through,plan.preview_tip,plan.created,plan.grace].join(':');
+      const proof = hex(await crypto.subtle.sign('Ed25519', keys.signing, new TextEncoder().encode(text)));
+      return {...plan, revision, proof};
+    }))
       .catch(() => { $('message').textContent = 'Reload this page to access host management.'; });
   }
   $('backup').hidden = identity.role !== 'source';
@@ -193,11 +199,11 @@ async function refresh() {
     poll = setTimeout(retry, 2000);
   }
   $('versions').replaceChildren();
-  for (let i = pages.length; i > 0; i--) {
+  for (let i = pages.length; i > (status.expired || 0); i--) {
     $('versions').add(new Option('#' + i + ' · ' + new Date(pages[i-1].created * 1000).toLocaleString(), i));
   }
   if (pages.length) {
-    if (changed || !seq || !path) await select(pages.length);
+    if (changed || !seq || seq <= status.expired || !path) await select(pages.length);
     else $('versions').value = seq;
   }
   else {

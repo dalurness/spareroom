@@ -7,7 +7,7 @@ Start with [multi-host setup](multi-host.md). Use the same checkout and Compose 
 Open your own private dashboard, unlock your local account and choose **Manage**. A remote account on the same host and the separate recovery listener have read-only access to their backups. Each machine controls its own storage and schedule. Only the founder manages group membership. To change the files being backed up, change the read-only Docker bind mount during maintenance.
 
 - **Overview** shows host addresses, zones, roles, observed reachability and worker usage. Reachability does not prove a majority has agreed. Select a snapshot and choose **Check copies**. Each page checks up to 16 encrypted objects against eligible remote hosts and reports verified receipts and distinct zones. Offline copies can be missing from this result. Verify a real restore as well.
-- **Storage** lets you set the local quota in bytes up to `SPAREROOM_QUOTA_BYTES` and the backup interval in seconds. Choose 60–31536000 seconds or 0 for startup and manual backups only. Changes apply to new admissions and future schedules. In-flight writes keep their reservations. Overrides persist in the private state volume. **Use Docker defaults** clears both. Reducing the quota never authorizes deletion.
+- **Storage** lets you set the local quota in bytes up to `SPAREROOM_QUOTA_BYTES` and the backup interval in seconds. Choose 60–31536000 seconds or 0 for startup and manual backups only. Changes apply to new admissions and future schedules. In-flight writes keep their reservations. Overrides persist in the private state volume. **Use Docker defaults** clears the overrides, including automatic rebalancing. Lowering the quota alone leaves existing files in place.
 - **Storage → Preview drain** lists totals for a non-voter. Set the quota to zero, save it, type the local username and select **Drain this host**. Refresh for progress. Verify the preview again before retirement. See [drain guarantees and retries](#drain-contributed-storage).
 - **Membership** issues or revokes invitations and accepts [signed claims](multi-host.md#set-up-in-the-browser). Save a one-time invitation immediately. Use **Get signed roster** to retrieve the current roster. An existing host can prepare a TLS move. The founder verifies the move fingerprint separately and approves the signed request. Follow [the hardware cutover steps](#move-a-host-or-renew-its-tls-certificate) for physical moves. To retire a drained non-voter, verify recovery, stop that host, select it on the founder and type its username. The founder and voters cannot retire.
 
@@ -22,9 +22,36 @@ Finish running backups and drains before editing membership. Change one thing at
 
 Docker installation, network access, mount changes, moving volumes, upgrading the image and recovery from a failed startup still require access to the machine. The command-line alternatives follow.
 
+## Replace one voter
+
+Use this for a planned change or for one lost voting machine. You need the founder, the **two continuing voters** with intact state and an active member that has never voted. The resulting three voters must occupy different zones. If needed [add a host](#add-a-host-after-initial-setup) first. Upgrade every host before the handoff. Keep the founder state safe. Losing the founder also loses the ability to issue roster edits.
+
+1. Pause backups and drains. Check the last successful recovery and keep independent copies. Isolate a lost machine at the network boundary.
+2. On the founder, open **Manage → Membership → Replace a voter**. Select the outgoing and incoming machines and type the outgoing name. The equivalent command is `sr_live replace-voter dan eve > next.roster`. The two continuing voters must each commit and sign the change. If either is unavailable, restore it and retry the pending change.
+3. [Distribute the new roster](#roll-out-a-signed-change). A disconnected outgoing host may appear in the failure list. Keep it isolated until updated. The incoming voter learns the existing log from a continuing voter. Wait for all three to be online, then publish and restore a new test snapshot. Verify an older snapshot as well.
+4. The outgoing identity remains enrolled as an ordinary member. Drain it before planned retirement. If it was lost, check the surviving copies and allow additive repairs before retiring its identity. Never copy another voter's database or run a stale copy of a voter. A former voter cannot be promoted again.
+
+A replacement preserves the three-voter group size. It does not restore lost data. Permanent loss of a majority still blocks new decisions. Use a surviving recovery gateway to export the backups you can read.
+
+## Rebalance contributed storage
+
+In **Manage → Storage**, set the quota and opt into **Automatically rebalance when over quota**. The default is off. On a non-voter, a background pass attempts one published allocation at a time when occupied bytes exceed the quota. At zero, enabling the option requests a full drain. The worker waits at least ten seconds between attempts and uses the [same replacement checks as a manual drain](#drain-contributed-storage). Refresh to see the count since startup and any blocking condition. Disable the option to stop future attempts.
+
+Current voters keep protected copies. If a voter needs to shrink, first replace it or add storage. Unverified files, quarantine, staging and filesystem overhead can leave a host over quota. The pass has no guaranteed completion time. Spare capacity on a new host also affects where new uploads go. Equalizing all existing healthy copies across hosts and configurable link speeds remain open.
+
+## Expire older snapshots
+
+By default **all snapshots are retained**. This is a one-time operation on the local owner's history. It never follows a directory deletion automatically.
+
+1. Restore and verify a version you intend to keep. Open **Manage → Storage → Snapshot retention**. Enter how many newest snapshots to keep and the grace period in minutes. The default grace period is seven days. The accepted range is one minute to 365 days.
+2. Select **Preview expiration**. Check the exact snapshot range and the ciphertext size of objects unique to those versions. This estimates bytes before replication. It excludes shared objects and does not predict filesystem space recovered.
+3. Confirm your username and enter your passphrase within 30 seconds, or preview again. Your browser signs that exact range locally. At least one snapshot must remain. Backups made later remain protected. Refresh to check progress. **Cancel expiration** works until commitment starts. Finish or cancel the plan before changing your passphrase.
+4. At the deadline the source waits for any pending capture, then asks voters to commit the signed expiration. Keep the source available. Once commitment begins the decision is irreversible and new captures may wait for quorum. Restore voter connectivity to resume. Do not remove the private plan or transaction files.
+5. Verify the remaining versions through a second gateway. Reclamation is asynchronous. An isolated gateway may still list older history until it learns the decision. The signed index chain, release records and quarantined bytes remain. Expiration cannot guarantee erasure from disconnected machines, third-party copies or prior downloads.
+
 ## Before making changes
 
-The original three voters remain fixed. A majority must be reachable to approve changes. The founder handles the roster. Keep its state safe. If two voters permanently lose state, preserve the remaining copies and recover files through a surviving gateway. This release cannot reconstruct the voting group.
+The group has three voting machines. A majority must be reachable to approve changes. The founder handles the roster. Keep its state safe. If two voters permanently lose state, preserve the remaining copies and recover files through a surviving gateway. This release cannot reconstruct the voting group.
 
 For CLI operations use the shell functions from the setup guide. Add this helper for commands inside the running node. The distinction matters because a one-off container cannot reach the running process through its own loopback interface.
 
@@ -73,7 +100,7 @@ sr_live move MOVE_FINGERPRINT < eve.move > next.roster
 
 Apply the roster everywhere. The moving host needs its staged private key. For hardware replacement, stop the old service before copying the **current, complete** state volume and storage directory to the replacement over a secure channel. Preserve ownership and permissions. Restore the read-only source mount, configure the new bind address and start the replacement with its transferred volumes. Never run both copies, restore an earlier voter database or initialize the replacement from scratch under an existing identity. A change of physical zone requires a different migration and is unsupported. The move stages fresh key material before approval. Older private keys can remain in the state volume, which must stay protected. After cutover verify that only the new host is running.
 
-A lost state volume cannot sign a move. For a lost non-voter, recover its old snapshots through another trusted host and enroll a fresh device under a new name. Preserve old history. The new account has separate credentials and history. A lost voter cannot be reassigned in this version.
+A lost state volume cannot sign a move. For a lost non-voter, recover its old snapshots through another trusted host and enroll a fresh device under a new name. Preserve old history. The new account has separate credentials and history. For a lost voting machine, [replace its voting role](#replace-one-voter) before retirement.
 
 ## Change a passphrase
 
@@ -83,7 +110,7 @@ An updated gateway rejects the old login and old sessions. An isolated gateway m
 
 ## Drain contributed storage
 
-This is a voluntary, explicit release of published replicas on **non-voters**. Every snapshot stays retained. The preview reports verified allocations reachable from published indexes. It excludes unknown, corrupt, unreceipted and staging files. It does not promise that all bytes on the volume can be reclaimed.
+This is a voluntary, explicit release of published replicas on **non-voters**. Draining does not expire snapshots. The preview reports verified allocations reachable from published indexes. It excludes unknown, corrupt, unreceipted and staging files. It does not promise that all bytes on the volume can be reclaimed.
 
 ```sh
 sr_live drain preview
@@ -95,13 +122,13 @@ sr_live drain preview
 
 The worker requires two eligible voting hosts in different remote zones. Each verifies its existing replica or fetches the ciphertext, checks the digest, persists it and signs a receipt. A majority commits a release binding the roster revision, source, worker allocation and both receipts. The worker rechecks both receipts before fencing the outgoing generation and removing its file. Voters cannot drain or retire, so concurrent drains never count each other as survivors. Ensure those voters have spare capacity before draining.
 
-An interrupted drain may have completed some releases. Check space, connectivity, logs and the roster. Rerun preview and apply. If a generation is already fenced it cannot be allocated again. A crash after fencing can leave extra bytes. Keep the volume intact when the result is uncertain. No history expiration, automatic deletion of abandoned writes or deletion of source files is performed.
+An interrupted drain may have completed some releases. Check space, connectivity, logs and the roster. Rerun preview and apply. If a generation is already fenced it cannot be allocated again. A crash after fencing can leave extra bytes. Keep the volume intact when the result is uncertain. Draining leaves snapshot history, abandoned writes and source files intact.
 
 ## Retire a non-voter
 
 For a planned departure complete the drain first. Verify retained files through another gateway. On the founder run `sr_live retire eve > next.roster`. Stop the departing service and apply the roster to all remaining hosts. Retirement removes the device from active transport and future placement. It never orders file deletion. Its old signing key and slot remain available for validating past snapshots. The original login remains usable for recovery if its signed history, credential chain and required objects survive.
 
-The three voter slots, original zone assignments and founder cannot be changed. Never remove a service's volumes merely because a roster edit succeeded.
+Original zone assignments and the founder cannot be changed. Never remove a service's volumes merely because a roster edit succeeded.
 
 ### Damaged ciphertext
 

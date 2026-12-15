@@ -67,7 +67,7 @@ fn decision(node: &Node, change: &Change, previous: [u8; 32]) -> io::Result<Deci
         change,
     )
 }
-fn verify(change: &Change, mut key: AccountKey) -> io::Result<(AccountKey, Vec<u8>)> {
+pub(super) fn verify(change: &Change, mut key: AccountKey) -> io::Result<(AccountKey, Vec<u8>)> {
     if key.revision.checked_add(1) != Some(change.revision) || change.bundle.len() > 32768 {
         return Err(invalid());
     }
@@ -215,6 +215,9 @@ pub fn view<'a>(node: &Node, catalog: &'a DurableCatalog) -> io::Result<View<'a>
     Ok(view)
 }
 impl View<'_> {
+    pub fn owner_key(&self) -> io::Result<AccountKey> {
+        self.key.ok_or_else(invalid)
+    }
     pub fn prepare(&self, node: &Node, change: Change) -> io::Result<Prepared> {
         verify(&change, self.key.ok_or_else(invalid)?)?;
         Ok(Prepared {

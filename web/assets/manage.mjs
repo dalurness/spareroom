@@ -1,7 +1,7 @@
 // Served only on the private listener. Never store codes or signed transfers in browser storage.
 const $ = id => document.getElementById(id);
 const wizard = !!$('setup');
-let code, state, touch, timer, tab = 'overview';
+let code, state, touch, timer, signPlan, plan, tab = 'overview';
 const escape = value => String(value).replace(/[&<>"']/g, c =>
   ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[c]);
 const card = (title, body) => '<section class="card"><h2>' + title + '</h2>' + body + '</section>';
@@ -71,7 +71,7 @@ function setup() {
           form('claim', 'Create claim again', transfer('Invitation', 'Cluster'), ''));
       break;
     case 'founder':
-      main = invitations() + card('Choose three voters', note('Select three reliable hosts in separate zones. Two must agree to publish changes. This choice is permanent for this cluster.') +
+      main = invitations() + card('Choose three voters', note('Select three reliable hosts in separate zones. Two must agree to publish changes. To replace one later, both continuing voters must approve.') +
         form('seal', 'Seal initial roster', state.members.map(m =>
           '<label class="choice"><input type="checkbox" name="voters" value="' + escape(m.name) + '">' +
           escape(m.name) + ' · ' + escape(m.zone || 'own zone') + '</label>').join('')));
@@ -109,6 +109,17 @@ function overview() {
       (versions.options.length ? form('coverage', 'Check copies', versions.outerHTML) : 'No published snapshots yet.') +
       '<div id="coverage" aria-live="polite"></div>') + '</div>';
 }
+function handoff() {
+  const {members, voters, retired, prior} = state;
+  const eligible = members.filter((_, i) => !voters.includes(i) && !retired.includes(i) && !prior.flat().includes(i));
+  const options = list => list.map(m => '<option>' + escape(m.name) + '</option>').join('');
+  return card('Replace a voter', note('Both continuing voters must be online. The incoming member must be in a separate zone from each of them. Pause changes and distribute the roster immediately. The outgoing host stays a member.') +
+    (eligible.length ? form('replace','Replace voter',
+      '<label>Outgoing voter <select name="name">' + options(voters.map(i => members[i])) + '</select></label>' +
+      '<label>Incoming member <select name="incoming">' + options(eligible) + '</select></label>' +
+      field('confirm','Type the outgoing voter name to confirm'), 'danger') :
+      note('Enroll a member who has never voted before starting a handoff.')));
+}
 function membership() {
   const {members, voters, retired, founder, pending} = state;
   const candidates = members.filter((_, i) => i && !voters.includes(i) && !retired.includes(i));
@@ -118,7 +129,7 @@ function membership() {
         form('send', 'Send to existing hosts') : '') + form('export', 'Get signed roster', '', '') +
       (state.revision !== state.loaded ? form('activate', 'Reload this host') : '') +
       '<details><summary>Import a signed update</summary>' + form('update', 'Save roster', transfer('Roster')) + '</details>') +
-    (founder ? (pending ? card('Unfinished roster change', form('retry', 'Retry change')) : invitations() +
+    (founder ? (pending ? card('Unfinished roster change', form('retry', 'Retry change')) : invitations() + handoff() +
       card('Approve a relocation', form('move', 'Approve move', transfer('Move', 'Move'))) +
       (candidates.length ? card('Retire a member', note('Drain storage and verify restores first. Retirement blocks peer access once updates reach each host. It does not erase copies.') +
         form('retire', 'Retire member', '<label>Member <select name="name">' + candidates.map(m =>
@@ -126,15 +137,30 @@ function membership() {
     '</div><aside>' + identity() + card('Move this host', note('Stage a new address and TLS certificate. Give the signed request and fingerprint to the founder. Keep the old endpoint reachable during the change.') +
       form('prepare', 'Prepare move', address, '')) + '</aside></div>';
 }
+function retention() {
+  const {expired, count, scheduled, committing, status} = state.retention;
+  return card('Snapshot retention',
+    note((count - expired) + ' available · ' + expired + ' expired. All snapshots are kept unless you schedule an expiration.') +
+    (scheduled || committing ? '<p id="scheduled">' + (committing ? 'Waiting for the voting majority to finish expiration.' :
+      'Snapshots up to #' + scheduled.through + ' are scheduled to expire after ' + new Date(scheduled.due * 1000).toLocaleString() + '.') + '</p>' +
+      (committing ? '' : form('cancel','Cancel expiration','','')) + note(escape(status)) :
+      (count - expired < 2 ? note('At least two published snapshots are needed.') :
+        form('retention','Preview expiration',field('keep','Keep this many newest snapshots','type="number" min="1" max="' + (count - expired - 1) + '"') +
+          field('grace','Grace period in minutes','type="number" min="1" max="525600" value="10080"'), '') +
+        '<div id="expiration-preview"></div>')));
+}
 function storage() {
   const {me, interval, maximum, quota, custom, local, voters, drain} = state;
   return '<div class="columns"><div class="stack">' + card('Storage and backups',
     note('This host can offer up to ' + bytes(maximum) + ' under its Docker configuration. A lower quota limits new writes. Existing data stays in place.') +
     form('save', 'Save settings', field('quota', 'Storage quota in bytes', 'type="number" min="0" max="' + maximum + '" value="' + quota + '"') +
       field('interval', 'Backup interval in seconds', 'type="number" min="0" max="31536000" value="' + interval + '"') +
-      note('Use 60 seconds to one year, or 0 for startup and manual backups only.')) +
+      note('Use 60 seconds to one year, or 0 for startup and manual backups only.') +
+      '<label class="choice"><input name="balance" type="checkbox" ' + (state.balance ? 'checked' : '') + '>Automatically rebalance when over quota</label>' +
+      note('A non-voter can release one allocation per pass after two voters verify replacement copies. Zero quota requests a full drain when enabled.') +
+      note('Moved since startup · ' + state.balanceStatus.moved + '. ' + escape(state.balanceStatus.message))) +
     (custom ? form('defaults', 'Use Docker defaults', '', '') : '')) +
-    (voters.includes(local) ? card('Protected voter', note('Voters keep replacement copies and cannot drain or retire.')) :
+    retention() + (voters.includes(local) ? card('Protected voter', note('Replace this voter before draining or retiring it.')) :
       card('Drain storage', note('Set quota to zero first. A drain can remove local allocations only after verifying replacement copies on two eligible voters and committing each release. Unverified data stays here.') +
         form('preview', 'Preview drain', '', '') +
         (quota === 0 ? form('drain', 'Drain this host', field('confirm', 'Type ' + escape(me.name) + ' to confirm'), 'danger') : '') +
@@ -232,7 +258,23 @@ async function apply(action, data) {
     const zones = state.members.filter(m => data.voters.includes(m.name)).map(m => m.zone || '@' + m.name);
     if (new Set(zones).size !== 3) throw Error('Choose voters in three distinct zones.');
   }
+  if (action === 'retention') {
+    plan = await request('retention', {keep:Number(data.keep), grace:Number(data.grace) * 60});
+    $('expiration-preview').innerHTML = '<p class="badge">Expire #' + plan.first + ' through #' + plan.through +
+      ' · ' + bytes(plan.bytes) + ' in ' + plan.objects + ' unshared objects before replication</p>' +
+      note('This one-time action keeps later backups and shared chunks. Cancel during the grace period. Once committed, expiration is permanent. Sign within 30 seconds or preview again.') +
+      form('expire', 'Schedule expiration', field('confirm','Type ' + escape(state.me.name) + ' to confirm') +
+        field('password','Confirm passphrase','type="password" autocomplete="current-password"'), 'danger');
+    $('expiration-preview').scrollIntoView({block:'center'});
+    return;
+  }
+  if (action === 'expire') {
+    $('do-expire').reset();
+    try { data = {...await signPlan(plan, data.password), confirm:data.confirm}; }
+    catch { throw Error('Unable to authorize expiration. Verify your passphrase and preview again.'); }
+  }
   if (action === 'save') {
+    data.balance = data.balance === 'on';
     data.quota = Number(data.quota);
     data.interval = Number(data.interval);
     if (!Number.isSafeInteger(data.quota)) throw Error('Enter a whole number of bytes.');
@@ -251,7 +293,7 @@ async function apply(action, data) {
     if (result.output) $('transfer').replaceWith(transfer);
     else $('notice').textContent = ({save:'Settings saved.', defaults:'Docker defaults restored.',
       approve:'Device approved.', revoke:'Invitation revoked.', update:'Roster saved.',
-      preview:'Preview started.', drain:'Drain started.'})[action] || '';
+      cancel:'Expiration canceled.', expire:'Expiration scheduled.', preview:'Preview started.', drain:'Drain started.'})[action] || '';
   }
   window.scrollTo(0,0);
 }
@@ -296,7 +338,8 @@ if (wizard) {
     $('admin').querySelector('input').focus();
   };
 }
-export function mount(expire, refreshBackups) {
+export function mount(expire, refreshBackups, authorize) {
+  signPlan = authorize;
   touch = expire;
   $('manage').hidden = false;
   $('manage').onclick = () => {

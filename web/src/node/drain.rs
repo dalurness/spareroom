@@ -1,7 +1,6 @@
-//! A voluntary zero-quota drain can release non-voter copies only.
-//! Two eligible fixed voters must retain the bytes. A voter can never
-//! execute a release or be retired, so simultaneous drains cannot count
-//! each other as replacements. No snapshot references are retired.
+//! Manual drains and automatic quota migration release non-voter copies.
+//! Two eligible current voters must retain the bytes. Concurrent drains
+//! cannot count one another as replacements. Expiration is separate.
 use super::*;
 use peer::Request;
 use quorum::Decision;
