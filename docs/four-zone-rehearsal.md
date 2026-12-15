@@ -15,6 +15,22 @@ All three remote hosts must have free space and quota for the entire small fixtu
 
 Follow [multi-host setup](multi-host.md#prepare-each-machine) using four members and explicitly select A, B and C as voters before sealing. If the verified CI archive is still available for that commit, [load it](tested-image.md) instead of rebuilding on every Linux x86-64 host. Follow the [recovery listener instructions](multi-host.md#optional-separate-recovery-listener) on D with a hostname and certificate the browser trusts normally. Keep it on the private network and do not forward the administration port. Prefer the production proxy's usual configuration rather than the CI proxy or certificate flags. Use manual backups only. Leave B, C and D's sources empty if they are not testing their own account.
 
+Before starting Docker, choose a new project name such as `sr-rehearsal-a` and a dedicated absolute directory containing only this host’s rehearsal data. Run the read-only configuration check from the fresh checkout on each Linux host. Use the same project, Compose files and environment when you actually start the node:
+
+```sh
+export COMPOSE_PROJECT_NAME=sr-rehearsal-a
+# Any source/storage bind directories must already exist beneath this root.
+REHEARSAL_ROOT=/srv/spareroom-rehearsal-a
+sr_compose() { docker compose -p "$COMPOSE_PROJECT_NAME" -f compose.host.yaml "$@"; }
+# If applicable add -f compose.volume.yaml and/or -f compose.recovery.yaml
+# before "$@" in sr_compose. Set SPAREROOM_INTERVAL=0 in the rehearsal .env.
+set -o pipefail
+sr_compose config --format json |
+    python3 tests/rehearsal_preflight.py "$COMPOSE_PROJECT_NAME" "$REHEARSAL_ROOT"
+```
+
+Do not save or share the raw rendered configuration; it can contain the setup code. The checker does not inspect existing containers, volumes, underlying disks, routing, or the HTTPS certificate. Confirm the recorded project and disks really are dedicated and unused, and test the recovery URL in a browser before disconnecting anything.
+
 Stop if any bind points to real data, an existing Compose project appears in the configuration, another person must share their credentials, or you would need to bypass a browser certificate warning.
 
 ## 2. Establish a baseline

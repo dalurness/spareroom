@@ -1,0 +1,103 @@
+"""Check a rendered rehearsal Compose model without starting Docker services."""
+import argparse
+import ipaddress
+import json
+import re
+import sys
+from pathlib import Path
+
+
+class UnsafeConfig(ValueError):
+    pass
+
+
+def require(ok, message):
+    if not ok:
+        raise UnsafeConfig(message)
+
+
+def check(config, project, root):
+    require(re.fullmatch(r"sr-rehearsal-[a-z0-9][a-z0-9-]*", project) and config.get("name") == project,
+            "Compose project must match the explicit sr-rehearsal-* name.")
+    require(root.is_absolute() and root != Path("/") and root.is_dir()
+            and root.resolve(strict=True) == root, "Use a dedicated, existing canonical rehearsal path.")
+    services = config["services"]
+    require(set(services) == {"node"}, "Expected only the SpareRoom host service.")
+    node = services["node"]
+    require(not node.get("network_mode") and not node.get("privileged"),
+            "The rehearsal node must use the normal unprivileged Compose network.")
+    mounts = {mount["target"]: mount for mount in node["volumes"]}
+    require(len(node["volumes"]) == 3 and set(mounts) == {"/backup", "/state", "/storage"},
+            "Expected only the backup, state, and contributed storage mounts.")
+    volume_defs = config["volumes"]
+
+    def volume(target, name):
+        m = mounts[target]
+        require(m["type"] == "volume" and m.get("source") == name and not m.get("read_only"),
+                "State and managed storage must be separate writable named volumes.")
+        definition = volume_defs[name]
+        require(definition.get("name") == f"{project}_{name}" and not definition.get("external")
+                and definition.get("driver") in (None, "local") and not definition.get("driver_opts"),
+                "Named volumes must be project-scoped local volumes without driver overrides.")
+
+    def bind(target, read_only):
+        mount = mounts[target]
+        require(mount["type"] == "bind" and mount.get("read_only", False) is read_only
+                and mount.get("bind", {}).get("create_host_path", False) is False,
+                "Bind mounts must have the expected access mode and must not auto-create paths.")
+        path = Path(mount["source"])
+        require(path.is_absolute() and path.is_dir() and path.resolve(strict=True) == path
+                and root in path.parents, "Bind paths must be existing canonical directories inside the rehearsal root.")
+        return path
+
+    source = bind("/backup", True)
+    volume("/state", "state")
+    if mounts["/storage"]["type"] == "bind":
+        storage = bind("/storage", False)
+        require(source != storage and source not in storage.parents and storage not in source.parents,
+                "Source and contributed storage paths must not overlap.")
+        require(set(volume_defs) == {"state"}, "Unexpected volume definition.")
+    else:
+        volume("/storage", "worker-data")
+        require(set(volume_defs) == {"state", "worker-data"}, "Unexpected volume definition.")
+
+    ports = {port["target"]: port for port in node["ports"]}
+    require(len(ports) == len(node["ports"]) and set(ports) in ({8000, 8443}, {8000, 8001, 8443}),
+            "Only private administration, peers and optional proxied recovery ports are expected.")
+    for target, port in ports.items():
+        try:
+            address = ipaddress.ip_address(port.get("host_ip", ""))
+        except ValueError:
+            raise UnsafeConfig("Every published port needs an explicit host IP.") from None
+        require(not address.is_unspecified and not address.is_multicast and port.get("protocol", "tcp") == "tcp",
+                "Every published port needs an explicit single-interface TCP binding.")
+        if target != 8443:
+            require(address.is_loopback, "Administration and recovery upstream ports must bind to loopback.")
+
+    environ = node.get("environment", {})
+    require(str(environ.get("BACKUP_INTERVAL")) == "0", "Set the rehearsal backup interval to zero (startup and manual only).")
+    if 8001 in ports:
+        require(str(environ.get("RECOVERY_ORIGIN", "")).startswith("https://"),
+                "The optional recovery listener needs a trusted HTTPS origin.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("project")
+    parser.add_argument("root", type=Path)
+    args = parser.parse_args()
+    try:
+        check(json.load(sys.stdin), args.project, args.root)
+    except UnsafeConfig as error:
+        print(error, file=sys.stderr)
+        return 1
+    except (KeyError, TypeError, AttributeError, ValueError, OSError):
+        # Do not echo untrusted Compose data, which can contain setup codes.
+        print("Could not validate the rendered rehearsal configuration.", file=sys.stderr)
+        return 1
+    print("Rehearsal configuration checks passed. Confirm the project and disks are unused before startup.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

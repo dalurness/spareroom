@@ -6,7 +6,9 @@ image_id=${2:?Expected the verified image ID}
 [[ $tag =~ ^spareroom:[0-9a-f]{40}$ && $image_id =~ ^sha256:[0-9a-f]{64}$ ]]
 root=$(git rev-parse --show-toplevel)
 scratch=$(mktemp -d "${RUNNER_TEMP:-/tmp}/sr-image.XXXXXXXX")
-project="srimage${scratch##*.}"
+scratch=$(realpath -- "$scratch")
+trap 'rm -rf -- "$scratch"' EXIT
+project="sr-rehearsal-${scratch##*.}"
 project=${project,,}
 umask 077
 mkdir -m 755 "$scratch/backup"
@@ -35,8 +37,9 @@ cleanup() {
     rm -rf -- "$scratch"
     if (( ! status && teardown )); then exit "$teardown"; fi
 }
-trap cleanup EXIT
+compose config --format json | python3 "$root/tests/rehearsal_preflight.py" "$project" "$scratch"
 [[ $(compose config --images) == "$tag" ]]
+trap cleanup EXIT
 compose up -d --no-build --pull never
 cid=$(compose ps -q node)
 [[ -n $cid ]]
