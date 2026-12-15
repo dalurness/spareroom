@@ -281,7 +281,7 @@ struct BalanceCursor {
 }
 impl BalanceCursor {
     fn position(&mut self, tip: u64, expired: u64) -> Option<(u64, usize)> {
-        let &(seq, offset) = self.position.get_or_insert((tip, 0));
+        let (seq, offset) = *self.position.get_or_insert((tip, 0));
         (seq > expired).then_some((seq, offset))
     }
 
