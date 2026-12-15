@@ -33,6 +33,12 @@ mkdir -m 755 "$SPAREROOM_SOURCE/nested"
 printf 'A real backup round trip' > "$SPAREROOM_SOURCE/nested/hello.txt"
 printf 'not selected' > "$SPAREROOM_SOURCE/other.txt"
 truncate -s 4194305 "$SPAREROOM_SOURCE/big.bin"
+(
+    cd "$SPAREROOM_SOURCE"
+    sha256sum big.bin
+    cd nested
+    sha256sum hello.txt
+) > "$root/restore-expected.sha256"
 expected_chunks=4
 if [[ ${SPAREROOM_PRESSURE:-0} == 1 ]]; then
     export SPAREROOM_PRESSURE_SHA
@@ -116,7 +122,9 @@ docker compose rm -f source
 docker volume rm "${COMPOSE_PROJECT_NAME}_source-state"
 rm -rf -- "$SPAREROOM_SOURCE"
 docker compose restart -t 2 worker2 worker3
-SPAREROOM_SELECTED_OBJECTS="$root/selected" node tests/browser.mjs recovery
+mkdir -m 700 "$root/restored"
+SPAREROOM_SELECTED_OBJECTS="$root/selected" SPAREROOM_RESTORE_DIR="$root/restored" node tests/browser.mjs recovery
+python3 tests/rehearsal_restore.py "$root/restore-expected.sha256" "$root/restored"
 assert_storage_less
 echo 'Fresh browser restored selected files through a gateway with no stored chunks.'
 # Each survivor must regain every original object, not simply report the

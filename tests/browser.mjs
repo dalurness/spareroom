@@ -1,6 +1,7 @@
 // Run only on the disposable cluster provisioned in tests/container.sh.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
+import {join} from 'node:path';
 import {appendFile,readFile,writeFile} from 'node:fs/promises';
 import {chromium} from 'playwright-core';
 
@@ -71,6 +72,10 @@ try {
     await button.click();
     const file = await waiting;
     assert.deepEqual(await readFile(await file.path()),expected);
+    if (process.env.SPAREROOM_RESTORE_DIR) {
+      assert.match(file.suggestedFilename(), /^(hello\.txt|big\.bin)$/);
+      await file.saveAs(join(process.env.SPAREROOM_RESTORE_DIR,file.suggestedFilename()));
+    }
   }
   await download(hello,Buffer.from('A real backup round trip'));
   assert.equal(new Set(reads.filter(r=>r.kind===1).map(r=>r.id)).size,1);

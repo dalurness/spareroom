@@ -45,11 +45,11 @@ mkdir backup && (
     printf 'SpareRoom rehearsal\n' > backup/selected/check.txt
     python3 tests/pressure-fixture.py backup/selected/large.bin >/dev/null
     printf 'Do not download this file\n' > backup/not-selected.txt
-    sha256sum backup/selected/check.txt backup/selected/large.bin
+    (cd backup/selected && sha256sum check.txt large.bin)
 )
 ```
 
-The 68 MiB fixture needs a current Chromium browser with its streaming save picker; use a shorter multi-chunk fixture if testing the buffered download path. Save browser downloads outside the fixture source. Also stage the repository's [synthetic vault export](vault-export-v1.md#publish-a-completed-version) in the same rehearsal source. Ensure UID 10001 can read these synthetic files, and keep any staging directory outside the source bind.
+The 68 MiB fixture needs a current Chromium browser with its streaming save picker; use a shorter multi-chunk fixture if testing the buffered download path. Save those two checksum lines as `restore-expected.sha256` on a machine other than A. Do not recompute them after the outage. Also stage the repository's [synthetic vault export](vault-export-v1.md#publish-a-completed-version) in the same rehearsal source. Ensure UID 10001 can read these synthetic files, and keep any staging directory outside the source bind.
 
 After A reports **Complete**, record the snapshot number. In **Manage → Overview → Check copies**, page through all encrypted objects. Require at least two distinct verified remote zones per object before disconnecting anything. Use **Download baseline IDs** after completing the check and save `baseline.ids` off A. The button only appears after a complete check with two observed zones per object and at most 4,096 distinct IDs; those observations were made at different times. If it does not appear after a full check, pause the rehearsal and resolve the coverage issue or use a smaller fixture. The file has one lowercase 64-character ID per line, with no headings or duplicates. Record the snapshot number and observed zone counts separately, and keep the file private. From the browser that will be used for the drill, confirm D's trusted HTTPS origin shows the recovery warning before credentials. Use a new browser profile for the actual restore.
 
@@ -57,7 +57,7 @@ After A reports **Complete**, record the snapshot number. In **Manage → Overvi
 
 1. With the operators present, power off A's disposable host and make its rehearsal source, state and storage disks unavailable. Do not delete physical disks or run volume-prune commands. Record what was actually disconnected. A mere stopped container is weaker evidence than removing the entire test host and disk access.
 2. On B run `sr_compose stop node` from the verified rehearsal project. Keep B's volumes intact. Keep A and B unavailable through both the restore and the repair checks. Record that only C is reachable among the three voters. A four-host test with both voters unavailable checks read and additive repair without quorum; it does not independently prove that quorum, rather than too few eligible storage hosts, blocks new publication. The separate five-host test covers that distinction.
-3. In a new browser profile, sign in at D's recovery-only HTTPS origin using A's synthetic credentials. Select the recorded snapshot, open the test folder and download only the two selected files. Compare both SHA-256 values. Open the synthetic vault and reveal the entry named **Pilot sample**, whose expected value is `not-a-real, password`. Sign out. Do not open the unrelated file; if recording a request trace, record object kinds and counts only, not request headers, session cookies or bodies.
+3. In a new browser profile, sign in at D's recovery-only HTTPS origin using A's synthetic credentials. Select the recorded snapshot, open the test folder and download only the two selected files into a new empty directory outside the fixture source. Keep their original names. Open the synthetic vault and reveal the entry named **Pilot sample**, whose expected value is `not-a-real, password`. Sign out. Do not open the unrelated file; if recording a request trace, record object kinds and counts only, not request headers, session cookies or bodies.
 4. Wait for additive repair; inspect repair logs on C and D. Collect a read-only checksum report on **each** survivor while A and B are still unavailable. Save the output outside the test source. An interrupted or failed command is not valid evidence: use a new filename when retrying.
 
 ```sh
@@ -69,6 +69,12 @@ After A reports **Complete**, record the snapshot number. In **Manage → Overvi
     sr_compose exec -T node find /storage/chunks /storage/metadata -type f \
         -exec sha256sum '{}' + > worker-c.sha256
 )
+```
+
+Run the plaintext check against the saved pre-outage digest file and the browser download directory. This requires exactly those two files and verifies both hashes; it does not prove that the browser avoided extra network requests or which snapshot it used. Record the browser and outage observations separately.
+
+```sh
+python3 tests/rehearsal_restore.py restore-expected.sha256 browser-downloads
 ```
 
 Bring the two reports and `baseline.ids` together privately. Compare each survivor separately against the full baseline:
