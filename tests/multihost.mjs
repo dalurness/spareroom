@@ -232,6 +232,70 @@ async function quotaPause(owner) {
   unlinkSync(file);
   console.log('Quota exhaustion blocked the new snapshot while old recovery stayed readable; restoring capacity allowed publication.');
 }
+async function returningWorkerCatchUp(owner) {
+  const returning=4;
+  const device=JSON.parse(compose(0,['exec','-T','node','cat','/state/host.json']).stdout).device;
+  assert.equal(device.length,16);
+  const dir='/state/history/'+Buffer.from(device).toString('hex');
+  const indexes=i=>compose(i,[
+    'exec','-T','node','find',dir,'-maxdepth','1','-type','f','-name','*.json','-exec','sha256sum','{}','+',
+  ]).stdout.trim().split('\n').filter(Boolean).sort((a,b)=>a.split(' ').at(-1).localeCompare(b.split(' ').at(-1)));
+  // Explicitly sync once before the outage so the budget has a known baseline.
+  const baseline=await login(returning,0,false,true);
+  await download(baseline,0);
+  await baseline.close();
+  const before=indexes(0);
+  assert.ok(before.length>0);
+  assert.deepEqual(indexes(returning),before);
+  compose(returning,['stop','-t','1','node']);
+
+  const file=resolve(path(0),'catch-up.txt');
+  const sample=n=>Buffer.from('Signed history catch-up fixture version '+n);
+  for (let added=1;added<=9;added++) {
+    writeFileSync(file,sample(added));
+    assert.equal((await request(owner,0,{op:'backup'})).status(),200);
+    const deadline=Date.now()+40000;
+    let status;
+    do {
+      const result=await request(owner,0,{op:'status'});
+      assert.equal(result.status(),200);
+      status=await result.json();
+      if (status.job==='Complete'&&status.pages.length===before.length+added) break;
+      assert.ok(!status.job.startsWith('Backup paused:'),status.job);
+      await delay(500);
+    } while (Date.now()<deadline);
+    assert.equal(status.job,'Complete');
+    assert.equal(status.pages.length,before.length+added);
+  }
+  const expected=indexes(0);
+  assert.equal(expected.length,before.length+9);
+  assert.deepEqual(expected.slice(0,before.length),before);
+
+  compose(returning,['start','node']);
+  await waitForNode(returning);
+  // Do not use this worker's browser or admin API until both phases have
+  // passed. Those routes may request immediate synchronization themselves.
+  const deadline=Date.now()+145000;
+  let sawFirstTick=false;
+  let actual=[];
+  do {
+    actual=indexes(returning);
+    assert.deepEqual(actual,expected.slice(0,actual.length));
+    if (actual.length===before.length+8) sawFirstTick=true;
+    if (actual.length===expected.length) break;
+    await delay(1500);
+  } while (Date.now()<deadline);
+  assert.ok(sawFirstTick,'Expected eight durable pages before the final page arrived');
+  assert.deepEqual(actual,expected);
+  const restored=await login(returning,0,false,true);
+  const selected=restored.waitForEvent('download');
+  await restored.locator('.file').filter({hasText:'catch-up.txt'}).getByRole('button').click();
+  assert.deepEqual(readFileSync(await (await selected).path()),sample(9));
+  await restored.close();
+  unlinkSync(file);
+  console.log('Returning worker installed eight signed indexes, then the ninth, and restored the latest file.');
+}
+
 try {
   mkdirSync('target',{recursive:true});
   mkdirSync(resolve('target',prefix));
@@ -312,6 +376,7 @@ try {
   await download(returning,0);
   console.log('Durable voter restart, re-election and next snapshot verified.');
   await quotaPause(returning);
+  await returningWorkerCatchUp(returning);
   await returning.close();
   live(4,['drain','apply'],undefined,true);
   draining=true;
