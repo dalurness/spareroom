@@ -3,6 +3,7 @@
 set -euo pipefail
 output=${1:?usage: bash tests/package-image.sh OUTPUT_DIRECTORY}
 commit=$(git rev-parse --verify HEAD)
+root=$(git rev-parse --show-toplevel)
 [[ $commit =~ ^[0-9a-f]{40}$ && $commit == "${GITHUB_SHA:-$commit}" ]]
 source_image=spareroom:host
 tag=spareroom:$commit
@@ -22,10 +23,8 @@ docker image tag "$source_image" "$tag"
     docker image save "$tag" | gzip -n > "$archive"
     sha256sum "$archive" > SHA256SUMS
     printf 'commit=%s\nimage=%s\nimage_id=%s\nplatform=%s\n' "$commit" "$tag" "$image_id" "$platform" > image.txt
-    sha256sum -c SHA256SUMS
     docker image rm "$tag"
-    docker image load --input "$archive"
-    test "$(docker image inspect --format "$format" "$tag")" = "$image_id $platform"
+    bash "$root/deploy/load-tested-image.sh" "$PWD" "$commit"
     docker run --rm --network none --entrypoint /bin/sh "$tag" -ec '
         test -x /usr/local/bin/preflight
         test -x /usr/local/bin/spareroom-web
