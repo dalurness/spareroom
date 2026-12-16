@@ -321,6 +321,12 @@ try {
     const before=await (await request(alice,0,{op:'status'})).json();
     assert.deepEqual(before.peers.filter(p=>p.voter).map(p=>p.name),['alice','bob','carol']);
     compose(2,['stop','-t','2','node']);
+    compose(0,['stop','-t','2','node']);
+    // The source starts a capture during startup. Stage the fixture before
+    // starting the new image so the first new certified version has it.
+    const mixedFile=path(0)+'/codec-upgrade.txt';
+    const mixedBytes=Buffer.from('Synthetic backup committed by a mixed-codec voting pair');
+    writeFileSync(mixedFile,mixedBytes,{flag:'wx'});
     runningImage = candidateImage;
     compose(0,['up','-d','--no-build','node']);
     await waitForNode(0);
@@ -329,9 +335,6 @@ try {
     assert.equal(imageId(1),previous);
     assert.equal(docker(['inspect','-f','{{.State.Running}}',name(2)]).stdout.trim(),'false');
     const mixed=await login(0,0);
-    const mixedFile=path(0)+'/codec-upgrade.txt';
-    const mixedBytes=Buffer.from('Synthetic backup committed by a mixed-codec voting pair');
-    writeFileSync(mixedFile,mixedBytes,{flag:'wx'});
     const mixedDeadline=Date.now()+65000;
     let published;
     do {
@@ -350,9 +353,10 @@ try {
     await olderGateway.waitForFunction(n => Array.from(document.querySelectorAll('#versions option'))
       .some(option => option.value===String(n)),published.pages.length);
     await olderGateway.locator('#versions').selectOption(String(published.pages.length));
-    const fetched=olderGateway.waitForEvent('download');
-    await olderGateway.locator('.file').filter({hasText:'codec-upgrade.txt'}).getByRole('button').click();
-    assert.deepEqual(readFileSync(await (await fetched).path()),mixedBytes);
+    const selected=olderGateway.locator('.file').filter({hasText:'codec-upgrade.txt'}).getByRole('button');
+    await selected.waitFor();
+    const [fetched]=await Promise.all([olderGateway.waitForEvent('download'),selected.click()]);
+    assert.deepEqual(readFileSync(await fetched.path()),mixedBytes);
     await olderGateway.close();
     await mixed.close();
     unlinkSync(mixedFile);
