@@ -42,6 +42,13 @@ jobs:
           node-version: 24
       - run: npm ci --prefix tests --ignore-scripts
       - run: tests/node_modules/.bin/playwright-core install --with-deps chromium
+      - name: Isolate Docker settings for public image pulls
+        run: |
+          # This job uses only public images and the runner's local daemon.
+          config=$(mktemp -d "$RUNNER_TEMP/spareroom-docker.XXXXXX")
+          printf '{}\n' > "$config/config.json"
+          printf 'DOCKER_CONFIG=%s\n' "$config" >> "$GITHUB_ENV"
+          DOCKER_CONFIG="$config" docker compose version
       - run: SPAREROOM_PRESSURE=1 SPAREROOM_PROFILE_OUT="$RUNNER_TEMP/container-footprint.jsonl" bash tests/container.sh
       - uses: actions/upload-artifact@v4
         if: always()
