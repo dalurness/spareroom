@@ -2,7 +2,7 @@
 //! replies leave the machine. The applied projection can be replayed in full.
 //! A gateway validates a majority certificate offline, even without a leader.
 use super::*;
-use protobuf::Message as Proto;
+use prost::Message as Prost;
 use raft::{
     Config, RawNode, StateRole,
     eraftpb::{Entry, EntryType, HardState, Message, MessageType},
@@ -277,7 +277,7 @@ pub(super) struct Control {
 impl Control {
     pub fn receive(&self, sender: usize, wire: &[u8], net: &Network) -> io::Result<()> {
         use MessageType::*;
-        let msg = Message::parse_from_bytes(wire).map_err(io::Error::other)?;
+        let msg = Message::decode(wire).map_err(io::Error::other)?;
         if msg.from != sender as u64 + 1
             || msg.to != net.local.ok_or_else(invalid)? as u64 + 1
             || !matches!(
@@ -485,7 +485,7 @@ fn activate_epoch(
                     .map_err(io::Error::other)?;
                 tx.execute(
                     "UPDATE raft_state SET hard=?1 WHERE id=1",
-                    [hs.write_to_bytes().map_err(io::Error::other)?],
+                    [hs.encode_to_vec()],
                 )
                 .map_err(io::Error::other)?;
             }
@@ -505,7 +505,7 @@ fn read_log(net: &Network) -> io::Result<(Connection, HardState, Vec<Entry>)> {
     )
     .map_err(io::Error::other)?;
     let hard:Vec<u8>=db.query_row("SELECT hard FROM raft_state WHERE id=1 AND cluster=?1 AND (SELECT user_version FROM pragma_user_version)=1",[net.cluster],|r|r.get(0)).map_err(io::Error::other)?;
-    let hs = HardState::parse_from_bytes(&hard).map_err(io::Error::other)?;
+    let hs = HardState::decode(hard.as_slice()).map_err(io::Error::other)?;
     let mut log = vec![];
     {
         let mut stmt = db
@@ -515,7 +515,7 @@ fn read_log(net: &Network) -> io::Result<(Connection, HardState, Vec<Entry>)> {
         while let Some(row) = rows.next().map_err(io::Error::other)? {
             let idx = row.get::<_, i64>(0).map_err(io::Error::other)? as u64;
             let wire: Vec<u8> = row.get(1).map_err(io::Error::other)?;
-            let entry = Entry::parse_from_bytes(&wire).map_err(io::Error::other)?;
+            let entry = Entry::decode(wire.as_slice()).map_err(io::Error::other)?;
             if entry.index != idx || idx != log.len() as u64 + 1 || entry.term > hs.term {
                 return Err(invalid());
             }
@@ -561,10 +561,7 @@ fn persist(db: &mut Connection, entries: &[Entry], hard: Option<&HardState>) -> 
         for entry in entries {
             tx.execute(
                 "INSERT INTO raft_log VALUES(?1,?2)",
-                params![
-                    entry.index as i64,
-                    entry.write_to_bytes().map_err(io::Error::other)?
-                ],
+                params![entry.index as i64, entry.encode_to_vec()],
             )
             .map_err(io::Error::other)?;
         }
@@ -572,7 +569,7 @@ fn persist(db: &mut Connection, entries: &[Entry], hard: Option<&HardState>) -> 
     if let Some(hs) = hard {
         tx.execute(
             "UPDATE raft_state SET hard=?1 WHERE id=1",
-            [hs.write_to_bytes().map_err(io::Error::other)?],
+            [hs.encode_to_vec()],
         )
         .map_err(io::Error::other)?;
     }
@@ -696,14 +693,12 @@ pub fn start(net: &Arc<Network>) -> io::Result<()> {
         let net = net.clone();
         std::thread::spawn(move || {
             for message in recv {
-                if let Ok(bytes) = message.write_to_bytes() {
-                    let request = if net.prior.is_empty() {
-                        peer::Request::Raft
-                    } else {
-                        peer::Request::RaftEpoch(net.prior.len())
-                    };
-                    let _ = net.rpc(0, slot, request, &bytes);
-                }
+                let request = if net.prior.is_empty() {
+                    peer::Request::Raft
+                } else {
+                    peer::Request::RaftEpoch(net.prior.len())
+                };
+                let _ = net.rpc(0, slot, request, &message.encode_to_vec());
             }
         });
     }
@@ -905,6 +900,21 @@ mod tests {
         apply(&mut log, page.clone());
         assert_eq!(log.get(&(0, 1)), Some(&page));
     }
+    #[test]
+    fn reads_v1_raft_log_encoding() {
+        // eraftpb HardState(term=9, vote=2, commit=4) and an ordinary Entry
+        // (term=9, index=4, data="test") in the existing SQLite wire format.
+        let hard = [0x08, 9, 0x10, 2, 0x18, 4];
+        let entry = [0x10, 9, 0x18, 4, 0x22, 4, b't', b'e', b's', b't'];
+        let state = HardState::decode(hard.as_slice()).unwrap();
+        let record = Entry::decode(entry.as_slice()).unwrap();
+        assert_eq!((state.term, state.vote, state.commit), (9, 2, 4));
+        assert_eq!((record.term, record.index), (9, 4));
+        assert_eq!(record.data.as_slice(), b"test");
+        assert_eq!(state.encode_to_vec(), hard);
+        assert_eq!(record.encode_to_vec(), entry);
+    }
+
     #[test]
     fn replay_never_replaces_a_committed_sibling_or_skips_a_parent() {
         let mut log = Log::new();

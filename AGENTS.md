@@ -8,6 +8,7 @@ Read [DESIGN.md](DESIGN.md) for the recovery contract and [ROADMAP.md](ROADMAP.m
 - Start the web layer in the Laravel Rust crate under `web/`. Laravel Rust is the preferred candidate, not yet a permanent framework decision: keep the plain Axum baseline and the streaming and footprint benchmark on the roadmap.
 - Keep Rust domain logic independent of HTTP, SQLite and the chosen web framework. Inject time, storage and transport at the boundary. Keep the release deployment to one image with two user-managed paths.
 - Make retries idempotent and persist enough state to resume after crashes. Version on-disk formats and network messages. Include compatibility fixtures when changing either.
+- Install the Protocol Buffers compiler (`protoc`) for native Rust builds; the container build supplies it.
 - Once the Rust workspace exists, run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`. Report skipped checks and why. For document-only changes check relative links and consistency with the recovery contract.
 - Update the design when behavior changes. Check off roadmap items only with evidence from a corresponding test or benchmark.
 

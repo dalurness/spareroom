@@ -23,6 +23,10 @@ osv-scanner scan source --offline --download-offline-databases \
 
 The first run downloads public advisory databases and matches packages locally. Treat an unavailable database or a failed scan as missing evidence, not a clean result. Findings in a lockfile can concern tools used only during build or tests; confirm what is actually shipped. Review vendored assets, copied OpenSSL files and Debian package versions separately with the archive inventory. Don't run automated dependency fixes on the candidate while collecting evidence.
 
+### Raft decoder follow-up
+
+The [protobuf advisory](https://rustsec.org/advisories/RUSTSEC-2024-0437.html) has no patched 2.x release. SpareRoom uses the [upstream Prost codec option](https://github.com/tikv/raft-rs/tree/v0.7.0) for incoming Raft frames, state-log reads and outgoing messages. The old `protobuf` crate still appears in the lockfile because raft-rs's adapter depends on its traits, so the advisory scan is not expected to go clean. Verify that data-bearing decode paths use Prost and that the old-format state survives the [upgrade drill](upgrade.md) before approving the candidate. The [fxhash maintenance notice](https://rustsec.org/advisories/RUSTSEC-2025-0057.html) also remains open through raft-rs. Neither result replaces independent review.
+
 ## Inspect the trust boundaries
 
 | Boundary | What to verify | Where to start |
