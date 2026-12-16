@@ -396,6 +396,20 @@ async function operations(alice,roster,pin) {
   assert.deepEqual([...collected].sort(),ids);
   assert.equal(readFileSync(await file.path(),'utf8'), ids.join('\n')+'\n');
   console.log('Verified '+scans.length+' signed coverage pages and the exact baseline export.');
+  await alice.click('[data-tab=storage]');
+  await alice.click('[data-tab=overview]');
+  assert.equal(Number(await alice.inputValue('#check-version')),seq);
+  assert.match(await alice.textContent('#last-coverage'),new RegExp('Last sampled result for snapshot #'+seq));
+  assert.match(await alice.textContent('#last-coverage'),/Run a new check/);
+  assert.equal(await alice.getByRole('button',{name:'Download baseline IDs'}).count(),0,
+    'A historical summary must not offer a fresh rehearsal baseline');
+  const other = await alice.locator('#check-version option').evaluateAll(
+    (entries, current) => entries.find(entry=>entry.value!==current)?.value, String(seq));
+  if (other) {
+    await alice.selectOption('#check-version', other);
+    assert.equal(await alice.textContent('#last-coverage'),'');
+    await alice.selectOption('#check-version', String(seq));
+  }
   if (process.env.SR_SCREENSHOT) await alice.screenshot({path:'target/dashboard.png',fullPage:true});
   await denied(await login(1,0));
   const recovery = await login(0,0,false,true);

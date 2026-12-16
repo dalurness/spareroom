@@ -3,6 +3,7 @@ import {addPage, baselineText} from './coverage-progress.mjs';
 const $ = id => document.getElementById(id);
 const wizard = !!$('setup');
 let scanEpoch = 0;
+let lastObservation, coverageSelection;
 let code, state, touch, timer, signPlan, inspectCoverage, plan, scan, tab = 'overview';
 const escape = value => String(value).replace(/[&<>"']/g, c =>
   ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[c]);
@@ -104,11 +105,14 @@ function overview() {
   const versions = $('versions').cloneNode(true);
   versions.id = 'check-version';
   versions.name = 'sequence';
-  for (const option of versions.options) option.defaultSelected = option.value === $('versions').value;
+  const selected = [...versions.options].some(option => option.value === coverageSelection)
+    ? coverageSelection : $('versions').value;
+  for (const option of versions.options) option.defaultSelected = option.value === selected;
   return '<div class="stack">' + card('Cluster hosts', '<p class="badge">' + online + ' of 3 voters reachable</p>' +
     note('Two voters must agree to commit a change. Reachability alone cannot confirm agreement. Verify that zones correspond to separate sites.') + nodes) +
     card('Snapshot health', note('Check remote copies and read encrypted manifests to measure logical file bytes. Offline hosts may hold more copies.') +
       (versions.options.length ? form('coverage', 'Check copies', versions.outerHTML) : 'No published snapshots yet.') +
+      '<div id="last-coverage">' + lastCoverage(Number(selected)) + '</div>' +
       '<div id="coverage" aria-live="polite"></div>') + '</div>';
 }
 function handoff() {
@@ -270,8 +274,22 @@ function rebuildEstimate(objects, lost) {
     'Placement and reservations still need confirmation.';
   return bytes(needed) + ' to copy · ' + bytes(headroom) + ' reported headroom. ' + reason;
 }
+function lastCoverage(sequence) {
+  const value = lastObservation;
+  if (!value || value.sequence !== sequence || value.revision !== state.loaded ||
+      state.loaded !== state.revision) return '';
+  const {checked, counts, unknown} = value;
+  return note('Last sampled result for snapshot #' + sequence + ' (' +
+    escape(new Date(checked * 1000).toLocaleString()) + '): ' +
+    bytes(counts[2]) + ' in two or more zones, ' + bytes(counts[1]) + ' in one zone, ' +
+    bytes(counts[0]) + ' without a verified copy on the full path.' +
+    (unknown ? ' Partial totals.' : '') + ' Run a new check for current observations.');
+}
+
 async function check() {
   const sequence = Number($('check-version').value);
+  coverageSelection = String(sequence);
+  $('last-coverage').innerHTML = lastCoverage(sequence);
   const output = $('coverage');
   scan = null;
   const epoch = ++scanEpoch;
@@ -294,6 +312,8 @@ async function check() {
   const {bytes: counts, readable, unknown} = await inspectCoverage(sequence, objects, zones);
   if (epoch !== scanEpoch) return;
   scan = progress;
+  lastObservation = {sequence, revision:state.loaded, checked, counts, unknown};
+  $('last-coverage').replaceChildren(); // The fresh, detailed result follows.
   const zoneName = zone => {
     const names = state.members.filter((member, i) => state.zones[i] === zone && !member.zone).map(m => m.name);
     return escape(names.length ? names.join(', ') + ' (owner zone)' : zone);
@@ -430,7 +450,13 @@ $('admin').onsubmit = event => {
 };
 $('admin').onchange = event => {
   const input = event.target;
-  if (input.id === 'check-version') { scanEpoch++; scan = null; $('coverage').replaceChildren(); }
+  if (input.id === 'check-version') {
+    scanEpoch++;
+    scan = null;
+    coverageSelection = input.value;
+    $('last-coverage').innerHTML = lastCoverage(Number(input.value));
+    $('coverage').replaceChildren();
+  }
   if (input.type !== 'file' || !input.files.length) return;
   perform(async () => {
     const file = input.files[0];
@@ -465,6 +491,7 @@ if (wizard) {
   };
 }
 export function mount(expire, refreshBackups, authorize, inspect) {
+  lastObservation = coverageSelection = undefined;
   inspectCoverage = inspect;
   signPlan = authorize;
   touch = expire;
