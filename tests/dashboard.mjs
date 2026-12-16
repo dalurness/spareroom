@@ -8,7 +8,7 @@ import {setTimeout as wait} from 'node:timers/promises';
 import {chromium} from 'playwright-core';
 
 const prefix = 'srdash' + randomBytes(5).toString('hex');
-const hosts = ['alice','bob','carol','dan','eve'];
+const hosts = ['alice','bob','carol','dan','eve','contender'];
 const auditSample='Disposable unclaimed storage audit fixture';
 const auditDigest=createHash('sha256').update(auditSample).digest('hex');
 const auditPath='/storage/chunks/'+auditDigest.slice(0,2)+'/'+auditDigest;
@@ -55,7 +55,7 @@ async function submit(page, action, data = {}, fails = false) {
 async function transfer(page) {
   return page.inputValue('#transfer-text');
 }
-async function open(i) {
+async function open(i, name = hosts[i]) {
   const p = await browser.newPage();
   p.setDefaultTimeout(30000);
   p.on('pageerror', err => console.error(err.message));
@@ -64,7 +64,7 @@ async function open(i) {
   await p.click('#continue');
   if (!i) await submit(p, 'unlock', {code:secret()}, true);
   await submit(p, 'unlock', {code:codes[i]});
-  await submit(p, 'init', {name:hosts[i],address:address(i)+':8443'});
+  await submit(p, 'init', {name,address:address(i)+':8443'});
   return p;
 }
 async function login(i, owner, create = false, recovery = false) {
@@ -108,7 +108,8 @@ async function denied(p) {
 
 try {
   console.log('Starting disposable dashboard hosts',prefix);
-  for (let i=0; i<hosts.length; i++) {
+  const testCompetingClaim = !disaster && !zoneChange;
+  for (let i=0; i<(testCompetingClaim ? hosts.length : 5); i++) {
     mkdirSync(source(i),{recursive:true});
     writeFileSync(source(i)+'/dashboard.txt', 'Synthetic browser setup ' + hosts[i]);
     if (i===4) writeFileSync(source(i)+'/shared.txt','retained shared chunk');
@@ -132,6 +133,7 @@ try {
     if (i) docker(['network','connect',prefix+'0_default',address(i)]);
   }
   for (let i=0; i<initial; i++) pages.push(await open(i));
+  const contender = testCompetingClaim ? await open(5,'bob') : null;
   const founder = pages[0];
   await submit(founder, 'found');
   const pin = await founder.textContent('#cluster-pin');
@@ -139,9 +141,25 @@ try {
     const member = pages[i];
     await submit(founder, 'invite', {name:hosts[i]});
     const payload = await transfer(founder);
-    if (i === 1) await submit(member, 'claim', {pin:secret(),payload}, true);
+    if (i === 1) {
+      await submit(member, 'claim', {pin:secret(),payload}, true);
+      if (contender) {
+        await submit(pages[2], 'claim', {pin,payload}, true);
+        await submit(contender, 'claim', {pin,payload});
+      }
+    }
     await submit(member, 'claim', {pin,payload});
-    await submit(founder, 'approve', {pin:await member.textContent('#device-pin'),payload:await transfer(member)});
+    const claim = {pin:await member.textContent('#device-pin'),payload:await transfer(member)};
+    if (i === 1 && contender) {
+      const competing = {pin:await contender.textContent('#device-pin'),payload:await transfer(contender)};
+      assert.notEqual(competing.pin,claim.pin);
+      await submit(founder, 'approve', {...competing,pin:claim.pin}, true);
+      await submit(founder, 'approve', claim);
+      await submit(founder, 'approve', competing, true);
+      await submit(founder, 'approve', claim); // An exact retry is safe.
+    } else {
+      await submit(founder, 'approve', claim);
+    }
   }
   for (const i of [0,2,3]) await founder.check('[name=voters][value='+hosts[i]+']');
   await submit(founder, 'seal');
@@ -151,6 +169,11 @@ try {
   tampered.data.voters = [0,1,2];
   await submit(pages[1], 'install', {payload:JSON.stringify(tampered)}, true);
   for (const page of pages.slice(1)) await submit(page, 'install', {payload:roster});
+  if (contender) {
+    await submit(contender, 'install', {payload:roster}, true);
+    await contender.close();
+    console.log('Forwarded and competing invitation claims did not replace the separately confirmed device.');
+  }
   console.log('Browser enrollment, fingerprint rejection and custom voters passed.');
   await Promise.all(pages.map(p => submit(p, 'activate')));
   await Promise.all(pages.map(p => p.waitForSelector('#gate')));

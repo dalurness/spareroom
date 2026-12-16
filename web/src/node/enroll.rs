@@ -52,6 +52,11 @@ struct Invite {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     author: Option<usize>,
 }
+impl Invite {
+    fn matches_recipient_at(&self, name: &str, at: u64) -> bool {
+        self.name == name && at < self.expires
+    }
+}
 #[derive(Serialize, Deserialize)]
 struct Offer {
     ticket: Signed<Invite>,
@@ -766,8 +771,7 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
             verify(&ticket, issuer)?;
             let secret = SigningKey::from_bytes(&offer.secret);
             require(
-                ticket.data.name == me.name
-                    && now()? < ticket.data.expires
+                ticket.data.matches_recipient_at(&me.name, now()?)
                     && secret.verifying_key().to_bytes() == ticket.data.challenge,
                 "wrong or expired invitation",
             )?;
@@ -847,8 +851,7 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
                     require(
                         t.author.unwrap_or(0) == local
                             && t.root == root
-                            && t.name == m.name
-                            && now()? < t.expires
+                            && t.matches_recipient_at(&m.name, now()?)
                             && Path::new(&path).exists()
                             && !Path::new(&(path.clone() + ".revoked")).exists(),
                         "invitation unavailable",
@@ -916,6 +919,24 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invitation_rejects_the_wrong_recipient_and_expires_at_its_deadline() {
+        let invite = Invite {
+            root: Root {
+                cluster: [0; 16],
+                issuer: [0; 32],
+            },
+            name: "bob".into(),
+            expires: 100,
+            challenge: [0; 32],
+            author: None,
+        };
+        assert!(invite.matches_recipient_at("bob", 99));
+        assert!(!invite.matches_recipient_at("carol", 99));
+        assert!(!invite.matches_recipient_at("bob", 100));
+        assert!(!invite.matches_recipient_at("bob", 101));
+    }
+
     #[test]
     fn handoff_requires_both_continuing_voters() {
         let old = [0, 1, 2];
