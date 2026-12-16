@@ -277,12 +277,11 @@ pub(super) struct Control {
 fn decode_raft_message(wire: &[u8], sender: usize, receiver: usize) -> io::Result<Message> {
     use MessageType::*;
     let msg = Message::decode(wire).map_err(io::Error::other)?;
-    let kind = msg.get_msg_type();
-    // Prost's typed enum accessors return a default for an unknown value.
-    // The raw values must agree before a message enters the Raft queue.
+    // Reject unknown raw values before calling raft-proto's typed accessors,
+    // which assume the enum discriminant is valid.
+    let kind = MessageType::from_i32(msg.msg_type).ok_or_else(invalid)?;
     if msg.from != sender as u64 + 1
         || msg.to != receiver as u64 + 1
-        || msg.msg_type != kind as i32
         || !matches!(
             kind,
             MsgAppend
