@@ -466,19 +466,44 @@ async function operations(alice,roster,pin) {
   await schedule();
   assert.equal((await status(promoted)).expired,0);
   console.log('Owner proof, cancellation and grace period verified.');
+  // Eve is the source and a voter. Pause both other voters before the
+  // scheduled deadline; Bob remains reachable but cannot vote. Observe
+  // a real post-grace commit attempt, not merely an incomplete countdown.
+  assert.deepEqual(old.peers.filter(p=>p.voter).map(p=>p.name),['alice','carol','eve']);
+  const inventory=i=>docker(['exec',address(i),'find','/storage/chunks','-type','f']).split('\n');
+  const hasChunk=(list,id)=>list.includes('/storage/chunks/'+id.slice(0,2)+'/'+id);
+  assert.ok(hasChunk(inventory(1),unique[0]),'Bob must hold a pre-existing exclusive chunk');
+  compose(0,'stop','-t','1','node');
+  compose(2,'stop','-t','1','node');
+  const info=p=>call(p,{op:'admin',action:'info'});
+  await until(async () => {
+    const retention=(await info(promoted)).retention;
+    return retention?.committing && /majority|quorum/i.test(retention.status);
+  },'post-grace expiration attempt without quorum',110000);
+  assert.equal((await status(promoted)).expired,0);
+  assert.ok((await chunks(baseline)).includes(unique[0]),'Older snapshot must remain visible');
+  assert.ok(hasChunk(inventory(1),unique[0]),'The minority must not reclaim exclusive ciphertext');
+  compose(0,'start','node');
+  compose(2,'start','node');
+  await until(async () => {
+    try {
+      const checks=await Promise.all([0,2].map(i=>fetch(origin(i)+'/healthz')));
+      return checks.every(r=>r.ok);
+    } catch { return false; }
+  },'returning voters');
+  console.log('Post-grace expiration waited for quorum without hiding history or reclaiming ciphertext.');
   const worker=await login(1,1);
   await worker.click('#manage');
   await worker.click('[data-tab=storage]');
   await worker.check('#do-save [name=balance]');
   await submit(worker,'save',{quota:'1',interval:'0'});
-  const info=p=>call(p,{op:'admin',action:'info'});
   await until(async () => (await info(worker)).balanceStatus?.moved>0,'a quota-triggered release');
   console.log('Automatic migration released an allocation after a nonzero quota reduction.');
   await until(async () => (await status(promoted)).expired===newest-1,'signed tombstone',95000);
   assert.ok((await call(promoted,{op:'index',seq:1})).failure);
-  const files=()=>[0,1,2].map(i=>docker(['exec',address(i),'find','/storage/chunks','-type','f']));
-  await until(async()=>files().every(list=>!list.includes(unique[0])),'exclusive chunk reclamation',55000);
-  assert.ok(files().filter(list=>list.includes(shared[0])).length>=2);
+  const files=()=>[0,1,2].map(inventory);
+  await until(async()=>files().every(list=>!hasChunk(list,unique[0])),'exclusive chunk reclamation',55000);
+  assert.ok(files().filter(list=>hasChunk(list,shared[0])).length>=2);
   const survivor=await login(0,4,false,true);
   await survivor.locator('.file').filter({hasText:'shared.txt'}).waitFor();
   assert.equal(await survivor.locator('#versions option').count(),1);
