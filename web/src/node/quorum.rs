@@ -274,29 +274,37 @@ pub(super) struct Control {
     tx: SyncSender<Event>,
     applied: Arc<Mutex<Log>>,
 }
+fn decode_raft_message(wire: &[u8], sender: usize, receiver: usize) -> io::Result<Message> {
+    use MessageType::*;
+    let msg = Message::decode(wire).map_err(io::Error::other)?;
+    let kind = msg.get_msg_type();
+    // Prost's typed enum accessors return a default for an unknown value.
+    // The raw values must agree before a message enters the Raft queue.
+    if msg.from != sender as u64 + 1
+        || msg.to != receiver as u64 + 1
+        || msg.msg_type != kind as i32
+        || !matches!(
+            kind,
+            MsgAppend
+                | MsgAppendResponse
+                | MsgRequestVote
+                | MsgRequestVoteResponse
+                | MsgRequestPreVote
+                | MsgRequestPreVoteResponse
+                | MsgHeartbeat
+                | MsgHeartbeatResponse
+        )
+        || msg.entries.iter().any(|entry| {
+            entry.entry_type != EntryType::EntryNormal as i32 || entry.data.len() > 65536
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(msg)
+}
 impl Control {
     pub fn receive(&self, sender: usize, wire: &[u8], net: &Network) -> io::Result<()> {
-        use MessageType::*;
-        let msg = Message::decode(wire).map_err(io::Error::other)?;
-        if msg.from != sender as u64 + 1
-            || msg.to != net.local.ok_or_else(invalid)? as u64 + 1
-            || !matches!(
-                msg.get_msg_type(),
-                MsgAppend
-                    | MsgAppendResponse
-                    | MsgRequestVote
-                    | MsgRequestVoteResponse
-                    | MsgRequestPreVote
-                    | MsgRequestPreVoteResponse
-                    | MsgHeartbeat
-                    | MsgHeartbeatResponse
-            )
-            || msg.entries.iter().any(|entry| {
-                entry.get_entry_type() != EntryType::EntryNormal || entry.data.len() > 65536
-            })
-        {
-            return Err(invalid());
-        }
+        let msg = decode_raft_message(wire, sender, net.local.ok_or_else(invalid)?)?;
         self.tx
             .try_send(Event::Wire(Box::new(msg)))
             .map_err(|_| invalid())
@@ -901,6 +909,27 @@ mod tests {
         apply(&mut log, page.clone());
         assert_eq!(log.get(&(0, 1)), Some(&page));
     }
+    #[test]
+    fn accepts_only_recognized_raft_message_and_entry_types() {
+        let mut message = Message {
+            from: 1,
+            to: 2,
+            msg_type: MessageType::MsgAppend as i32,
+            entries: vec![Entry::default()],
+            ..Default::default()
+        };
+        assert!(decode_raft_message(&message.encode_to_vec(), 0, 1).is_ok());
+        assert!(decode_raft_message(&message.encode_to_vec(), 1, 0).is_err());
+
+        message.msg_type = i32::MAX;
+        assert!(decode_raft_message(&message.encode_to_vec(), 0, 1).is_err());
+        message.msg_type = MessageType::MsgAppend as i32;
+        message.entries[0].entry_type = i32::MAX;
+        assert!(decode_raft_message(&message.encode_to_vec(), 0, 1).is_err());
+        message.entries[0].entry_type = EntryType::EntryConfChange as i32;
+        assert!(decode_raft_message(&message.encode_to_vec(), 0, 1).is_err());
+    }
+
     #[test]
     fn reads_v1_raft_log_encoding() {
         // eraftpb HardState(term=9, vote=2, commit=4) and an ordinary Entry
