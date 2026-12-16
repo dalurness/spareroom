@@ -3,10 +3,11 @@
 set -euo pipefail
 image=${1:?usage: bash tests/image-review-inventory.sh IMAGE_ID}
 [[ $image =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'Pass the full Docker image ID.' >&2; exit 1; }
-commit=$(git rev-parse --verify HEAD)
+checkout=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+commit=$(git -C "$checkout" rev-parse --verify HEAD)
 printf 'format=spare-room-review-input-v1\ncommit=%s\nimage_id=%s\n' "$commit" "$image"
 for file in Cargo.lock rust-toolchain.toml web/package-lock.json tests/package-lock.json; do
-    digest=$(git show "$commit:$file" | sha256sum)
+    digest=$(git -C "$checkout" show "$commit:$file" | sha256sum)
     printf 'input_sha256=%s  %s\n' "${digest%% *}" "$file"
 done
 docker run --rm -i --pull never --network none --read-only --cap-drop ALL \
