@@ -16,6 +16,8 @@ pub(super) struct Change {
     public_key: String,
     bundle: String,
     proof: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wrapping_key: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Certified {
@@ -76,8 +78,14 @@ pub(super) fn verify(change: &Change, mut key: AccountKey) -> io::Result<(Accoun
     if bundle.len() < 46 || bundle[0] != 1 || public.is_weak() || public == key.public {
         return Err(invalid());
     }
+    let (domain, suffix) = if let Some(wrapping) = &change.wrapping_key {
+        history::wrap(&fixed::<65>(wrapping)?, &[0; 32], &[0; 32])?;
+        ("SpareRoomRekey1", format!(":{wrapping}"))
+    } else {
+        ("SpareRoomRotate1", String::new())
+    };
     let message = format!(
-        "SpareRoomRotate1:{}{}:{}:{}:{}",
+        "{domain}:{}{}:{}:{}:{}{suffix}",
         hex(&key.cluster),
         hex(&key.account),
         change.revision,
@@ -234,6 +242,33 @@ pub struct Prepared {
 }
 impl Prepared {
     pub fn commit(self, node: &Node) -> io::Result<usize> {
+        let _capture = retention::CAPTURE.lock().map_err(|_| invalid())?;
+        let intent = node.dir.join("pending-rekey");
+        if self.change.wrapping_key.is_some() {
+            if node.dir.join("pending").try_exists()? {
+                return Err(io::Error::other(
+                    "Finish the pending snapshot before changing backup keys.",
+                ));
+            }
+            // Persist the owner-endorsed request before sending it to voters. After
+            // an uncertain response, capture must finish this change first.
+            install(
+                &intent,
+                &serde_json::to_vec(&(&self.change, self.previous))?,
+            )?;
+        } else if intent.try_exists()? {
+            return Err(io::Error::other(
+                "Run a backup to finish the pending key change.",
+            ));
+        }
+        let copies = self.certify(node)?;
+        if intent.try_exists()? {
+            fs::remove_file(intent)?;
+            fs::File::open(&node.dir)?.sync_all()?;
+        }
+        Ok(copies)
+    }
+    fn certify(self, node: &Node) -> io::Result<usize> {
         let votes = self.request.certify(node)?;
         let cert = Certified {
             change: self.change,
@@ -255,6 +290,60 @@ impl Prepared {
         }
         Ok(copies)
     }
+}
+
+/// Called under the capture lock before selecting any keys or reuse cache.
+pub(super) fn capture_recipient(
+    node: &Node,
+    account: &history::Account,
+) -> io::Result<(String, u64)> {
+    let intent = node.dir.join("pending-rekey");
+    if intent.try_exists()? {
+        let (change, previous): (Change, [u8; 32]) = serde_json::from_slice(&fs::read(&intent)?)?;
+        let request = decision(node, &change, previous)?;
+        let existing = cached(node, change.revision.checked_sub(1).ok_or_else(invalid)?)?;
+        if existing.is_empty() {
+            Prepared {
+                request,
+                previous,
+                change,
+            }
+            .certify(node)?;
+        } else {
+            let cert: Certified = serde_json::from_slice(&existing)?;
+            if decision(node, &cert.change, previous)? != request {
+                return Err(invalid());
+            }
+            request.verify_certificate(&node.net, &cert.votes)?;
+        }
+        fs::remove_file(intent)?;
+        fs::File::open(&node.dir)?.sync_all()?;
+    }
+    let base = account.signed()?.record;
+    let mut key = AccountKey {
+        cluster: base.cluster,
+        account: base.account,
+        revision: base.revision,
+        active: true,
+        public: base.credential.ok_or_else(invalid)?.public,
+    };
+    let mut recipient = (account.wrapping.clone(), 0);
+    let mut previous = [0; 32];
+    loop {
+        let bytes = cached(node, key.revision)?;
+        if bytes.is_empty() {
+            break;
+        }
+        let cert: Certified = serde_json::from_slice(&bytes)?;
+        let request = decision(node, &cert.change, previous)?;
+        request.verify_certificate(&node.net, &cert.votes)?;
+        key = verify(&cert.change, key)?.0;
+        previous = request.hash();
+        if let Some(public) = cert.change.wrapping_key {
+            recipient = (public, key.revision);
+        }
+    }
+    Ok(recipient)
 }
 
 pub(super) fn certified_history(node: &Node) -> io::Result<Vec<Decision>> {

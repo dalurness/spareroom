@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(super) enum Request {
     Status,
     Update,
+    RosterSince(u64),
     Page(u64),
     Publish,
     Raft,
@@ -35,6 +36,10 @@ pub(super) struct Status {
     pub repaired: u64,
     pub occupied: u64,
     pub temporary: u64,
+    #[serde(default)]
+    pub reserved: Option<u64>,
+    #[serde(default)]
+    pub headroom: Option<u64>,
     pub free: u64,
     pub quota: u64,
 }
@@ -178,6 +183,7 @@ impl Network {
         peer_tls::peer_leaf(&stream.conn, &decode(&worker.cert)?)?;
         let bound = match request {
             Request::Page(_) => MAX_INDEX,
+            Request::RosterSince(_) => enroll::MAX,
             Request::Expiration | Request::Credential(_) | Request::Cached(_) => 65536,
             Request::Get(..) => spareroom_protocol::envelope::MAX_ENVELOPE,
             _ => 1024,
@@ -289,11 +295,25 @@ struct Worker {
 impl Worker {
     fn resume(&self, node: &Node, dep: Dependency) -> io::Result<Vec<u8>> {
         let claim = history::claim(node, self.slot, dep)?;
-        let mut signed = Vec::new();
-        if let Ok(receipt) = self.receiver.lock().map_err(|_| invalid())?.resume(claim) {
-            signed.extend(receipt);
+        let mut receiver = self.receiver.lock().map_err(|_| invalid())?;
+        if let Ok(receipt) = receiver.resume(claim) {
+            return Ok(receipt.to_vec());
         }
-        Ok(signed)
+        if node.eligible(self.slot) {
+            for epoch in node.net.zones.previous_epochs(self.slot) {
+                let old = history::claim_at(node, self.slot, dep, epoch)?;
+                if receiver.resume(old).is_ok() {
+                    let _permit = self
+                        .gate
+                        .reserve(claim.transfer, 32768, || self.volume.sample())
+                        .map_err(|_| invalid())?;
+                    if let Ok(receipt) = receiver.relocate(old, claim) {
+                        return Ok(receipt.to_vec());
+                    }
+                }
+            }
+        }
+        Ok(vec![])
     }
 
     // Move at most one published allocation per pass. Exclude staging
@@ -574,7 +594,7 @@ impl Worker {
             other => other,
         };
         let bound = match request {
-            Request::Update if sender == 0 && net.local.is_some() => 1024 * 1024,
+            Request::Update if source && net.local.is_some() => 1024 * 1024,
             Request::Raft if net.voters.contains(&sender) && net.local.is_some() => 2 * 1024 * 1024,
             Request::Attest | Request::Cache if source && net.local.is_some() => 65536,
             Request::Release(..) if sender == self.slot && net.local.is_some() => 65536,
@@ -617,12 +637,20 @@ impl Worker {
                 node.sync()?;
                 b"ok".to_vec()
             }
-            Request::Update if sender == 0 && net.local.is_some() => {
+            Request::Update if source && net.local.is_some() => {
                 admin::receive_roster(&body, net.revision)?;
                 b"ok".to_vec()
             }
+            Request::RosterSince(revision) if source && net.local.is_some() => {
+                if revision < net.revision {
+                    enroll::dashboard::export()?
+                } else {
+                    vec![]
+                }
+            }
             Request::Status => {
                 let usage = self.volume.sample()?;
+                let (reserved, headroom) = self.gate.capacity(&usage).map_err(|_| invalid())?;
                 let history = node.history.lock().unwrap();
                 serde_json::to_vec(&Status {
                     count: history.len(),
@@ -633,6 +661,8 @@ impl Worker {
                     repaired: self.repaired.load(Ordering::Relaxed),
                     occupied: usage.occupied,
                     temporary: usage.temporary,
+                    reserved: Some(reserved),
+                    headroom: Some(headroom),
                     free: usage.free,
                     quota: self.quota.load(Ordering::Acquire),
                 })?
@@ -649,12 +679,19 @@ impl Worker {
                     id: Sha256::digest(&body).into(),
                 };
                 let claim = history::claim(node, self.slot, dep)?;
-                self.receiver
-                    .lock()
-                    .map_err(|_| invalid())?
-                    .receive_admitted(claim, &body[..], &self.gate, 32768, || self.volume.sample())
-                    .map_err(io::Error::other)?
-                    .to_vec()
+                let existing = self.resume(node, dep)?;
+                if existing.is_empty() {
+                    self.receiver
+                        .lock()
+                        .map_err(|_| invalid())?
+                        .receive_admitted(claim, &body[..], &self.gate, 32768, || {
+                            self.volume.sample()
+                        })
+                        .map_err(io::Error::other)?
+                        .to_vec()
+                } else {
+                    existing
+                }
             }
             Request::Resume(digest, bytes) if source => self.resume(
                 node,
@@ -751,6 +788,32 @@ pub(super) fn serve(nodes: Nodes) -> io::Result<()> {
                     }
                 });
             }
+            scope.spawn(|| {
+                use spareroom_storage::reconcile::{Sweep, Totals};
+                loop {
+                    let mut sweep = Sweep::default();
+                    let mut totals = Totals::default();
+                    loop {
+                        let result = worker
+                            .receiver
+                            .lock()
+                            .expect("worker receiver")
+                            .reconcile_step(&worker.volume, &mut sweep, &mut totals, 16);
+                        match result {
+                            Ok(true) => {
+                                eprintln!("Storage reconciliation complete: {totals:?}");
+                                break;
+                            }
+                            Ok(false) => std::thread::sleep(Duration::from_secs(2)),
+                            Err(e) => {
+                                eprintln!("Storage reconciliation interrupted: {e}");
+                                break;
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            });
             scope.spawn(|| {
                 let mut cursors: Vec<_> = worker
                     .nodes

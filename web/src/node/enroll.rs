@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 const ME: &str = "/state/host.json";
 const ROOT: &str = "/state/root.json";
 const ACTIVE: &str = "/state/roster.json";
-const MAX: usize = 1024 * 1024;
+pub(super) const MAX: usize = 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub(super) struct Member {
@@ -49,11 +49,15 @@ struct Invite {
     name: String,
     expires: u64,
     challenge: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    author: Option<usize>,
 }
 #[derive(Serialize, Deserialize)]
 struct Offer {
     ticket: Signed<Invite>,
     secret: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    roster: Option<Package>,
 }
 #[derive(Serialize, Deserialize)]
 struct Claim {
@@ -222,6 +226,7 @@ fn emit(data: &impl Serialize) -> io::Result<()> {
 enum Edit {
     Add(Member),
     Move(Signed<Relocation>),
+    Zone(String),
     Retire(usize),
     ReplaceVoter(usize, usize),
     Recover(recovery::Checkpoint),
@@ -234,9 +239,22 @@ struct Relocation {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Step {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    author: Option<usize>,
     change: Signed<Edit>,
     votes: std::collections::BTreeMap<usize, String>,
 }
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Pending {
+    Bound {
+        parent: [u8; 32],
+        change: Signed<Edit>,
+    },
+    Legacy(Signed<Edit>),
+}
+const PENDING: &str = "/state/next-edit";
+
 #[derive(Serialize, Deserialize)]
 struct Package {
     #[serde(flatten)]
@@ -250,6 +268,7 @@ pub(super) struct Group {
     pub members: Vec<Member>,
     pub local: usize,
     pub revision: u64,
+    pub zones: ZoneHistory,
     pub retired: BTreeSet<usize>,
     pub voters: Vec<usize>,
     pub prior: Vec<Vec<usize>>,
@@ -273,7 +292,24 @@ fn continuing(old: &[usize], out: usize) -> io::Result<[usize; 2]> {
 impl Group {
     // Each handoff is a log barrier signed by BOTH remaining machines.
     // The incoming machine has never run Raft and must learn the prefix.
-    fn edit(&mut self, change: &Edit) -> io::Result<()> {
+    fn edit(&mut self, author: usize, change: &Edit) -> io::Result<()> {
+        if let Edit::Zone(label) = change {
+            let member = self.members.get_mut(author).ok_or_else(invalid)?;
+            let before = member.zone_id();
+            require(
+                !self.retired.contains(&author) && (label.is_empty() || self::label(label)),
+                "invalid zone change",
+            )?;
+            member.zone.clone_from(label);
+            require(member.zone_id() != before, "zone is unchanged")?;
+            select_voters(
+                &self.members.iter().map(Member::zone_id).collect::<Vec<_>>(),
+                Some(self.voters.clone().try_into().map_err(|_| invalid())?),
+            )?;
+            self.zones.changed(self.revision + 1, author, before);
+            self.revision += 1;
+            return Ok(());
+        }
         if let Edit::Recover(checkpoint) = change {
             recovery::transition(self, checkpoint)?;
         } else if let Edit::ReplaceVoter(out, new) = *change {
@@ -313,15 +349,12 @@ fn apply_edit(
     edit: &Edit,
 ) -> io::Result<()> {
     match edit {
-        Edit::Recover(_) | Edit::ReplaceVoter(..) => return Err(invalid()),
+        Edit::Recover(_) | Edit::ReplaceVoter(..) | Edit::Zone(_) => return Err(invalid()),
         Edit::Add(m) => members.push(m.clone()),
         Edit::Retire(slot) => {
             require(
-                *slot != 0
-                    && *slot < members.len()
-                    && !voters.contains(slot)
-                    && retired.insert(*slot),
-                "cannot retire the founder, a voter or an inactive host",
+                *slot < members.len() && !voters.contains(slot) && retired.insert(*slot),
+                "cannot retire a voter or an inactive host",
             )?;
         }
         Edit::Move(request) => {
@@ -367,6 +400,7 @@ impl Package {
             members,
             local: 0,
             revision: 0,
+            zones: ZoneHistory::default(),
             retired: BTreeSet::new(),
             voters,
             prior: vec![],
@@ -375,7 +409,12 @@ impl Package {
         };
         let mut previous = [0; 32];
         for (i, step) in self.edits.iter().enumerate() {
-            verify(&step.change, root.issuer)?;
+            let author = step.author.unwrap_or(0);
+            require(!group.retired.contains(&author), "roster signer is retired")?;
+            verify(
+                &step.change,
+                group.members.get(author).ok_or_else(invalid)?.signing,
+            )?;
             let seq = i as u64 + 1;
             let decision = quorum::Decision::administrative(
                 root.cluster,
@@ -383,10 +422,12 @@ impl Package {
                 seq,
                 previous,
                 &(fingerprint(&self.genesis)?, &step.change),
-            )?;
+            )?
+            .by_member(author)?;
             if let Edit::Recover(checkpoint) = &step.change.data {
                 require(
-                    checkpoint.genesis == fingerprint(&self.genesis)?,
+                    author == recovery::coordinator(&group, checkpoint)
+                        && checkpoint.genesis == fingerprint(&self.genesis)?,
                     "wrong recovery origin",
                 )?;
                 recovery::add_candidates(&mut group, checkpoint)?;
@@ -403,7 +444,7 @@ impl Package {
                     "incomplete handoff",
                 )?;
             }
-            group.edit(&step.change.data)?;
+            group.edit(author, &step.change.data)?;
             previous = decision.hash();
         }
         Ok((group, previous))
@@ -428,8 +469,12 @@ impl Package {
     fn extend(&mut self, edit: Edit) -> io::Result<()> {
         require(!matches!(edit, Edit::Recover(_)), "offline recovery only")?;
         let nodes = Network::open()?;
-        let founder = &nodes[0];
-        require(founder.home(), "only the founder may extend the roster")?;
+        let author = nodes[0].net.local.ok_or_else(invalid)?;
+        require(
+            !matches!(edit, Edit::Retire(slot) if slot == author),
+            "retire from another host",
+        )?;
+        let proposer = &nodes[author];
         let root = &self.genesis.data.root;
         let (mut group, prev) = self.project(root)?;
         let seq = group.revision + 1;
@@ -437,7 +482,7 @@ impl Package {
             Edit::ReplaceVoter(out, _) => Some(continuing(&group.voters, out)?),
             _ => None,
         };
-        group.edit(&edit)?;
+        group.edit(author, &edit)?;
         let change = sign(edit)?;
         let decision = quorum::Decision::administrative(
             root.cluster,
@@ -446,11 +491,39 @@ impl Package {
             prev,
             &(fingerprint(&self.genesis)?, &change),
         )?;
+        let decision = decision.by_member(author)?;
         // Persist the exact request before proposing. No second edit can
         // overtake a committed change after a crash or a lost response.
-        save("/state/next-edit", &change)?;
-        let votes = decision.certify_with(founder, required)?;
-        self.edits.push(Step { change, votes });
+        if Path::new(PENDING).try_exists()? {
+            let pending = load::<Pending>(PENDING)?;
+            let prior = match pending {
+                Pending::Bound { parent, change } if parent == prev => change,
+                Pending::Legacy(change) => change,
+                _ => {
+                    return Err(io::Error::other(
+                        "resolve the superseded pending edit first",
+                    ));
+                }
+            };
+            require(
+                fingerprint(&prior)? == fingerprint(&change)?,
+                "retry the pending change",
+            )?;
+        } else {
+            save(
+                PENDING,
+                &Pending::Bound {
+                    parent: prev,
+                    change: change.clone(),
+                },
+            )?;
+        }
+        let votes = decision.certify_with(proposer, required)?;
+        self.edits.push(Step {
+            author: decision.member(),
+            change,
+            votes,
+        });
         self.replace()?;
         fs::remove_file("/state/next-edit")?;
         emit(self)
@@ -462,6 +535,31 @@ impl Package {
         tmp.persist(ACTIVE).map_err(|err| err.error)?;
         fs::File::open("/state")?.sync_all()
     }
+}
+/// Validate the edit before committing its position in stream 32. A
+/// malformed proposal must not occupy the next revision indefinitely.
+pub(super) fn validate_proposal(
+    revision: u64,
+    author: usize,
+    previous: [u8; 32],
+    data: &str,
+) -> io::Result<()> {
+    let package: Package = load(ACTIVE)?;
+    let (mut group, head) = package.project(&load(ROOT)?)?;
+    let (genesis, change): (String, Signed<Edit>) = serde_json::from_str(data)?;
+    require(
+        group.revision == revision && previous == head && genesis == fingerprint(&package.genesis)?,
+        "stale roster proposal",
+    )?;
+    require(
+        !group.retired.contains(&author) && !matches!(change.data, Edit::Recover(_)),
+        "unauthorized roster proposal",
+    )?;
+    verify(
+        &change,
+        group.members.get(author).ok_or_else(invalid)?.signing,
+    )?;
+    group.edit(author, &change.data)
 }
 pub(super) fn tls_path(m: &Member) -> io::Result<PathBuf> {
     let original: Member = load(ME)?;
@@ -479,6 +577,7 @@ pub(super) fn roster() -> io::Result<Group> {
 }
 fn authorize_invite(stream: usize, challenge: [u8; 32], data: &impl Serialize) -> io::Result<()> {
     let nodes = Network::open()?;
+    let local = nodes[0].net.local.ok_or_else(invalid)?;
     let seq = u64::from_be_bytes(challenge[..8].try_into().unwrap()).max(1);
     quorum::Decision::administrative(
         nodes[0].scope.cluster,
@@ -487,7 +586,8 @@ fn authorize_invite(stream: usize, challenge: [u8; 32], data: &impl Serialize) -
         [0; 32],
         &(challenge, data),
     )?
-    .certify(&nodes[0])?;
+    .by_member(local)?
+    .certify(&nodes[local])?;
     Ok(())
 }
 fn ticket_path(key: &[u8; 32]) -> String {
@@ -558,6 +658,10 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
         }
         check_start(group.prior.len())?;
         match cmd {
+            "change-zone" => {
+                package.extend(Edit::Zone(get(1)?.to_owned()))?;
+                return Ok(ExitCode::SUCCESS);
+            }
             "prepare-move" => {
                 let mut member = group.members[group.local].clone();
                 member.address = get(1)?.into();
@@ -605,8 +709,18 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             "retry" => {
-                let pending: Signed<Edit> = load("/state/next-edit")?;
-                verify(&pending, root.issuer)?;
+                let pending = match load::<Pending>(PENDING)? {
+                    Pending::Bound { parent, change } => {
+                        if package.project(&root)?.1 != parent {
+                            fs::remove_file(PENDING)?;
+                            emit(&package)?;
+                            return Ok(ExitCode::SUCCESS);
+                        }
+                        change
+                    }
+                    Pending::Legacy(change) => change,
+                };
+                verify(&pending, me.signing)?;
                 if package
                     .edits
                     .last()
@@ -640,7 +754,16 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
                 fingerprint(root)? == get(1)?,
                 "incorrect cluster fingerprint",
             )?;
-            verify(&ticket, root.issuer)?;
+            let issuer = match ticket.data.author {
+                None => root.issuer,
+                Some(slot) => {
+                    let package = offer.roster.ok_or_else(invalid)?;
+                    let (group, _) = package.project(root)?;
+                    require(!group.retired.contains(&slot), "issuer retired")?;
+                    group.members.get(slot).ok_or_else(invalid)?.signing
+                }
+            };
+            verify(&ticket, issuer)?;
             let secret = SigningKey::from_bytes(&offer.secret);
             require(
                 ticket.data.name == me.name
@@ -665,7 +788,12 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
         }
         _ => {
             let root: Root = load(ROOT)?;
-            require(root.issuer == me.signing, "founder operation")?;
+            let local = if active {
+                roster()?.local
+            } else {
+                require(root.issuer == me.signing, "founder operation")?;
+                0
+            };
             match cmd {
                 "invite" => {
                     let name = get(1)?;
@@ -677,13 +805,23 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
                         name: name.into(),
                         expires: now()? + 86400,
                         challenge,
+                        author: (local != 0).then_some(local),
                     })?;
                     if active {
                         authorize_invite(97, challenge, &ticket)?;
                     }
                     save(&ticket_path(&challenge), &ticket)?;
                     eprintln!("Invitation ID {}", hex(&challenge));
-                    emit(&Offer { ticket, secret })?;
+                    let roster = if local != 0 {
+                        Some(load(ACTIVE)?)
+                    } else {
+                        None
+                    };
+                    emit(&Offer {
+                        ticket,
+                        secret,
+                        roster,
+                    })?;
                 }
                 "revoke" => {
                     let path = ticket_path(&fixed(get(1)?)?);
@@ -707,7 +845,8 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
                     let t = &ticket.data;
                     let path = ticket_path(&t.challenge);
                     require(
-                        t.root == root
+                        t.author.unwrap_or(0) == local
+                            && t.root == root
                             && t.name == m.name
                             && now()? < t.expires
                             && Path::new(&path).exists()

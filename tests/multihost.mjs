@@ -16,6 +16,8 @@ const initial = [0,1,2,3];
 const cappedWorkers = new Set();
 let draining = false;
 let httpsRecovery;
+const candidateImage = process.env.SPAREROOM_TEST_IMAGE || 'spareroom:host';
+let runningImage = process.env.SPAREROOM_UPGRADE_FROM || candidateImage;
 function live(i,args,input,fail) {
   return compose(i,['exec','-T','node','sh','/app/host.sh',...args],input,fail);
 }
@@ -59,7 +61,7 @@ function docker(args, env = {}, input, fail = false) {
 function compose(i, args, input, fail) {
   return docker(['compose','-p',project(i),'-f','compose.host.yaml','-f','compose.volume.yaml','-f','compose.recovery.yaml',...args], {
     SPAREROOM_QUOTA_BYTES:cappedWorkers.has(i)||(i===4&&draining)?'0':'10737418240',
-    SPAREROOM_SOURCE:path(i), SPAREROOM_BIND:'127.0.0.1',SPAREROOM_IMAGE:'spareroom:host',
+    SPAREROOM_SOURCE:path(i), SPAREROOM_BIND:'127.0.0.1',SPAREROOM_IMAGE:runningImage,
     SPAREROOM_RECOVERY_PORT:String(18600+i), SPAREROOM_RECOVERY_ORIGIN:origin(i,true),
     SPAREROOM_PORT:String(18400+i), SPAREROOM_PEER_PORT:String(18500+i), SPAREROOM_INTERVAL:'0',
   },input,fail);
@@ -307,9 +309,29 @@ try {
   browser=await chromium.launch({channel:process.env.BROWSER_CHANNEL,headless:true,args:httpsRecovery.chromiumArgs});
   await delay(5500);
   await expand(genesis);
-  const alice=await login(0,0,true);
-  const bob=await login(1,1,true);
+  let alice=await login(0,0,true);
+  let bob=await login(1,1,true);
   await download(alice,0);
+  if (process.env.SPAREROOM_UPGRADE_FROM) {
+    const previous = docker(['image','inspect','-f','{{.Id}}',runningImage]).stdout.trim();
+    const next = docker(['image','inspect','-f','{{.Id}}',candidateImage]).stdout.trim();
+    assert.notEqual(previous,next,'The upgrade drill needs two distinct images');
+    for (const i of all) compose(i,['stop','-t','5','node']);
+    runningImage = candidateImage;
+    for (const i of [2,3,4,1,0]) compose(i,['up','-d','--no-build','node']);
+    await Promise.all(all.map(waitForNode));
+    for (const i of all) assert.equal(docker(['inspect','-f','{{.Image}}',name(i)]).stdout.trim(),next);
+    const restored = await login(3,0,false,true);
+    await restored.selectOption('#versions','1');
+    await download(restored,0);
+    await restored.close();
+    // Session state is volatile. Reauthenticate after restarting the hosts.
+    await alice.close();
+    await bob.close();
+    alice = await login(0,0);
+    bob = await login(1,1);
+    console.log('Restored the pre-upgrade snapshot on the candidate image from the existing volumes.');
+  }
   const index=await (await request(alice,0,{op:'index',seq:1})).json();
   const foreign=index.dependencies.find(dep=>dep.kind===1);
   assert.equal((await request(bob,1,{op:'object',seq:1,kind:1,id:foreign.id,attempt:0})).status(),403);
@@ -321,12 +343,14 @@ try {
   const status=await (await request(portal,0,{op:'status'},true)).json();
   assert.deepEqual(status.peers,[]);
   assert.deepEqual(status.workers,[]);
+  const previousCount=status.pages.length;
   const old=credentials[0];
   credentials[0]=randomBytes(32).toString('hex');
   await alice.click('#security summary');
   await alice.fill('#oldPass',old);
   await alice.fill('#newPass',credentials[0]);
   await alice.fill('#repeatPass',credentials[0]);
+  await alice.check('#replaceWrapping');
   await alice.click('#rotate button');
   await alice.locator('#message').filter({hasText:'Passphrase changed'}).waitFor();
   assert.equal((await request(portal,0,{op:'status'},true)).status(),403);
@@ -374,8 +398,14 @@ try {
   await carol.waitForFunction(()=>document.querySelectorAll('#versions option').length===2);
   await download(carol,2);
   const returning=await login(0,0);
-  await returning.waitForFunction(()=>document.querySelectorAll('#versions option').length>=2);
+  await returning.waitForFunction(n=>document.querySelectorAll('#versions option').length>n, previousCount);
   await download(returning,0);
+  const rekeyed = (await (await request(returning,0,{op:'status'})).json()).pages.length;
+  const freshIndex = await (await request(returning,0,{op:'index',seq:rekeyed})).json();
+  const exposed = new Set(index.dependencies.map(dep=>dep.id));
+  assert.ok(freshIndex.dependencies.every(dep=>!exposed.has(dep.id)),
+    'Fresh capture reused ciphertext accessible with an earlier key');
+  console.log('New wrapping key preserved the old snapshot and replaced all ciphertext on the next capture.');
   console.log('Durable voter restart, re-election and next snapshot verified.');
   await quotaPause(returning);
   await returningWorkerCatchUp(returning);

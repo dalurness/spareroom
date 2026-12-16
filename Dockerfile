@@ -29,7 +29,12 @@ RUN cargo fmt --all -- --check
 RUN cargo clippy --locked --workspace --all-targets -- -D warnings
 
 FROM workspace AS build
-RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/build/target cargo build --locked --release -p spareroom-web --bins && cp target/release/preflight target/release/spareroom-web /tmp/
+# Git archives can carry file times older than the compiler cache. Rebuild
+# workspace crates (including embedded web assets) while retaining dependencies.
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/build/target \
+    cargo clean --release -p spareroom-sim -p spareroom-storage -p spareroom-protocol -p spareroom-web \
+    && cargo build --locked --release -p spareroom-web --bins \
+    && cp target/release/preflight target/release/spareroom-web /tmp/
 
 FROM debian:bookworm-slim
 RUN mkdir -p /backup /app && mkdir -m 700 /state /storage /source /worker1 /worker2 /worker3 /recovery && chown 10001:10001 /state /storage /source /worker1 /worker2 /worker3 /recovery

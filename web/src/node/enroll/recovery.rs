@@ -111,10 +111,8 @@ pub(in crate::node) fn check_start(epoch: usize) -> io::Result<()> {
 pub(super) fn transition(group: &mut Group, c: &Checkpoint) -> io::Result<()> {
     emergency_voters(&group.voters, c.voters)?;
     require(
-        c.cluster == group.cluster
-            && c.revision == group.revision + 1
-            && (!group.voters.contains(&0) || c.voters[0] == 0),
-        "recovery requires the founder and the current roster",
+        c.cluster == group.cluster && c.revision == group.revision + 1,
+        "recovery requires the current roster",
     )?;
     require(
         c.voters.iter().all(|i| !group.retired.contains(i))
@@ -143,6 +141,15 @@ fn required(group: &Group, c: &Checkpoint) -> BTreeSet<usize> {
     (0..group.members.len())
         .filter(|i| !group.retired.contains(i) && (!group.voters.contains(i) || *i == c.voters[0]))
         .collect()
+}
+// Preserve existing signed checkpoints. If the founder was retired or is
+// one of the fenced voters, the sole surviving voter coordinates instead.
+pub(super) fn coordinator(group: &Group, c: &Checkpoint) -> usize {
+    if required(group, c).contains(&0) {
+        0
+    } else {
+        c.voters[0]
+    }
 }
 fn verify_approvals(
     group: &Group,
@@ -281,6 +288,7 @@ pub(super) fn run(args: &[String], mut package: Package, mut group: Group) -> io
         "host is excluded from recovery",
     )?;
     let needed = required(&group, c);
+    let signer = coordinator(&group, c);
     verify_approvals(&group, c, &bundle.approvals, cmd == "recover-install")?;
     transition(&mut group, c)?;
     quorum::review(&nodes, &bundle.records, previous)?;
@@ -326,7 +334,7 @@ pub(super) fn run(args: &[String], mut package: Package, mut group: Group) -> io
     if cmd == "recover-inspect" && bundle.founder.is_none() {
         require(
             bundle.barrier.is_none() && bundle.approvals.is_empty(),
-            "missing founder signature",
+            "missing coordinator signature",
         )?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -336,21 +344,22 @@ pub(super) fn run(args: &[String], mut package: Package, mut group: Group) -> io
         "confirm the fingerprint and permanently isolate the old voters first",
     )?;
     let choice = lock_path(net.prior.len());
-    if cmd == "recover-sign" && local == 0 && bundle.founder.is_none() {
+    if cmd == "recover-sign" && local == signer && bundle.founder.is_none() {
         bundle.founder = Some(sign(Edit::Recover(c.clone()))?);
     }
     let change = bundle
         .founder
         .as_ref()
-        .ok_or_else(|| io::Error::other("founder must sign first"))?;
-    verify(change, root.issuer)?;
+        .ok_or_else(|| io::Error::other("recovery coordinator must sign first"))?;
+    verify(change, group.members[signer].signing)?;
     require(
         matches!(&change.data,Edit::Recover(candidate) if pin(candidate)?==id),
-        "wrong founder checkpoint",
+        "wrong recovery checkpoint",
     )?;
     let decision =
         quorum::Decision::administrative(c.cluster, 32, c.revision, previous, &(genesis, change))?;
-    if cmd == "recover-sign" && local == 0 {
+    let decision = decision.by_member(signer)?;
+    if cmd == "recover-sign" && local == signer {
         bundle.barrier = Some(decision.signed(net)?);
     }
     let barrier = bundle.barrier.as_ref().ok_or_else(invalid)?;
@@ -380,6 +389,7 @@ pub(super) fn run(args: &[String], mut package: Package, mut group: Group) -> io
         )?;
         package.edits.push(Step {
             change: change.clone(),
+            author: decision.member(),
             votes: bundle.approvals,
         });
         package.local(root, &load(ME)?)?;

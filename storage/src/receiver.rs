@@ -44,8 +44,12 @@ impl From<AdmissionError> for ReceiveError {
 }
 
 pub struct Receiver {
-    store: Store,
-    db: Connection,
+    // Serialize receiver processes too: a second worker must never unlink a
+    // temporary name while its writer is still publishing.
+    #[cfg(target_os = "linux")]
+    _writer_lock: fs::File,
+    pub(crate) store: Store,
+    pub(crate) db: Connection,
     cluster: [u8; 16],
     worker: [u8; 16],
     key: SigningKey,
@@ -113,6 +117,12 @@ impl Receiver {
             }
             _ => return Err(ReceiveError::Schema(version)),
         }
+        #[cfg(target_os = "linux")]
+        let writer_lock = {
+            let directory = fs::File::open(&store.root)?;
+            directory.try_lock().map_err(io::Error::from)?;
+            directory
+        };
         if version < 2 {
             tx.execute_batch(
                 "CREATE TABLE released (
@@ -120,10 +130,17 @@ impl Receiver {
             ) STRICT; PRAGMA user_version=2;",
             )?;
         }
+        // Receipt v1 stores kind and digest contiguously at offset 65.
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS transfers_object
+             ON transfers(substr(claim,66,33))",
+        )?;
         tx.commit()?;
         // Persist the new SQLite database directory entry on first creation.
         crate::sync_dir(&state)?;
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            _writer_lock: writer_lock,
             store,
             db,
             cluster,
@@ -141,29 +158,14 @@ impl Receiver {
             .prepare("SELECT transfer, generation, claim, receipt FROM transfers WHERE transfer NOT IN (SELECT transfer FROM released)")?;
         let mut rows = statement.query([])?;
         let mut records = Vec::new();
-        let key = self.key.verifying_key();
         while let Some(row) = rows.next()? {
-            let transfer: Vec<u8> = row.get(0)?;
-            let generation: Vec<u8> = row.get(1)?;
-            let body: Vec<u8> = row.get(2)?;
-            let signed: Option<Vec<u8>> = row.get(3)?;
-            let claim = Receipt::decode_claim(&body, self.cluster, self.worker)?;
-            if transfer != claim.transfer || generation != claim.allocation_generation.to_be_bytes()
-            {
-                return Err(ReceiveError::JournalMismatch);
-            }
-            if let Some(bytes) = &signed {
-                let verified = Receipt::verify(bytes, self.cluster, self.worker, &key)?;
-                if verified != claim {
-                    return Err(ReceiveError::JournalMismatch);
-                }
-            }
+            let (claim, receipted) = self.audit_row(row)?;
             let (kind, id) = object(claim);
             records.push(inventory::Record {
                 kind,
                 id,
                 bytes: claim.bytes,
-                receipted: signed.is_some(),
+                receipted,
             });
         }
         Ok(inventory::inspect(
@@ -171,6 +173,28 @@ impl Receiver {
             records,
             |kind, id, bytes| self.store.verify(kind, id, bytes),
         )?)
+    }
+
+    pub(crate) fn audit_row(
+        &self,
+        row: &rusqlite::Row<'_>,
+    ) -> Result<(Receipt, bool), ReceiveError> {
+        let transfer: Vec<u8> = row.get(0)?;
+        let generation: Vec<u8> = row.get(1)?;
+        let body: Vec<u8> = row.get(2)?;
+        let signed: Option<Vec<u8>> = row.get(3)?;
+        let claim = Receipt::decode_claim(&body, self.cluster, self.worker)?;
+        if transfer != claim.transfer || generation != claim.allocation_generation.to_be_bytes() {
+            return Err(ReceiveError::JournalMismatch);
+        }
+        if let Some(bytes) = &signed {
+            let verified =
+                Receipt::verify(bytes, self.cluster, self.worker, &self.key.verifying_key())?;
+            if verified != claim {
+                return Err(ReceiveError::JournalMismatch);
+            }
+        }
+        Ok((claim, signed.is_some()))
     }
 
     /// Share one gate across all writers on a volume. Include a conservative
@@ -185,20 +209,31 @@ impl Receiver {
         sample: impl FnOnce() -> io::Result<Usage>,
     ) -> Result<Signed, ReceiveError> {
         self.check_scope(claim)?;
-        match self.lookup(claim) {
+        let repair_pending = match self.lookup(claim) {
             Ok(Transfer::Complete(signed)) => {
                 let (kind, id) = object(claim);
                 self.store.verify(kind, id, claim.bytes)?;
                 return Ok(signed);
             }
-            Ok(Transfer::Pending) | Err(ReceiveError::UnknownTransfer) => {}
+            Ok(Transfer::Pending) => match self.resume(claim) {
+                Ok(signed) => return Ok(signed),
+                Err(ReceiveError::Io(e)) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(ReceiveError::Io(e)) if crate::object_corruption(&e) => true,
+                Err(e) => return Err(e),
+            },
+            Err(ReceiveError::UnknownTransfer) => false,
             Err(error) => return Err(error),
-        }
+        };
         let bytes = claim
             .bytes
             .checked_add(overhead)
             .ok_or(AdmissionError::Invalid)?;
         let _permit = gate.reserve(claim.transfer, bytes, sample)?;
+        if repair_pending {
+            let (kind, id) = object(claim);
+            self.store.repair_corrupt(kind, id, claim.bytes, source)?;
+            return self.complete(claim);
+        }
         self.receive(claim, source)
     }
 
@@ -281,6 +316,40 @@ impl Receiver {
         }
     }
 
+    /// The caller resolves both worker epochs from the certified roster.
+    /// Rebind an installed allocation without unlinking or rewriting its bytes.
+    pub fn relocate(&mut self, old: Receipt, next: Receipt) -> Result<Signed, ReceiveError> {
+        self.check_scope(next)?;
+        if old.zone_revision >= next.zone_revision
+            || old.transfer == next.transfer
+            || old.digest != next.digest
+            || old.kind != next.kind
+            || old.bytes != next.bytes
+        {
+            return Err(ReceiveError::Conflict);
+        }
+        self.resume(old)?;
+        let signed = next.sign(&self.key);
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO transfers (transfer,generation,claim,receipt) VALUES (?1,?2,?3,?4)",
+            params![
+                &next.transfer,
+                &next.allocation_generation.to_be_bytes(),
+                &next.claim_bytes(),
+                &signed
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO released(transfer) VALUES (?1)",
+            [&old.transfer],
+        )?;
+        tx.commit()?;
+        Ok(signed)
+    }
+
     fn check_scope(&self, claim: Receipt) -> Result<(), ReceiveError> {
         if claim.cluster == self.cluster && claim.worker == self.worker {
             Ok(())
@@ -303,7 +372,7 @@ impl Receiver {
         // pending one, is a reason to retain the physical file.
         let stored = self.db.execute(
             "INSERT INTO released(transfer) SELECT ?1
-          WHERE NOT EXISTS(SELECT 1 FROM transfers WHERE transfer<>?1 AND substr(claim,67,32)=?2)",
+          WHERE NOT EXISTS(SELECT 1 FROM transfers WHERE transfer<>?1 AND transfer NOT IN (SELECT transfer FROM released) AND substr(claim,67,32)=?2)",
             params![&claim.transfer, &claim.digest],
         )?;
         if stored != 1 {
@@ -366,7 +435,7 @@ impl Receiver {
     }
 }
 
-fn object(claim: Receipt) -> (Kind, ObjectId) {
+pub(crate) fn object(claim: Receipt) -> (Kind, ObjectId) {
     let kind = match claim.kind {
         ObjectKind::Chunk => Kind::Chunk,
         ObjectKind::Metadata => Kind::Metadata,
@@ -431,6 +500,28 @@ mod tests {
     }
 
     #[test]
+    fn relocation_fences_the_old_receipt_without_deleting_shared_bytes() -> Result<(), ReceiveError>
+    {
+        let rig = Rig::new()?;
+        let mut worker = rig.reopen()?;
+        worker.receive(rig.claim, DATA)?;
+        let next = Receipt {
+            transfer: [9; 16],
+            zone_revision: 8,
+            allocation_generation: 10,
+            ..rig.claim
+        };
+        let signed = worker.relocate(rig.claim, next)?;
+        drop(worker);
+        let worker = rig.reopen()?;
+        assert_eq!(worker.resume(next)?, signed);
+        assert!(worker.resume(rig.claim).is_err());
+        assert!(worker.release(rig.claim).is_err());
+        worker.release(next)?;
+        Ok(())
+    }
+
+    #[test]
     fn v1_receipt_survives_journal_upgrade() -> Result<(), ReceiveError> {
         let rig = Rig::new()?;
         let receiver = rig.reopen()?;
@@ -462,6 +553,160 @@ mod tests {
         assert!(receiver.receive(rig.claim, Unread).is_err());
         assert!(receiver.release(rig.claim).is_err());
         assert!(receiver.inventory()?.files.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_repair_requires_verified_replacement_and_preserves_evidence()
+    -> Result<(), ReceiveError> {
+        let rig = Rig::new()?;
+        let receiver = rig.reopen()?;
+        assert!(receiver.receive(rig.claim, &b"short"[..]).is_err());
+        let (kind, id) = object(rig.claim);
+        let path = receiver.store.object_path(kind, id);
+        fs::write(&path, b"damaged")?;
+        let gate = Admission::new(10_000);
+        let usage = || {
+            Ok(Usage {
+                occupied: 7,
+                temporary: 0,
+                free: 10_000,
+                capacity: 10_000,
+            })
+        };
+        assert!(
+            receiver
+                .receive_admitted(rig.claim, &b"wrong"[..], &gate, 0, usage)
+                .is_err()
+        );
+        assert_eq!(fs::read(&path)?, b"damaged");
+        let signed = receiver.receive_admitted(rig.claim, DATA, &gate, 0, usage)?;
+        assert_eq!(receiver.resume(rig.claim)?, signed);
+        assert_eq!(receiver.inventory()?.quarantined, 7);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn second_worker_cannot_clean_an_active_writers_staging() -> Result<(), ReceiveError> {
+        let rig = Rig::new()?;
+        let first = rig.reopen()?;
+        assert!(
+            matches!(rig.reopen(), Err(ReceiveError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(first);
+        rig.reopen()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_publish_reconciles_without_quota_or_orphan_promotion() -> Result<(), ReceiveError>
+    {
+        let rig = Rig::new()?;
+        let receiver = rig.reopen()?;
+        assert!(receiver.receive(rig.claim, &b"short"[..]).is_err());
+        let (kind, id) = object(rig.claim);
+        receiver.store.install(kind, id, rig.claim.bytes, DATA)?;
+        let shard = receiver
+            .store
+            .object_path(kind, id)
+            .parent()
+            .unwrap()
+            .to_owned();
+        let staged = tempfile::NamedTempFile::new_in(&shard)?
+            .into_temp_path()
+            .keep()
+            .unwrap();
+        let orphan = shard.join(format!("{}{}", &id.hex()[..2], "0".repeat(62)));
+        fs::write(&orphan, DATA)?;
+        let unknown = shard.join(".tmp-operator");
+        fs::write(&unknown, b"unknown")?;
+        drop(receiver);
+        let mut restarted = rig.reopen()?;
+        let volume = crate::volume::Volume::open(&rig.objects)?;
+        let mut sweep = crate::reconcile::Sweep::default();
+        let mut totals = crate::reconcile::Totals::default();
+        while !restarted.reconcile_step(&volume, &mut sweep, &mut totals, 1)? {}
+        assert_eq!(totals.pending, 1);
+        assert_eq!(totals.removed_staging, 1);
+        assert_eq!(totals.orphans, 1);
+        assert_eq!(totals.corrupt, 1);
+        assert!(!staged.exists());
+        assert!(orphan.exists() && unknown.exists());
+        let signed =
+            restarted.receive_admitted(rig.claim, Unread, &Admission::new(0), 0, || {
+                panic!("durable pending object needs no new space")
+            })?;
+        assert_eq!(restarted.resume(rig.claim)?, signed);
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restarted_sweep_keeps_a_fenced_object_and_validates_active_claims()
+    -> Result<(), ReceiveError> {
+        use crate::reconcile::{Sweep, Totals};
+        let rig = Rig::new()?;
+        let mut receiver = rig.reopen()?;
+        let volume = crate::volume::Volume::open(&rig.objects)?;
+        receiver.receive(rig.claim, DATA)?;
+        // A durable release fence can survive a crash before the unlink.
+        receiver
+            .db
+            .execute("INSERT INTO released VALUES (?1)", [&rig.claim.transfer])?;
+        let data = b"another ciphertext";
+        let active = Receipt {
+            transfer: [4; 16],
+            allocation_generation: 9,
+            digest: Sha256::digest(data).into(),
+            bytes: data.len() as u64,
+            ..rig.claim
+        };
+        receiver.receive(active, data.as_slice())?;
+        let (kind, id) = object(active);
+        fs::remove_file(receiver.store.object_path(kind, id))?;
+        assert!(!receiver.reconcile_step(
+            &volume,
+            &mut Sweep::default(),
+            &mut Totals::default(),
+            1
+        )?);
+        drop(receiver);
+
+        let mut receiver = rig.reopen()?;
+        let mut sweep = Sweep::default();
+        let mut totals = Totals::default();
+        // Freeze the journal high-water mark before adding another claim.
+        assert!(!receiver.reconcile_step(&volume, &mut sweep, &mut totals, 1)?);
+        let new_data = b"a later write";
+        let later = Receipt {
+            transfer: [5; 16],
+            allocation_generation: 10,
+            digest: Sha256::digest(new_data).into(),
+            bytes: new_data.len() as u64,
+            ..rig.claim
+        };
+        receiver.receive(later, new_data.as_slice())?;
+        while !receiver.reconcile_step(&volume, &mut sweep, &mut totals, 16)? {}
+        assert_eq!(
+            (
+                totals.verified,
+                totals.missing,
+                totals.orphans,
+                totals.corrupt
+            ),
+            (0, 1, 1, 0)
+        );
+        assert!(matches!(
+            receiver.resume(rig.claim),
+            Err(ReceiveError::Conflict)
+        ));
+        let (kind, id) = object(rig.claim);
+        receiver.store.verify(kind, id, rig.claim.bytes)?;
+        let mut next = Sweep::default();
+        let mut totals = Totals::default();
+        while !receiver.reconcile_step(&volume, &mut next, &mut totals, 16)? {}
+        assert_eq!((totals.verified, totals.missing, totals.orphans), (1, 1, 1));
         Ok(())
     }
 

@@ -1,7 +1,7 @@
 // Served only on the private listener. Never store codes or signed transfers in browser storage.
 const $ = id => document.getElementById(id);
 const wizard = !!$('setup');
-let code, state, touch, timer, signPlan, plan, tab = 'overview';
+let code, state, touch, timer, signPlan, inspectCoverage, plan, tab = 'overview';
 const escape = value => String(value).replace(/[&<>"']/g, c =>
   ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[c]);
 const card = (title, body) => '<section class="card"><h2>' + title + '</h2>' + body + '</section>';
@@ -60,12 +60,12 @@ function setup() {
   let main = '';
   switch (state.phase) {
     case 'ready':
-      main = card('Start a new cluster', note('Only one host creates the cluster. It will issue invitations and manage membership.') +
+      main = card('Start a new cluster', note('Only one host creates the cluster. It issues the initial invitations and seals the roster.') +
         form('found', 'Create cluster')) +
         card('Join a cluster', form('claim', 'Create signed claim', transfer('Invitation', 'Cluster')));
       break;
     case 'claimed':
-      main = card('Join with the signed roster', note('Send your claim to the founder. Verify your device fingerprint separately. After approval, import the signed roster here.') +
+      main = card('Join with the signed roster', note('Send your claim to the inviting host. Verify your device fingerprint separately. After approval, import the signed roster here.') +
         form('install', 'Install roster', transfer('Roster'))) +
         card('Replace a lost claim', note('Use the same cluster and an unexpired invitation.') +
           form('claim', 'Create claim again', transfer('Invitation', 'Cluster'), ''));
@@ -96,7 +96,7 @@ function overview() {
     return '<div class="host-row"><div><strong>' + escape(m.name) + (i === local ? ' · you' : '') +
       '</strong><small>' + escape(m.address) + ' · ' + escape(m.zone || 'own zone') +
       '</small></div><span>' + (voters.includes(i) ? 'Voter' : 'Member') +
-      '</span><span>' + status + '</span><div>' + (w ? '<small>' + bytes(w.occupied + w.temporary) + ' / ' + bytes(w.quota) +
+      '</span><span>' + status + '</span><div>' + (w ? '<small>' + bytes(w.occupied) + ' hosted · ' + bytes(w.temporary) + ' temporary · ' + (w.reserved == null ? 'unknown' : bytes(w.reserved)) + ' reserved · ' + bytes(w.quota) + ' quota' +
         '</small><progress aria-label="Storage used" max="' + Math.max(w.quota, 1) + '" value="' + (w.occupied + w.temporary) + '"></progress>' : '—') + '</div></div>';
   }).join('');
   const versions = $('versions').cloneNode(true);
@@ -105,7 +105,7 @@ function overview() {
   for (const option of versions.options) option.defaultSelected = option.value === $('versions').value;
   return '<div class="stack">' + card('Cluster hosts', '<p class="badge">' + online + ' of 3 voters reachable</p>' +
     note('Two voters must agree to commit a change. Reachability alone cannot confirm agreement. Verify that zones correspond to separate sites.') + nodes) +
-    card('Check snapshot copies', note('Verify signed receipts for up to 16 encrypted objects at a time. Offline hosts may have further copies.') +
+    card('Snapshot health', note('Check remote copies and read encrypted manifests to measure logical file bytes. Offline hosts may hold more copies.') +
       (versions.options.length ? form('coverage', 'Check copies', versions.outerHTML) : 'No published snapshots yet.') +
       '<div id="coverage" aria-live="polite"></div>') + '</div>';
 }
@@ -121,21 +121,25 @@ function handoff() {
       note('Enroll a member who has never voted before starting a handoff.')));
 }
 function membership() {
-  const {members, voters, retired, founder, pending} = state;
-  const candidates = members.filter((_, i) => i && !voters.includes(i) && !retired.includes(i));
+  const {members, voters, retired, pending} = state;
+  const candidates = members.filter((_, i) => i !== state.local && !voters.includes(i) && !retired.includes(i));
   return '<div class="columns"><div class="stack">' +
     card('Signed roster', note('The running host uses revision ' + state.loaded + '. The saved roster is revision ' + state.revision + '.') +
-      (founder ? note('Give new hosts the signed file. Send it to existing hosts before reloading here. Updated hosts restart and sign users out.') +
-        form('send', 'Send to existing hosts') : '') + form('export', 'Get signed roster', '', '') +
+      note('Give new hosts the signed file. Send it to existing hosts before reloading here. Updated hosts restart and sign users out.') +
+        form('send', 'Send to existing hosts') + form('export', 'Get signed roster', '', '') +
       (state.revision !== state.loaded ? form('activate', 'Reload this host') : '') +
       '<details><summary>Import a signed update</summary>' + form('update', 'Save roster', transfer('Roster')) + '</details>') +
-    (founder ? (pending ? card('Unfinished roster change', form('retry', 'Retry change')) : invitations() + handoff() +
+    (pending ? card('Unfinished roster change', form('retry', 'Retry change')) : invitations() + handoff() +
       card('Approve a relocation', form('move', 'Approve move', transfer('Move', 'Move'))) +
       (candidates.length ? card('Retire a member', note('Drain storage and verify restores first. Retirement blocks peer access once updates reach each host. It does not erase copies.') +
         form('retire', 'Retire member', '<label>Member <select name="name">' + candidates.map(m =>
-          '<option>' + escape(m.name) + '</option>').join('') + '</select></label>' + field('confirm', 'Type the member name to confirm'), 'danger')) : '')) : '') +
-    '</div><aside>' + identity() + card('Move this host', note('Stage a new address and TLS certificate. Give the signed request and fingerprint to the founder. Keep the old endpoint reachable during the change.') +
-      form('prepare', 'Prepare move', address, '')) + '</aside></div>';
+          '<option>' + escape(m.name) + '</option>').join('') + '</select></label>' + field('confirm', 'Type the member name to confirm'), 'danger')) : '')) +
+    '</div><aside>' + identity() + card('Move this host', note('Stage a new address and TLS certificate. Give the signed request and fingerprint to a member. Keep the old endpoint reachable during the change.') +
+      form('prepare', 'Prepare move', address, '')) +
+      card('Change this host’s zone', note('Choose the physical site this host occupies. Finish pending backups and drains before the move. Distribute the signed roster, reload and recheck retained snapshot coverage.') +
+        form('zone', 'Change zone', '<label>Physical zone<input name="zone" ' + label +
+          ' value="' + escape(state.me.zone) + '"></label>' + note('Leave blank for the account’s own zone.') +
+          field('confirm', 'Type ' + escape(state.me.name) + ' to confirm'))) + '</aside></div>';
 }
 function retention() {
   const {expired, count, rolling, scheduled, committing, status} = state.retention;
@@ -208,15 +212,75 @@ function output(action, result) {
   box.querySelector('[data-dismiss]').onclick = () => { box.replaceChildren(); box.hidden = true; };
   box.scrollIntoView({block:'start'});
 }
-async function check(offset) {
+function rebuildEstimate(objects, lost) {
+  let needed = 0;
+  const workers = state.workers.flatMap((worker, i) => worker && state.eligible[i] && state.zones[i] !== lost ?
+    [{zone: state.zones[i], free: worker.headroom ?? 0, known: worker.headroom != null}] : []);
+  const headroom = workers.reduce((sum, worker) => sum + worker.free, 0);
+  let missing = false, noRoom = false;
+  for (const object of objects.values()) {
+    const surviving = object.zoneIds.filter(zone => zone !== lost);
+    if (!surviving.length) missing = true;
+    if (surviving.length === 1) {
+      needed += object.bytes;
+      if (!workers.some(w => w.zone !== surviving[0] && w.free >= object.bytes)) noRoom = true;
+    }
+  }
+  if (missing) return 'Rebuild blocked on checked copies. An object has no verified survivor.';
+  if (needed === 0) return 'Two verified zones remain for every checked object.';
+  if (workers.some(w => !w.known)) return bytes(needed) + ' to copy · some capacity readings unavailable.';
+  const reason = noRoom || headroom < needed ? 'Insufficient observed capacity or zone diversity.' :
+    'Placement and reservations still need confirmation.';
+  return bytes(needed) + ' to copy · ' + bytes(headroom) + ' reported headroom. ' + reason;
+}
+async function check() {
   const sequence = Number($('check-version').value);
-  const {objects, total} = await request('coverage', {sequence, offset});
-  const end = offset + objects.length;
-  $('coverage').innerHTML = note('Snapshot #' + sequence + ' · Objects ' + (offset + 1) + '–' + end + ' of ' + total) +
-    objects.map(o => '<div class="worker"><code title="' + escape(o.id) + '">' + escape(o.id.slice(0, 12)) +
+  const output = $('coverage');
+  const objects = new Map();
+  let offset = 0, total, checked, firstCheck;
+  do {
+    output.textContent = 'Checking remote copies · ' + offset + ' objects checked';
+    const page = await request('coverage', {sequence, offset});
+    total = page.total;
+    checked = page.checked;
+    firstCheck ??= page.started;
+    if (!page.objects.length) throw Error('Incomplete snapshot inventory.');
+    for (const object of page.objects) objects.set(object.id, object);
+    offset += page.objects.length;
+  } while (offset < total);
+  output.textContent = 'Reading snapshot manifests…';
+  const zones = [...new Set(state.zones)];
+  const {bytes: counts, readable, unknown} = await inspectCoverage(sequence, objects, zones);
+  const zoneName = zone => {
+    const names = state.members.filter((member, i) => state.zones[i] === zone && !member.zone).map(m => m.name);
+    return escape(names.length ? names.join(', ') + ' (owner zone)' : zone);
+  };
+  const rows = [...objects.values()];
+  output.innerHTML = '<h3>Snapshot #' + sequence + '</h3>' + note('Remote checks from ' +
+    new Date(firstCheck * 1000).toLocaleTimeString() + ' to ' + new Date(checked * 1000).toLocaleString() + '.') +
+    '<p><strong>' + bytes(counts[2]) + '</strong> in two or more zones · ' + bytes(counts[1]) +
+    ' in one zone · ' + bytes(counts[0]) + ' with no verified copy on the full path</p>' +
+    (unknown ? note('Partial totals. Unknown size for ' + unknown + ' unreadable manifests or invalid ranges.') : '') +
+    '<h3>Simulated zone loss</h3>' + note('Readable bytes assume an unlocked account, a surviving gateway and access to the snapshot index. Rebuild estimates use the host capacity shown above.') +
+    zones.map((zone, i) => '<p><strong>' + zoneName(zone) + ' lost</strong> · ' + bytes(readable[i]) +
+      ' readable<br><small>' + rebuildEstimate(objects, zone) + '</small></p>').join('') +
+    '<details><summary>Replica locations for ' + rows.length + ' encrypted objects</summary><div id="copy-rows"></div></details>';
+  // Limit rendered rows for large snapshots. Keep the logical totals for the full scan.
+  function renderPage(start) {
+    const container = $('copy-rows');
+    container.innerHTML = rows.slice(start, start + 16).map(o =>
+      '<div class="worker"><code title="' + escape(o.id) + '">' + escape(o.id.slice(0, 12)) +
       '…</code> ' + bytes(o.bytes) + '<span>' + escape(o.copies.join(', ') || 'No verified copies') +
-      '</span><strong>' + o.zones + ' zones</strong></div>').join('') +
-    (end < total ? '<button data-next="' + end + '">Check next objects</button>' : '');
+      '</span><strong>' + o.zones + ' zones</strong></div>').join('');
+    for (const [index,label] of [[start - 16,'Previous objects'], [start + 16,'Next objects']]) {
+      if (index < 0 || index >= rows.length) continue;
+      const button = document.createElement('button');
+      button.textContent = label;
+      button.onclick = () => renderPage(index);
+      container.append(button);
+    }
+  }
+  renderPage(0);
 }
 async function restart() {
   $('admin').innerHTML = '<section class="panel"><h1>Starting host…</h1><p>Sign in again when the dashboard opens.</p></section>';
@@ -255,7 +319,14 @@ async function apply(action, data) {
     $('logout').hidden = false;
     return;
   }
-  if (action === 'coverage') return check(0);
+  if (action === 'coverage') {
+    try { await check(); }
+    catch (error) {
+      $('coverage').textContent = 'Scan incomplete. Run Check copies to retry.';
+      throw error;
+    }
+    return;
+  }
   if (action === 'seal') {
     if (data.voters.length !== 3) throw Error('Choose exactly three voters.');
     const zones = state.members.filter(m => data.voters.includes(m.name)).map(m => m.zone || '@' + m.name);
@@ -325,7 +396,6 @@ $('admin').onchange = event => {
 $('admin').onclick = e => {
   const data = e.target.dataset;
   if (data.tab) { tab = data.tab; render(); }
-  if (data.next) perform(() => check(Number(data.next)));
   if (data.revoke) perform(() => apply('revoke', {pin:data.revoke}));
   if ('refresh' in data) perform(refresh);
 };
@@ -345,7 +415,8 @@ if (wizard) {
     $('admin').querySelector('input').focus();
   };
 }
-export function mount(expire, refreshBackups, authorize) {
+export function mount(expire, refreshBackups, authorize, inspect) {
+  inspectCoverage = inspect;
   signPlan = authorize;
   touch = expire;
   $('manage').hidden = false;

@@ -11,12 +11,14 @@ const prefix = 'srdash' + randomBytes(5).toString('hex');
 const hosts = ['alice','bob','carol','dan','eve'];
 const disaster = process.argv.includes('--majority-loss');
 const fresh = process.argv.includes('--fresh-voter');
+const survivor = fresh ? 2 : 0;
+const image = process.env.SPAREROOM_TEST_IMAGE || 'spareroom:host';
 const initial = disaster && !fresh ? 5 : 4;
 const projects = [];
 const secret = () => randomBytes(32).toString('hex');
 const codes = hosts.map(secret);
 const passwords = hosts.map(secret);
-const port = fresh ? 20700 : disaster ? 19700 : 18700;
+const port = fresh ? 20700 : disaster ? 19700 : process.argv.includes('--zone-change') ? 21700 : 18700;
 const origin = (i, recovery = false) => 'http://localhost:' + ((recovery ? port+200 : port) + i);
 const address = i => prefix + i + '-node-1';
 const source = i => resolve('target', prefix, hosts[i]);
@@ -25,7 +27,7 @@ const docker = (args, env = {}) => execFileSync('docker', args, {
 });
 function compose(i, ...args) {
   docker(['compose','-p',prefix+i,'-f','compose.host.yaml','-f','compose.volume.yaml','-f','compose.recovery.yaml',...args], {
-    SPAREROOM_SOURCE:source(i), SPAREROOM_BIND:'127.0.0.1', SPAREROOM_IMAGE:'spareroom:host',
+    SPAREROOM_SOURCE:source(i), SPAREROOM_BIND:'127.0.0.1', SPAREROOM_IMAGE:image,
     SPAREROOM_RECOVERY_PORT:String(port+200+i), SPAREROOM_RECOVERY_ORIGIN:origin(i,true),
     SPAREROOM_PORT:String(port+i), SPAREROOM_PEER_PORT:String(port+100+i), SPAREROOM_INTERVAL:'0',
     SPAREROOM_SETUP_CODE:codes[i], SPAREROOM_QUOTA_BYTES:'10737418240',
@@ -141,13 +143,34 @@ try {
   await Promise.all(pages.map(p => p.waitForSelector('#gate')));
   await wait(5500);
   if (disaster) compose(3,'stop','-t','1','node');
-  const alice = await login(0,0,true);
+  const alice = await login(survivor,survivor,true);
   if (disaster) {
     if (fresh) {
       await open(4);
       compose(4,'stop','-t','1','node');
     }
     await majorityLoss(alice,roster,pin);
+  } else if (process.argv.includes('--zone-change')) {
+    await alice.click('#manage');
+    await alice.click('[data-tab=membership]');
+    await submit(alice,'zone',{zone:'north',confirm:'alice'});
+    await submit(alice,'send');
+    await submit(alice,'activate');
+    await wait(6500);
+    const moved = await login(0,0);
+    await moved.locator('#versions').selectOption('1');
+    const restored = moved.waitForEvent('download');
+    await moved.locator('.file').filter({hasText:'dashboard.txt'}).getByRole('button').click();
+    assert.equal(readFileSync(await (await restored).path(),'utf8'),'Synthetic browser setup alice');
+    const other = await login(2,2,true);
+    await other.click('#manage');
+    await other.click('[data-tab=membership]');
+    await submit(other,'zone',{zone:'north',confirm:'carol'},true);
+    await moved.click('#manage');
+    await moved.locator('[data-tab=overview]').click();
+    await submit(moved,'coverage');
+    assert.match(await moved.textContent('#coverage'), /29 B in two or more zones/);
+    console.log('Replayed immutable pre-move history and rejected a voter zone collision.');
   } else await operations(alice,roster,pin);
 } catch (e) {
   for (const i of projects) {
@@ -165,7 +188,7 @@ try {
 async function majorityLoss(alice,roster,cluster) {
   const offline=(i,args,input='',error=null)=>{
     const result=spawnSync('docker',['run','--rm','-i','--network','none','--entrypoint','sh',
-      '--mount','type=volume,source='+prefix+i+'_state,target=/state','spareroom:host','/app/host.sh',...args],
+      '--mount','type=volume,source='+prefix+i+'_state,target=/state',image,'/app/host.sh',...args],
       {input,encoding:'utf8',timeout:40000});
     if(error){
       assert.notEqual(result.status,0);
@@ -180,51 +203,51 @@ async function majorityLoss(alice,roster,cluster) {
   },op);
   const first=await api(alice,'status');
   assert.ok(first.pages.length);
-  offline(0,['recover-export','bob','eve'],'',/Stop the node/);
+  offline(survivor,['recover-export','bob','eve'],'',/Stop the node/);
   // Dan has been offline throughout publication. Every pair of copies has
-  // at least one survivor when Carol also disappears.
+  // at least one survivor when the second voter also disappears.
   for(const i of [2,1,4,0]) compose(i,'stop','-t','1','node');
   if(fresh) offline(4,['recover-join',secret()],roster,/cluster fingerprint/);
   const candidate=fresh ? offline(4,['recover-join',cluster],roster).stdout : '';
-  const draft=offline(0,['recover-export','bob','eve',...(fresh?['--join']:[])],candidate);
+  const draft=offline(survivor,['recover-export','bob','eve',...(fresh?['--join']:[])],candidate);
   if(fresh) assert.ok(draft.stderr.includes(JSON.parse(candidate).data.member.name));
   const id=draft.stderr.match(/Recovery fingerprint ([0-9a-f]{64})/)[1];
   const ack='OLD-VOTERS-FENCED';
   const sign=['recover-sign',id,ack];
   const install=['recover-install',id,ack];
-  offline(0,['recover-sign',secret(),ack],draft.stdout,/confirm the fingerprint/);
+  offline(survivor,['recover-sign',secret(),ack],draft.stdout,/confirm the fingerprint/);
   offline(1,['recover-inspect'],draft.stdout);
   const changed=JSON.parse(draft.stdout);
   assert.ok(changed.records.pop());
-  offline(0,sign,JSON.stringify(changed),/changed recovery log/);
-  let bundle=offline(0,sign,draft.stdout).stdout;
-  offline(0,install,bundle,/missing survivor approvals/);
+  offline(survivor,sign,JSON.stringify(changed),/changed recovery log/);
+  let bundle=offline(survivor,sign,draft.stdout).stdout;
+  offline(survivor,install,bundle,/missing survivor approvals/);
   for(const i of [1,4]) bundle=offline(i,sign,bundle).stdout;
   const invalid=JSON.parse(bundle);
-  invalid.approvals[1]=invalid.approvals[0];
+  invalid.approvals[1]=invalid.approvals[survivor];
   offline(1,install,JSON.stringify(invalid),/invalid cluster data/);
-  for(const i of [0,1,4]) offline(i,install,bundle);
+  for(const i of [survivor,1,4]) offline(i,install,bundle);
   assert.match(offline(1,install,bundle).stderr,/Already installed/);
   console.log('Recovered a committed prefix with two voters lost. Rejected live export, tampering, wrong pin and incomplete approvals.');
-  for(const i of [1,4,0]) compose(i,'start','node');
+  for(const i of [1,4,survivor]) compose(i,'start','node');
   await wait(8000);
-  const owner=await login(0,0);
+  const owner=await login(survivor,survivor);
   const state=await api(owner,'status');
-  assert.deepEqual(state.peers.filter(p=>p.voter).map(p=>p.name),['alice','bob','eve']);
-  assert.deepEqual(state.peers.filter(p=>p.retired).map(p=>p.name),['carol','dan']);
+  assert.deepEqual(state.peers.filter(p=>p.voter).map(p=>p.name),[hosts[survivor],hosts[1],hosts[4]].sort());
+  assert.deepEqual(state.peers.filter(p=>p.retired).map(p=>p.name),[hosts[survivor===0?2:0],hosts[3]]);
   assert.equal(state.pages[0].head,first.pages[0].head);
-  const remote=await login(1,0,false,true);
+  const remote=await login(1,survivor,false,true);
   await remote.locator('#versions').selectOption('1');
   const restore=remote.waitForEvent('download');
   await remote.locator('.file').filter({hasText:'dashboard.txt'}).getByRole('button').click();
-  assert.equal(readFileSync(await (await restore).path(),'utf8'),'Synthetic browser setup alice');
+  assert.equal(readFileSync(await (await restore).path(),'utf8'),'Synthetic browser setup '+hosts[survivor]);
   await owner.click('#manage');
   await owner.click('[data-tab=storage]');
   await submit(owner,'save',{upload:'64'},true);
   await submit(owner,'save',{upload:'256',download:'256'});
   const before=await api(owner,'status');
   const bytes=randomBytes(1024*1024);
-  writeFileSync(source(0)+'/paced.bin',bytes);
+  writeFileSync(source(survivor)+'/paced.bin',bytes);
   const start=Date.now();
   await api(owner,'backup');
   for(let i=0;i<60;i++){
@@ -235,7 +258,7 @@ async function majorityLoss(alice,roster,cluster) {
   }
   const upload=Date.now()-start;
   assert.ok(upload>=7800,'two 1 MiB uploads at 256 KiB/s');
-  const reader=await login(0,0);
+  const reader=await login(survivor,survivor);
   const file=reader.locator('.file').filter({hasText:'paced.bin'}).getByRole('button');
   await file.waitFor();
   const download=reader.waitForEvent('download');
@@ -255,7 +278,9 @@ async function operations(alice,roster,pin) {
   assert.ok(await alice.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await alice.setViewportSize({width:1280,height:900});
   await submit(alice,'coverage');
-  assert.match(await alice.textContent('#coverage'), /[23] zones/);
+  assert.match(await alice.textContent('#coverage'), /29 B in two or more zones/);
+  assert.match(await alice.textContent('#coverage'), /Simulated zone loss/);
+  assert.match(await alice.textContent('#coverage'), /29 B readable/);
   if (process.env.SR_SCREENSHOT) await alice.screenshot({path:'target/dashboard.png',fullPage:true});
   await denied(await login(1,0));
   const recovery = await login(0,0,false,true);
@@ -295,7 +320,8 @@ async function operations(alice,roster,pin) {
   assert.equal(await updated.inputValue('[name=upload]'),'0');
   assert.equal(await updated.inputValue('[name=quota]'),'10737418240');
   console.log('Live invitation and revocation, drain, signed TLS move, distribution, reload and persisted preferences passed.');
-  const active = await login(0,0);
+  compose(0,'stop','-t','1','node');
+  const active = await login(1,1);
   const eve = await open(4);
   await active.click('#manage');
   await active.click('[data-tab=membership]');
@@ -304,23 +330,33 @@ async function operations(alice,roster,pin) {
   await submit(active, 'approve', {pin:await eve.textContent('#device-pin'),payload:await transfer(eve)});
   await submit(eve,'install',{payload:await transfer(active)});
   await submit(active,'send');
-  assert.match(await active.textContent('#notice'), /accepted/);
+  assert.match(await active.textContent('#notice'), /retry for alice$/);
   await Promise.all([active,eve].map(p => submit(p,'activate')));
   await wait(7500);
+  compose(0,'start','node');
+  let caughtUp = false;
+  for (let i=0; i<80; i++) {
+    try {
+      caughtUp = JSON.parse(docker(['exec',address(0),'cat','/state/roster.json'])).edits.at(-1).change.data.Add?.name === 'eve';
+    } catch { /* The returning founder is starting. */ }
+    if (caughtUp) break;
+    await wait(1000);
+  }
+  assert.ok(caughtUp, 'returning founder missed the non-founder admission');
   const member = await login(4,4,true);
   await member.click('#manage');
   await member.locator('.host-row').nth(4).waitFor();
   assert.match(await member.locator('.host-row').nth(4).innerText(), /Member/);
   await member.click('[data-tab=membership]');
-  assert.equal(await member.locator('#do-invite').count(),0);
+  assert.equal(await member.locator('#do-invite').count(),1);
   assert.equal(await member.evaluate(async () => (await fetch('/api', {
     method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({op:'admin',action:'invite',name:'test'}),
-  })).status),400);
-  console.log('Existing group approved a fifth host, which published a backup and could not issue invitations.');
+  })).status),200);
+  console.log('Existing group approved a fifth host, which published a backup and issued an invitation.');
 
   // Remove a voter before the handoff. The two continuing voters must
   // persist the barrier and the incoming voter must learn the old log.
-  const coordinator = await login(0,0);
+  const coordinator = await login(4,4);
   await coordinator.click('#manage');
   await coordinator.click('[data-tab=membership]');
   compose(3,'stop','-t','1','node');
@@ -328,6 +364,7 @@ async function operations(alice,roster,pin) {
   await coordinator.selectOption('#do-replace [name=incoming]','eve');
   await submit(coordinator,'replace',{confirm:'dan'});
   const handoff = JSON.parse(await transfer(coordinator));
+  assert.equal(handoff.edits.at(-1).author,4);
   assert.deepEqual(Object.keys(handoff.edits.at(-1).votes),['0','2']);
   await submit(coordinator,'send');
   assert.match(await coordinator.textContent('#notice'),/retry for dan$/);
@@ -440,4 +477,22 @@ async function operations(alice,roster,pin) {
   await submit(restarted,'cancel');
   assert.equal((await info(restarted)).retention.rolling,null);
   console.log('Recurring policy expired a second batch after restart and was disabled.');
+  compose(3,'start','node');
+  await until(async () => {
+    try {
+      const roster = JSON.parse(docker(['exec',address(3),'cat','/state/roster.json']));
+      return roster.edits.at(-1).change.signature === handoff.edits.at(-1).change.signature;
+    } catch { return false; }
+  }, 'returning host to install the certified handoff automatically', 95000);
+  const retiring = await login(1,1);
+  await retiring.click('#manage');
+  await retiring.click('[data-tab=membership]');
+  await retiring.selectOption('#do-retire [name=name]','dan');
+  await submit(retiring,'retire',{confirm:'dan'});
+  await submit(retiring,'send');
+  await submit(retiring,'activate');
+  await wait(5000);
+  assert.throws(() => docker(['exec',address(3),'sh','/app/host.sh','invite','retired-claim']),
+    error => /voting majority|retired/.test(error.stderr));
+  console.log('A returning host caught up and could no longer authorize invitations after retirement.');
 }

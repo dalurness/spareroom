@@ -50,6 +50,15 @@ impl Object {
 // An immutable object is allocated at most once per worker in this append-only
 // deployment. Journal uniqueness checks reject truncated digest collisions.
 pub(super) fn claim(node: &Node, worker: usize, dep: Dependency) -> io::Result<Receipt> {
+    claim_at(node, worker, dep, node.net.zones.latest())
+}
+pub(super) fn claim_at(
+    node: &Node,
+    worker: usize,
+    dep: Dependency,
+    revision: Option<u64>,
+) -> io::Result<Receipt> {
+    let zone_revision = node.net.zones.receipt_revision(worker, revision);
     // Keep the pilot format intact. Multi-host transfers are owner-scoped,
     // so a digest observed on another account cannot resume its allocation.
     let allocation: [u8; 32] = if node.net.local.is_some() {
@@ -63,6 +72,16 @@ pub(super) fn claim(node: &Node, worker: usize, dep: Dependency) -> io::Result<R
     } else {
         dep.id
     };
+    let allocation = if zone_revision == 1 {
+        allocation
+    } else {
+        Sha256::new()
+            .chain_update(b"SpareRoomRelocatedAllocation1")
+            .chain_update(allocation)
+            .chain_update(zone_revision.to_be_bytes())
+            .finalize()
+            .into()
+    };
     Ok(Receipt {
         cluster: node.scope.cluster,
         worker: node.net.members[worker].device,
@@ -70,7 +89,7 @@ pub(super) fn claim(node: &Node, worker: usize, dep: Dependency) -> io::Result<R
         kind: dep.kind,
         digest: dep.id,
         bytes: dep.bytes,
-        zone_revision: 1,
+        zone_revision,
         allocation_generation: u64::from_be_bytes(allocation[16..24].try_into().unwrap()),
     })
 }
@@ -80,11 +99,20 @@ pub(super) fn verify_receipt(
     dep: Dependency,
     bytes: &[u8],
 ) -> io::Result<()> {
+    verify_at(node, slot, dep, bytes, node.net.zones.latest())
+}
+fn verify_at(
+    node: &Node,
+    slot: usize,
+    dep: Dependency,
+    bytes: &[u8],
+    revision: Option<u64>,
+) -> io::Result<()> {
     let role = node.net.members.get(slot).ok_or_else(invalid)?;
-    if !node.historically_eligible(slot) {
+    if !node.eligible_at(slot, revision) {
         return Err(invalid());
     }
-    let expected = claim(node, slot, dep)?;
+    let expected = claim_at(node, slot, dep, revision)?;
     if Receipt::verify(bytes, node.scope.cluster, expected.worker, &role.key()?)
         .map_err(io::Error::other)?
         != expected
@@ -97,6 +125,8 @@ pub(super) fn verify_receipt(
 #[derive(Serialize, Deserialize)]
 pub(super) struct Index {
     version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<u64>,
     pub created: u64,
     pub skipped: usize,
     pub logical: u64,
@@ -139,7 +169,8 @@ impl Page {
             )
             .map_err(|_| invalid())?;
         let record = self.index.account.signed()?;
-        if self.index.version != 1
+        if !node.net.zones.contains(self.index.placement)
+            || self.index.version != 1
             || record.record.account != node.scope.account
             || record.record.credential.is_none()
             || (node.net.local.is_some() && record.record.login != node.source.name)
@@ -161,12 +192,12 @@ impl Page {
                 return Err(invalid());
             }
             for (&slot, signed) in &obj.receipts {
-                verify_receipt(node, slot, dep, &decode(signed)?)?;
+                verify_at(node, slot, dep, &decode(signed)?, self.index.placement)?;
             }
             if obj
                 .receipts
                 .keys()
-                .map(|&i| node.zone(i))
+                .map(|&i| node.zone_at(i, self.index.placement))
                 .collect::<std::collections::BTreeSet<_>>()
                 .len()
                 < 2
@@ -227,9 +258,13 @@ struct Uploads<'a> {
     available: Vec<u64>,
 }
 impl<'a> Uploads<'a> {
-    fn open(node: &'a Node) -> io::Result<Self> {
-        let cache =
-            rusqlite::Connection::open("/state/chunks-v1.sqlite").map_err(io::Error::other)?;
+    fn open(node: &'a Node, key_revision: u64) -> io::Result<Self> {
+        let cache_path = if key_revision == 0 {
+            PathBuf::from("/state/chunks-v1.sqlite")
+        } else {
+            node.dir.join(format!("chunks-key-{key_revision}.sqlite"))
+        };
+        let cache = rusqlite::Connection::open(cache_path).map_err(io::Error::other)?;
         cache
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS chunks(
@@ -560,11 +595,26 @@ impl Node {
             return Err(invalid());
         }
         let account = Account::open()?;
+        let (wrapping, key_revision) = rotation::capture_recipient(self, &account)?;
         let source_mount = source_mount_token()?;
         if self.net.local.is_some() && self.dir.join("pending").try_exists()? {
-            let page = serde_json::from_slice(&fs::read(self.dir.join("pending"))?)?;
+            let mut page: Page = serde_json::from_slice(&fs::read(self.dir.join("pending"))?)?;
             require_same_mount(&source_mount, &source_mount_token()?)?;
-            return self.commit(page);
+            if page.index.placement == self.net.zones.latest() {
+                return self.commit(page);
+            }
+            let head = page.verify(self)?;
+            let decision = quorum::Decision::new(self, &page, head)?;
+            if !decision.obsolete(self)? {
+                return self.commit(page);
+            }
+            // Preserve the rejected candidate. A new capture can now reuse
+            // this sequence without competing with an older committed head.
+            fs::rename(
+                self.dir.join("pending"),
+                self.dir.join(format!("obsolete-{}", hex(&head.id()))),
+            )?;
+            fs::File::open(&self.dir)?.sync_all()?;
         }
         self.publish()?;
         let last = self
@@ -573,7 +623,7 @@ impl Node {
             .unwrap()
             .last()
             .and_then(|page| page.verified);
-        let mut uploads = Uploads::open(self)?;
+        let mut uploads = Uploads::open(self, key_revision)?;
         let candidate = capture_to(
             Path::new("/backup"),
             self.scope,
@@ -591,14 +641,11 @@ impl Node {
             candidate.dependencies,
         )
         .map_err(io::Error::other)?;
-        let wrapped = hex(&wrap(
-            &decode(&account.wrapping)?,
-            &head.id(),
-            &candidate.root.key,
-        )?);
+        let wrapped = hex(&wrap(&decode(&wrapping)?, &head.id(), &candidate.root.key)?);
         let mut page = Page {
             index: Index {
                 version: 1,
+                placement: self.net.zones.latest(),
                 created: now()?,
                 skipped: candidate.skipped,
                 logical,

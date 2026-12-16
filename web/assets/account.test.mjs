@@ -25,3 +25,18 @@ test('rotation replaces the login key and preserves the file decryption key',asy
   const derive=key=>crypto.subtle.deriveBits({name:'ECDH',public:probe.publicKey},key,256);
   assert.deepEqual(await derive(original.wrapping),await derive(next.wrapping));
 });
+
+test('compromise rotation replaces the wrapping key and keeps old snapshots readable across later password changes', async () => {
+  const scope = 'c'.repeat(64);
+  const record = await createAccount(scope, 'first disposable password');
+  const prior = await unlock(scope, 'first disposable password', record.bundle);
+  const migrated = await rotateAccount(scope, 'first disposable password', 'second disposable password', record.bundle, 2, true);
+  assert.notEqual(migrated.wrappingKey, record.wrappingKey);
+  const renewed = await rotateAccount(scope, 'second disposable password', 'third disposable password', migrated.bundle, 3);
+  const current = await unlock(scope, 'third disposable password', renewed.bundle);
+  const probe = await crypto.subtle.generateKey({name:'ECDH', namedCurve:'P-256'}, false, ['deriveBits']);
+  const derive = key => crypto.subtle.deriveBits({name:'ECDH', public:probe.publicKey}, key, 256);
+  assert.notDeepEqual(await derive(current.wrapping), await derive(prior.wrapping));
+  assert.deepEqual(await derive(current.previousWrapping[0]), await derive(prior.wrapping));
+  await assert.rejects(unlock(scope, 'first disposable password', migrated.bundle));
+});

@@ -73,7 +73,7 @@ impl Volume {
         self.invalidated.store(true, Ordering::Release);
     }
 
-    fn check(&self) -> io::Result<()> {
+    pub(crate) fn check(&self) -> io::Result<()> {
         if self.invalidated.load(Ordering::Acquire) {
             return Err(invalid());
         }
@@ -90,6 +90,31 @@ impl Volume {
             Ok(())
         };
         check().inspect_err(|_| self.invalidate())
+    }
+
+    /// Follow only private, same-mount directory entries from the pinned root.
+    pub(crate) fn shard(&self, root: &Path, kind: crate::Kind, prefix: &str) -> io::Result<File> {
+        use rustix::fs::{Mode, OFlags, openat};
+        if self.root != root {
+            return Err(invalid());
+        }
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let group = File::from(openat(&self.anchor, kind.dir(), flags, Mode::empty())?);
+        if mount_id(&group)? != self.mount {
+            return Err(invalid());
+        }
+        let shard = File::from(openat(&group, prefix, flags, Mode::empty())?);
+        if mount_id(&shard)? != self.mount {
+            return Err(invalid());
+        }
+        Ok(shard)
+    }
+
+    pub(crate) fn check_file(&self, file: &File) -> io::Result<()> {
+        if !file.metadata()?.is_file() || mount_id(file)? != self.mount {
+            return Err(invalid());
+        }
+        Ok(())
     }
 
     /// Sample under Admission's reservation lock. Files are counted by name,

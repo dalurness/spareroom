@@ -25,7 +25,9 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] [Enroll four hosts in a browser](tests/dashboard.mjs), choose a non-default set of initial voters, check signed copies, deny administration on both recovery paths, change quota and schedule, drain a non-voter and distribute a signed TLS change with persistent settings.
 - [x] Replace one offline voter through the founder and both continuing voters. Publish with the promoted machine and one continuing voter while the other is offline.
 - [x] Restore publication after permanent loss of two voters with an offline signed checkpoint, restore old files and publish new ones. The [Docker drills](tests/dashboard.mjs) cover existing and fresh replacements.
-- [ ] Recover from loss of the founder, migrate compromised wrapping keys, pair multiple devices under one owner and automatically catch up offline hosts after membership changes.
+- [x] Admit a friend while the founder is offline, catch up on return, and retire a former voter. The [dashboard drills](tests/dashboard.mjs) also restore after permanent loss of a voting founder with a fresh replacement.
+- [x] Verify [fresh wrapping keys](docs/operations.md#change-a-passphrase) on a populated group across an [image upgrade](docs/upgrade.md).
+- [ ] Replace a lost source identity and pair multiple devices under one owner.
 - [x] Back up three independent accounts. Deny a known object ID from another account. Keep the read-only listener separate from setup, private cookies and local backup controls.
 - [x] Stop two voters including the original source, recover a file through a surviving gateway and block a new publication despite two eligible storage zones. Restart the voters, elect a leader and complete the pending snapshot.
 - [x] Delete the disposable source files, private state and worker volume. Take another voter offline, restore a small file and a multi-chunk file byte for byte in a fresh browser and verify two surviving copies of every chunk.
@@ -52,10 +54,13 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Implement and test local immutable ciphertext storage: bounded streaming, size and SHA-256 verification, atomic publication without replacement, and integrity checks after reopening.
 - [x] Define and test a versioned Ed25519 worker receipt with independent verification fixtures.
 - [x] Persist local pending transfers and signed receipts, and verify idempotent replay across restart.
-- [ ] Implement [invitation-only membership](DESIGN.md#invitation-only-membership). Test closed signup, local bootstrap, unauthorized issuers, link previews, competing claims, forwarded links, approval, expiry, revocation, replay, quorum loss and independent device pairing.
-- [ ] Enroll devices and authenticate peers. Gate the local transfer journal on quota reservations and authenticated uploads; reconcile staged and unreceipted objects on restart.
-- [ ] Encrypt chunks and manifests, publish signed snapshot heads and distinguish pending, recoverable and protected states.
-- [ ] Prove two-zone coverage with three remote workers and a dataset split across them.
+- [x] Enroll by signed invitation and fingerprint approval, including revocation, wrong fingerprints, tampering and rollback checks in the five-host drill.
+- [ ] Exercise competing and forwarded claims, expiry and independent device pairing in the live browser.
+- [x] Authenticate peers with pinned mutual TLS, reserve quota on admission and verify interrupted transfers on retry.
+- [ ] Resolve abandoned staging files with positive proof of safe release.
+- [x] Encrypt chunks and manifests, publish signed heads, and block minority publication in the five-host drill.
+- [ ] Keep pending, recoverable and protected status visible between verification scans.
+- [x] Verify a split dataset with three remote workers and two remote copies per chunk in the [container drill](tests/container.sh).
 
 ## 2. Recover through a browser
 
@@ -80,15 +85,17 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] [Verify rolling repair across multiple ticks](https://github.com/dalurness/spareroom/actions/runs/49424445669): both surviving workers finished with all 105 correct chunk digests.
 - [x] [Catch up nine missed signed indexes in two background passes](https://github.com/dalurness/spareroom/actions/runs/49442915934) and restore the latest file. That run passed catch-up but stopped later at a drain.
 - [x] [Restart a repaired worker with quarantine intact](https://github.com/dalurness/spareroom/actions/runs/49475628010). The startup audit accounts for evidence without making it reachable; a fresh browser restores the selected object from the restarted worker.
-- [ ] Extend scrubbing to orphans, staging and full inventory reconciliation.
+- [x] [Reconcile worker files and journal entries](docs/storage-reconciliation.md) and test interrupted publication, repair, orphan reporting and full-disk retry.
+- [ ] Reconcile unknown objects across peers and prove safe reclamation after partitions.
 - [x] Enable quota-driven migration on a non-voter and verify a release after reducing its quota to a positive limit. Show the retry state and moved count in Storage.
 - [x] Configure per-host upload and download limits and time real replicated writes and restores.
-- [ ] Change physical zones and balance healthy copies across spare capacity.
+- [x] Verify [signed physical zone changes](docs/zone-changes.md) and historical reads in the dashboard.
+- [ ] Balance healthy copies across spare capacity.
 - [ ] Gate releases on committed placement decisions. Exercise partitions, lost voting majority, stale releases, interrupted writes and returning peers.
 
 ## 4. Operate the cluster
 
-- [ ] Show logical coverage, replica locations, hosted bytes, reservations, progress and simulated zone loss.
+- [x] Show [verified logical coverage and zone loss](docs/snapshot-health.md), replica locations, hosted bytes, reservations and scan progress. Test manifest dependencies and unknown coverage.
 - [x] Preview a one-time snapshot expiration, reject a wrong passphrase, cancel during grace, commit a new plan, reclaim exclusive ciphertext and restore a shared chunk through another gateway.
 - [x] Persist an owner-signed recurring retention policy and exercise two expiration batches across restart, then disable it.
 - [ ] Add multi-device management.

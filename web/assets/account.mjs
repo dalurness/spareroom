@@ -58,21 +58,36 @@ async function openKeys(scope, password, bundle) {
 
 // Keep the wrapping key for old snapshots. A retired login key must not
 // authenticate to a gateway that has learned the new revision.
-export async function rotateAccount(scope,current,password,bundle,revision) {
+export async function rotateAccount(scope,current,password,bundle,revision,replaceWrapping=false) {
   if(password.length<16 || current===password || !Number.isSafeInteger(revision) || revision<2) throw Error('Invalid change');
   const [a,b]=await openKeys(scope,current,bundle);
   const old=await subtle.importKey('pkcs8', bytes(a), 'Ed25519', false, ['sign']);
   const signer=await subtle.generateKey('Ed25519',true,['sign','verify']);
-  const next=await sealKeys(scope,password,signer,b);
-  const message=encode('SpareRoomRotate1:'+scope+':'+revision+':'+next.publicKey+':'+next.bundle);
+  let wrapping = b;
+  let publicWrapping;
+  if (replaceWrapping) {
+    const retained = Array.isArray(b) ? b : [b];
+    if (retained.length >= 16) throw Error('Recovery key history is full');
+    const fresh = await subtle.generateKey(p256, true, ['deriveBits']);
+    wrapping = [hex(await subtle.exportKey('pkcs8',fresh.privateKey)), ...retained];
+    publicWrapping = hex(await subtle.exportKey('raw',fresh.publicKey));
+  }
+  const next=await sealKeys(scope,password,signer,wrapping);
+  if (publicWrapping) next.wrappingKey = publicWrapping;
+  const prefix = publicWrapping ? 'SpareRoomRekey1:' : 'SpareRoomRotate1:';
+  const message=encode(prefix+scope+':'+revision+':'+next.publicKey+':'+next.bundle+(publicWrapping ? ':'+publicWrapping : ''));
   return {...next,revision,proof:hex(await subtle.sign('Ed25519',old,message))};
 }
 
 export async function unlock(scope, password, bundle) {
   const [a,b]=await openKeys(scope,password,bundle);
+  const keys = Array.isArray(b) ? b : [b];
+  if (keys.length < 1 || keys.length > 16) throw Error('Invalid wrapping key history');
+  const [wrapping, ...previousWrapping] = await Promise.all(keys.map(key =>
+    subtle.importKey('pkcs8', bytes(key), p256, false, ['deriveBits'])));
   return {
     signing: await subtle.importKey('pkcs8', bytes(a), 'Ed25519', false, ['sign']),
-    wrapping: await subtle.importKey('pkcs8', bytes(b), p256, false, ['deriveBits']),
+    wrapping, previousWrapping,
   };
 }
 

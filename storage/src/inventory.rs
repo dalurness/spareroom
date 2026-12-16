@@ -54,7 +54,7 @@ fn lower_hex(name: &str) -> bool {
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn parse(name: &str, shard: &str) -> Option<ObjectId> {
+pub(crate) fn parse(name: &str, shard: &str) -> Option<ObjectId> {
     if name.len() != 64 || !name.starts_with(shard) || !lower_hex(name) {
         return None;
     }

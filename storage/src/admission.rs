@@ -71,6 +71,26 @@ impl Admission {
         Ok(())
     }
 
+    fn headroom(&self, state: &State, usage: &Usage) -> Result<u64, AdmissionError> {
+        if usage.free > usage.capacity {
+            return Err(AdmissionError::Invalid);
+        }
+        let floor =
+            (u128::from(usage.capacity) * u128::from(self.floor_percent)).div_ceil(100) as u64;
+        let physical = usage.free.saturating_sub(floor);
+        let quota = state
+            .quota
+            .saturating_sub(usage.occupied)
+            .saturating_sub(usage.temporary);
+        Ok(physical.min(quota).saturating_sub(state.reserved))
+    }
+
+    /// Reservations and headroom at this observation. Writes still need a permit.
+    pub fn capacity(&self, usage: &Usage) -> Result<(u64, u64), AdmissionError> {
+        let state = self.state.lock().map_err(|_| AdmissionError::Poisoned)?;
+        Ok((state.reserved, self.headroom(&state, usage)?))
+    }
+
     /// Request the maximum additional allocation, including metadata overhead.
     /// Sample fresh usage under the gate lock. The callback must not reenter
     /// this gate. In-flight bytes already on disk may count twice until the
@@ -89,17 +109,7 @@ impl Admission {
             return Err(AdmissionError::Busy);
         }
         let usage = sample().map_err(AdmissionError::Unavailable)?;
-        if usage.free > usage.capacity {
-            return Err(AdmissionError::Invalid);
-        }
-        let floor =
-            (u128::from(usage.capacity) * u128::from(self.floor_percent)).div_ceil(100) as u64;
-        let physical = usage.free.saturating_sub(floor);
-        let quota = state
-            .quota
-            .saturating_sub(usage.occupied)
-            .saturating_sub(usage.temporary);
-        if bytes > physical.min(quota).saturating_sub(state.reserved) {
+        if bytes > self.headroom(&state, &usage)? {
             return Err(AdmissionError::Full);
         }
         state.reserved += bytes;
@@ -142,7 +152,9 @@ mod tests {
             gate.reserve([2; 16], 1, sample),
             Err(AdmissionError::Full)
         ));
+        assert_eq!(gate.capacity(&sample().unwrap()).unwrap(), (70, 0));
         drop(permit);
+        assert_eq!(gate.capacity(&sample().unwrap()).unwrap(), (0, 70));
         assert!(gate.reserve([2; 16], 70, sample).is_ok());
     }
 
