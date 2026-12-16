@@ -9,6 +9,9 @@ import {chromium} from 'playwright-core';
 
 const prefix = 'srdash' + randomBytes(5).toString('hex');
 const hosts = ['alice','bob','carol','dan','eve'];
+const coverageFiles=Array.from({length:17},(_,i)=>'Unique synthetic coverage file '+i);
+const coverageBytes=Buffer.byteLength('Synthetic browser setup alice')+
+  coverageFiles.reduce((sum,file)=>sum+Buffer.byteLength(file),0);
 const disaster = process.argv.includes('--majority-loss');
 const fresh = process.argv.includes('--fresh-voter');
 const survivor = fresh ? 2 : 0;
@@ -143,6 +146,9 @@ try {
   await Promise.all(pages.map(p => p.waitForSelector('#gate')));
   await wait(5500);
   if (disaster) compose(3,'stop','-t','1','node');
+  if (!disaster) {
+    for (const [i,file] of coverageFiles.entries()) writeFileSync(source(0)+'/coverage-'+i+'.txt',file);
+  }
   const alice = await login(survivor,survivor,true);
   if (disaster) {
     if (fresh) {
@@ -307,10 +313,41 @@ async function operations(alice,roster,pin) {
   await alice.setViewportSize({width:375,height:760});
   assert.ok(await alice.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await alice.setViewportSize({width:1280,height:900});
-  await submit(alice,'coverage');
-  assert.match(await alice.textContent('#coverage'), /29 B in two or more zones/);
-  assert.match(await alice.textContent('#coverage'), /Simulated zone loss/);
-  assert.match(await alice.textContent('#coverage'), /29 B readable/);
+  const observed=[];
+  const onResponse=response=>{
+    const request=response.request();
+    if (request.method()!=='POST' || !request.url().endsWith('/api')) return;
+    const input=request.postDataJSON();
+    if (input?.op==='admin' && input.action==='coverage'){
+      observed.push(response.json().then(output=>({input,output,ok:response.ok()})));
+    }
+  };
+  alice.on('response',onResponse);
+  try { await submit(alice,'coverage'); }
+  finally { alice.off('response',onResponse); }
+  const scans=await Promise.all(observed);
+  assert.ok(scans.length>1,'Fixture must exercise automatic paging');
+  const firstScan=scans[0].output;
+  const collected=new Set();
+  let offset=0;
+  for (const {input,output,ok} of scans){
+    assert.ok(ok);
+    assert.equal(input.offset,offset);
+    if (offset) assert.equal(input.view,firstScan.view,'Continuation must bind to the same signed snapshot and roster');
+    assert.equal(output.view,firstScan.view);
+    assert.equal(output.total,firstScan.total);
+    assert.ok(output.objects.length>0 && output.objects.length<=16);
+    for (const {id} of output.objects){
+      assert.ok(!collected.has(id),'Page must not replay an object');
+      collected.add(id);
+    }
+    offset+=output.objects.length;
+  }
+  assert.equal(offset,firstScan.total);
+  const coverage=await alice.textContent('#coverage');
+  assert.ok(coverage.includes(coverageBytes+' B in two or more zones'));
+  assert.match(coverage,/Simulated zone loss/);
+  assert.ok(coverage.includes(coverageBytes+' B readable'));
   const exported = alice.waitForEvent('download');
   await alice.getByRole('button', {name:'Download baseline IDs'}).click();
   const file = await exported;
@@ -323,6 +360,7 @@ async function operations(alice,roster,pin) {
     return result.json();
   },seq);
   const ids = signedIndex.dependencies.map(object => object.id).sort();
+  assert.deepEqual([...collected].sort(),ids);
   assert.equal(readFileSync(await file.path(),'utf8'), ids.join('\n')+'\n');
   if (process.env.SR_SCREENSHOT) await alice.screenshot({path:'target/dashboard.png',fullPage:true});
   await denied(await login(1,0));
