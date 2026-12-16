@@ -17,7 +17,7 @@ docker build -t spareroom:host .
 SPAREROOM_UPGRADE_FROM=spareroom:upgrade-from node tests/multihost.mjs
 ```
 
-The drill checks for distinct image IDs, provisions five independent Compose projects, captures two accounts, changes images with their volumes intact and verifies a pre-upgrade download through a remote gateway. It then continues through credential replacement and source loss.
+The drill checks for distinct image IDs, provisions five independent Compose projects, captures two accounts, changes images with their volumes intact and verifies a pre-upgrade download through a remote gateway. It checks that one old and one new voter can certify a fresh fixture with the third voter offline, and that the old gateway restores it. This brief compatibility check is not support for rolling upgrades or mixed-version administration. The drill then continues on one image through credential replacement and source loss.
 
 ## Operating limits
 

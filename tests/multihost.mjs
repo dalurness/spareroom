@@ -316,6 +316,47 @@ try {
     const previous = docker(['image','inspect','-f','{{.Id}}',runningImage]).stdout.trim();
     const next = docker(['image','inspect','-f','{{.Id}}',candidateImage]).stdout.trim();
     assert.notEqual(previous,next,'The upgrade drill needs two distinct images');
+    // Exercise codecs in both directions before upgrading the whole
+    // group. With Carol stopped, the new and old voters are both needed.
+    const before=await (await request(alice,0,{op:'status'})).json();
+    assert.deepEqual(before.peers.filter(p=>p.voter).map(p=>p.name),['alice','bob','carol']);
+    compose(2,['stop','-t','2','node']);
+    runningImage = candidateImage;
+    compose(0,['up','-d','--no-build','node']);
+    await waitForNode(0);
+    const imageId = i => docker(['inspect','-f','{{.Image}}',name(i)]).stdout.trim();
+    assert.equal(imageId(0),next);
+    assert.equal(imageId(1),previous);
+    assert.equal(docker(['inspect','-f','{{.State.Running}}',name(2)]).stdout.trim(),'false');
+    const mixed=await login(0,0);
+    const mixedFile=path(0)+'/codec-upgrade.txt';
+    const mixedBytes=Buffer.from('Synthetic backup committed by a mixed-codec voting pair');
+    writeFileSync(mixedFile,mixedBytes,{flag:'wx'});
+    const mixedDeadline=Date.now()+65000;
+    let published;
+    do {
+      const response=await request(mixed,0,{op:'status'});
+      assert.ok(response.ok());
+      published=await response.json();
+      if (published.pages.length>before.pages.length && published.job==='Complete') break;
+      if (published.job!=='Backing up') {
+        assert.ok((await request(mixed,0,{op:'backup'})).ok());
+      }
+      await delay(2500);
+    } while (Date.now()<mixedDeadline);
+    assert.ok(published.pages.length>before.pages.length && published.job==='Complete',
+      'Mixed-image voting pair did not publish: '+published.job);
+    const olderGateway=await login(1,0,false,true);
+    await olderGateway.waitForFunction(n => Array.from(document.querySelectorAll('#versions option'))
+      .some(option => option.value===String(n)),published.pages.length);
+    await olderGateway.locator('#versions').selectOption(String(published.pages.length));
+    const fetched=olderGateway.waitForEvent('download');
+    await olderGateway.locator('.file').filter({hasText:'codec-upgrade.txt'}).getByRole('button').click();
+    assert.deepEqual(readFileSync(await (await fetched).path()),mixedBytes);
+    await olderGateway.close();
+    await mixed.close();
+    unlinkSync(mixedFile);
+    console.log('A mixed-codec voting pair published with the third voter offline, and the old gateway restored the bytes.');
     for (const i of all) compose(i,['stop','-t','5','node']);
     runningImage = candidateImage;
     for (const i of [2,3,4,1,0]) compose(i,['up','-d','--no-build','node']);
