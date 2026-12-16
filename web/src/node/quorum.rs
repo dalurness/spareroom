@@ -267,7 +267,7 @@ fn apply(log: &mut Log, value: Decision) {
 }
 
 enum Event {
-    Wire(Message),
+    Wire(Box<Message>),
     Propose(Vec<u8>),
 }
 pub(super) struct Control {
@@ -297,7 +297,9 @@ impl Control {
         {
             return Err(invalid());
         }
-        self.tx.try_send(Event::Wire(msg)).map_err(|_| invalid())
+        self.tx
+            .try_send(Event::Wire(Box::new(msg)))
+            .map_err(|_| invalid())
     }
     fn validate_expiration(log: &Log, node: &Node, value: &Decision) -> io::Result<()> {
         let fence: retention::Fence =
@@ -639,7 +641,7 @@ pub(super) fn seed(net: &Network, pin: [u8; 32], records: &[String]) -> io::Resu
         .map(|(i, bytes)| Entry {
             index: i as u64 + 1,
             term: 1,
-            data: bytes.as_bytes().to_vec().into(),
+            data: bytes.as_bytes().to_vec(),
             ..Default::default()
         })
         .collect::<Vec<_>>();
@@ -753,7 +755,7 @@ pub fn start(net: &Arc<Network>) -> io::Result<()> {
                 }
                 match rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(Event::Wire(msg)) => {
-                        let _ = raft.step(msg);
+                        let _ = raft.step(*msg);
                     }
                     Ok(Event::Propose(bytes)) if raft.raft.state == StateRole::Leader => {
                         let value = proposal(&net, &bytes)?;
@@ -853,7 +855,6 @@ mod tests {
             term: 8,
             vote: 3,
             commit: 3,
-            ..Default::default()
         };
         let mut entries: Vec<Entry> = (1..=3)
             .map(|index| Entry {
