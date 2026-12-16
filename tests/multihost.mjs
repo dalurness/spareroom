@@ -460,7 +460,27 @@ try {
   compose(4,['up','-d','--no-build','--timeout','1']);
   await delay(2000);
   const preview=live(4,['drain','preview']).stdout;
-  assert.match(preview,/^[1-9]\d* published/);
+  const published=Number(preview.match(/^([1-9]\d*) published/)?.[1]);
+  assert.ok(published>0,'Drain fixture must contain published allocations');
+  const drainInventory=()=>compose(4,[
+    'exec','-T','node','find','/storage/chunks','/storage/metadata',
+    '-type','f','-exec','sha256sum','{}','+',
+  ]).stdout.trim().split('\n').filter(line=>/^[a-f0-9]{64}  \/storage\/(chunks|metadata)\/[a-f0-9]{2}\/[a-f0-9]{64}$/.test(line)).sort();
+  const beforeDrain=drainInventory();
+  assert.ok(beforeDrain.length>=published,'Every published allocation must have installed bytes');
+
+  // A live, zero-quota non-voter cannot release its published copies while
+  // only one voter remains. Check the actual installed paths and checksums.
+  for (const i of [0,1]) compose(i,['stop','-t','1','node']);
+  assert.match(live(4,['drain','preview']).stdout,new RegExp('^'+published+' published'));
+  const minorityDrain=live(4,['drain','apply'],undefined,true);
+  assert.match(minorityDrain.stdout,new RegExp('^'+published+' published allocations .*?, 0 released','m'));
+  assert.match(minorityDrain.stderr,/drain incomplete/);
+  assert.deepEqual(drainInventory(),beforeDrain,'Minority drain must preserve all installed ciphertext');
+  for (const i of [0,1]) compose(i,['start','node']);
+  await Promise.all([0,1].map(waitForNode));
+  console.log('Minority drain released nothing and preserved all installed ciphertext.');
+
   let released=0;
   let finished=false;
   for (let attempt=0;attempt<3;attempt++) {
