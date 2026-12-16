@@ -100,4 +100,4 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Implement the [atomic export contract, reference converter, and read-only viewer](docs/vault-export-v1.md) with synthetic fixtures and rejection tests.
 - [x] [Recover one synthetic password with only cluster credentials](https://github.com/dalurness/spareroom/actions/runs/49330550709). An independently encrypted export is refused with its original-secret requirement.
 - [ ] Run the four-zone disaster drill from DESIGN.md, including two unavailable voters, then reconcile and clean up.
-- [ ] Complete the security review, publish deployment and recovery instructions and record pilot measurements before using real vaults.
+- [ ] Complete the [independent release review](docs/release-review.md), publish deployment and recovery instructions and record pilot measurements before using real vaults.

@@ -6,7 +6,7 @@ SpareRoom backs up a read-only folder to encrypted storage on friends' servers. 
 
 **[Manage an existing group](docs/operations.md)** to add a host, move an intact device to new hardware, renew its TLS certificate, change a passphrase, drain contributed storage or retire a non-voter. Open **Manage** on your private host to invite members, distribute signed updates, check snapshot copies and change your storage quota and backup schedule. Applying a roster update restarts the service. The founder can [replace one voter](docs/operations.md#replace-one-voter) with approval from both continuing voters. Owners can [rebalance contributed storage](docs/operations.md#rebalance-contributed-storage) and [expire older snapshots](docs/operations.md#expire-older-snapshots) once or on a recurring schedule, and set separate upload and download limits in Storage.
 
-**Early release for disposable data.** Keep independent backups. Each host has one owner and one device. Losing the founder blocks roster changes. After losing two voting states, the group can resume publication through [offline majority recovery](docs/majority-recovery.md). Key compromise migration and independent security review remain open.
+**Early release for disposable data.** Keep independent backups. Each host has one owner and one device. Losing the founder blocks roster changes. After losing two voting states, the group can resume publication through [offline majority recovery](docs/majority-recovery.md). Key compromise migration and [independent security review](docs/release-review.md) remain open.
 
 For a first test with friends, use the [private trial checklist](docs/friend-trial.md). Four locations let you try a voter handoff and keep two remote storage zones available during one outage.
 
