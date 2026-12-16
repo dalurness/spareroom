@@ -92,6 +92,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Verify [signed physical zone changes](docs/zone-changes.md) and historical reads in the dashboard.
 - [ ] Balance healthy copies across spare capacity.
 - [ ] Gate releases on committed placement decisions. Exercise partitions, lost voting majority, stale releases, interrupted writes and returning peers.
+- [x] [Verify manual drain preserves on-disk ciphertext under a minority](https://github.com/dalurness/spareroom/actions/runs/49854666198), then completes once voters return. This does not authorize general post-partition cleanup.
 
 ## 4. Operate the cluster
 

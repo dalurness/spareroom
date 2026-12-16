@@ -462,11 +462,11 @@ try {
   const preview=live(4,['drain','preview']).stdout;
   const published=Number(preview.match(/^([1-9]\d*) published/)?.[1]);
   assert.ok(published>0,'Drain fixture must contain published allocations');
-  const drainInventory=()=>compose(4,[
+  const drainInventory=i=>compose(i,[
     'exec','-T','node','find','/storage/chunks','/storage/metadata',
     '-type','f','-exec','sha256sum','{}','+',
   ]).stdout.trim().split('\n').filter(line=>/^[a-f0-9]{64}  \/storage\/(chunks|metadata)\/[a-f0-9]{2}\/[a-f0-9]{64}$/.test(line)).sort();
-  const beforeDrain=drainInventory();
+  const beforeDrain=drainInventory(4);
   assert.ok(beforeDrain.length>=published,'Every published allocation must have installed bytes');
 
   // A live, zero-quota non-voter cannot release its published copies while
@@ -476,7 +476,7 @@ try {
   const minorityDrain=live(4,['drain','apply'],undefined,true);
   assert.match(minorityDrain.stdout,new RegExp('^'+published+' published allocations .*?, 0 released','m'));
   assert.match(minorityDrain.stderr,/drain incomplete/);
-  assert.deepEqual(drainInventory(),beforeDrain,'Minority drain must preserve all installed ciphertext');
+  assert.deepEqual(drainInventory(4),beforeDrain,'Minority drain must preserve all installed ciphertext');
   for (const i of [0,1]) compose(i,['start','node']);
   await Promise.all([0,1].map(waitForNode));
   console.log('Minority drain released nothing and preserved all installed ciphertext.');
@@ -499,7 +499,26 @@ try {
   }
   assert.ok(finished&&released>0,'Drain must finish with verified replacements');
   assert.match(live(4,['drain','preview']).stdout,/^0 published/);
-  console.log('Drain verified current voter copies and released',released,'outgoing generations.');
+  const remaining=drainInventory(4);
+  assert.ok(remaining.every(line=>beforeDrain.includes(line)),
+    'Draining must not replace or rewrite existing ciphertext');
+  const removed=beforeDrain.filter(line=>!remaining.includes(line));
+  assert.equal(removed.length,released,'The release count must match objects removed from disk');
+
+  // Inspect disk again, independently of the drain API's success response.
+  // The three initial voters are in distinct configured zones in this fixture.
+  const voterInventories=[0,1,2].map(i=>new Set(drainInventory(i)));
+  for (const line of removed) {
+    const digest=line.split('  ')[0];
+    assert.ok(line.endsWith('/'+digest),'Released bytes must match their content address');
+    assert.ok(voterInventories.filter(inventory=>inventory.has(line)).length>=2,
+      'Released ciphertext must remain byte-identical on two voters: '+line);
+  }
+  compose(4,['restart','-t','1','node']);
+  await waitForNode(4);
+  assert.deepEqual(drainInventory(4),remaining,'Restart must not recreate released copies');
+  assert.match(live(4,['drain','preview']).stdout,/^0 published/);
+  console.log('Drain removed',released,'outgoing generations, verified two replacement checksums each, and survived worker restart.');
   await carol.close();
   const before=await login(0,0);
   const prior=(await (await request(before,0,{op:'status'})).json()).pages.length;
