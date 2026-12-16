@@ -5,7 +5,7 @@
 ## Pin the review target
 
 - Record the repository, full commit, workflow URL, platform and exact image ID. Start from a [tested host image](tested-image.md), or document the inputs for an independently rebuilt image. The archive checksum verifies transfer integrity, not third-party provenance.
-- Record the locked Rust and JavaScript dependencies and the built image's base/runtime dependencies. Evaluate advisories and build provenance separately from functional tests. Never share a rendered Compose config containing setup codes.
+- Record the locked Rust and JavaScript dependencies and the built image's base/runtime dependencies. For new CI archives, `review-inputs.txt` records the tested image ID, lockfile hashes, installed Debian packages, and OpenSSL version and hashes (these copied files are not tracked reliably by the runtime package database). Evaluate advisories and build provenance separately. This file is neither a full software bill of materials nor a signed attestation. Never share a rendered Compose config containing setup codes.
 - Repeat the relevant review and tests after changes to the reviewed code, dependencies, image or proxy configuration. Track findings under the commit they refer to.
 
 ## Inspect the trust boundaries

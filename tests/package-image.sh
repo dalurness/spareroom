@@ -25,6 +25,7 @@ docker image tag "$source_image" "$tag"
     printf 'commit=%s\nimage=%s\nimage_id=%s\nplatform=%s\n' "$commit" "$tag" "$image_id" "$platform" > image.txt
     docker image rm "$tag"
     bash "$root/deploy/load-tested-image.sh" "$PWD" "$commit"
+    bash "$root/tests/image-review-inventory.sh" "$image_id" > review-inputs.txt
     docker run --rm --network none --entrypoint /bin/sh "$tag" -ec '
         test -x /usr/local/bin/preflight
         test -x /usr/local/bin/spareroom-web

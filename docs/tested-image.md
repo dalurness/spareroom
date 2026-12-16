@@ -16,3 +16,5 @@ Use this only for the [disposable friend trial](friend-trial.md). It does not pr
 The artifact holds the Docker image, its checksum and image metadata. It contains no state volumes, enrollment material or source data. The workflow reloads the archive, verifies Docker reports the same image ID and starts a smoke-check container with networking disabled.
 
 Before publishing the archive, Linux CI also starts the exact reloaded image with `compose.host.yaml` and `compose.volume.yaml`, without building or pulling. It checks the container image ID, the disposable mounts and the loopback setup listener. This is a fresh-host startup check, not an independent multi-host rehearsal or a Docker Desktop test.
+
+New archives also include `review-inputs.txt` for the [independent review](release-review.md). It is not needed to load the image and does not certify dependency security.
