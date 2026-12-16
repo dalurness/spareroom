@@ -502,14 +502,21 @@ async function operations(alice,roster,pin) {
     } catch { return false; }
   },'returning voters');
   console.log('Post-grace expiration waited for quorum without hiding history or reclaiming ciphertext.');
-  const worker=await login(1,1);
-  await worker.click('#manage');
-  await worker.click('[data-tab=storage]');
-  await worker.check('#do-save [name=balance]');
-  await submit(worker,'save',{quota:'1',interval:'0'});
-  await until(async () => (await info(worker)).balanceStatus?.moved>0,'a quota-triggered release');
-  console.log('Automatic migration released an allocation after a nonzero quota reduction.');
-  await until(async () => (await status(promoted)).expired===newest-1,'signed tombstone',95000);
+  // First observe the saved expiration commit and its reclamation with
+  // normal quota. Do not add a competing release during Raft re-election.
+  try {
+    await until(async () => {
+      const expired=(await status(promoted)).expired;
+      assert.ok(expired<=newest-1,'Expiration crossed its signed cutoff');
+      return expired===newest-1;
+    },'signed tombstone after quorum returns',95000);
+  } catch(error) {
+    const state=(await info(promoted)).retention;
+    console.error('Retention after voter return:', JSON.stringify({
+      expired:state?.expired, committing:state?.committing, status:state?.status,
+    }));
+    throw error;
+  }
   assert.ok((await call(promoted,{op:'index',seq:1})).failure);
   const files=()=>[0,1,2].map(inventory);
   await until(async()=>files().every(list=>!hasChunk(list,unique[0])),'exclusive chunk reclamation',55000);
@@ -521,6 +528,13 @@ async function operations(alice,roster,pin) {
   await survivor.locator('.file').filter({hasText:'shared.txt'}).getByRole('button').click();
   assert.equal(readFileSync(await (await download).path(),'utf8'),'retained shared chunk');
   console.log('Reclaimed only expired ciphertext and restored a shared chunk through a different gateway.');
+  const worker=await login(1,1);
+  await worker.click('#manage');
+  await worker.click('[data-tab=storage]');
+  await worker.check('#do-save [name=balance]');
+  await submit(worker,'save',{quota:'1',interval:'0'});
+  await until(async () => (await info(worker)).balanceStatus?.moved>0,'a quota-triggered release');
+  console.log('Automatic migration released an allocation after a nonzero quota reduction.');
   // Restore previously expired plaintext on the source. A restarted voter
   // must preserve its log and expiration, and allocate fresh ciphertext.
   writeFileSync(source(4)+'/dashboard.txt','new file after voter replacement');
