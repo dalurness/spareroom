@@ -1,6 +1,6 @@
 # Carry a tested image to another host
 
-Use this only for the [disposable friend trial](friend-trial.md). It does not provision a cluster, create a public container registry, or approve use with real backups.
+Use this for either the [disposable friend smoke test](friend-trial.md) or the [four-zone acceptance rehearsal](four-zone-rehearsal.md). Use the same commit on every host and match it to the successful CI run and its image archive. Loading the image does not provision a cluster, verify independent physical zones, or approve use with real backups.
 
 1. Open the GitHub Actions run for the exact commit you want. Check that Rust, browser and Docker jobs all passed. Download the **spareroom-host-linux-amd64** artifact from that run and extract it. The artifact is generated on pushes, is retained for 14 days, and may require signing in to GitHub. Other architectures and expired artifacts can use a local build from the same commit.
 2. Use a Linux x86-64 Docker engine, or a matching Docker Desktop Linux environment. From a checkout of the **full commit shown in the successful run**, run:
