@@ -14,6 +14,7 @@ const coverageBytes=Buffer.byteLength('Synthetic browser setup alice')+
   coverageFiles.reduce((sum,file)=>sum+Buffer.byteLength(file),0);
 const disaster = process.argv.includes('--majority-loss');
 const fresh = process.argv.includes('--fresh-voter');
+const zoneChange = process.argv.includes('--zone-change');
 const survivor = fresh ? 2 : 0;
 const image = process.env.SPAREROOM_TEST_IMAGE || 'spareroom:host';
 const initial = disaster && !fresh ? 5 : 4;
@@ -146,7 +147,7 @@ try {
   await Promise.all(pages.map(p => p.waitForSelector('#gate')));
   await wait(5500);
   if (disaster) compose(3,'stop','-t','1','node');
-  if (!disaster) {
+  if (!disaster && !zoneChange) {
     for (const [i,file] of coverageFiles.entries()) writeFileSync(source(0)+'/coverage-'+i+'.txt',file);
   }
   const alice = await login(survivor,survivor,true);
@@ -156,7 +157,7 @@ try {
       compose(4,'stop','-t','1','node');
     }
     await majorityLoss(alice,roster,pin);
-  } else if (process.argv.includes('--zone-change')) {
+  } else if (zoneChange) {
     await alice.click('#manage');
     await alice.click('[data-tab=membership]');
     await submit(alice,'zone',{zone:'north',confirm:'alice'});
@@ -362,6 +363,7 @@ async function operations(alice,roster,pin) {
   const ids = signedIndex.dependencies.map(object => object.id).sort();
   assert.deepEqual([...collected].sort(),ids);
   assert.equal(readFileSync(await file.path(),'utf8'), ids.join('\n')+'\n');
+  console.log('Verified '+scans.length+' signed coverage pages and the exact baseline export.');
   if (process.env.SR_SCREENSHOT) await alice.screenshot({path:'target/dashboard.png',fullPage:true});
   await denied(await login(1,0));
   const recovery = await login(0,0,false,true);
