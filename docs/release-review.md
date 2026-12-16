@@ -8,6 +8,21 @@
 - Record the locked Rust and JavaScript dependencies and the built image's base/runtime dependencies. For new CI archives, `review-inputs.txt` records the tested image ID, lockfile hashes, installed Debian packages, and OpenSSL version and hashes (these copied files are not tracked reliably by the runtime package database). Evaluate advisories and build provenance separately. This file is neither a full software bill of materials nor a signed attestation. Never share a rendered Compose config containing setup codes.
 - Repeat the relevant review and tests after changes to the reviewed code, dependencies, image or proxy configuration. Track findings under the commit they refer to.
 
+## Reproduce the lockfile advisory check
+
+From a clean checkout of the candidate, use a verified binary from the official [OSV-Scanner release](https://github.com/google/osv-scanner/releases/tag/v2.7.1). Record the scanner version, UTC scan time, and commit alongside the report:
+
+```sh
+git rev-parse HEAD
+date -u +%FT%TZ
+osv-scanner --version
+osv-scanner scan source --offline --download-offline-databases \
+    --format=json -L Cargo.lock -L web/package-lock.json -L tests/package-lock.json \
+    > /tmp/spareroom-lockfile-advisories.json
+```
+
+The first run downloads public advisory databases and matches packages locally. Treat an unavailable database or a failed scan as missing evidence, not a clean result. Findings in a lockfile can concern tools used only during build or tests; confirm what is actually shipped. Review vendored assets, copied OpenSSL files and Debian package versions separately with the archive inventory. Don't run automated dependency fixes on the candidate while collecting evidence.
+
 ## Inspect the trust boundaries
 
 | Boundary | What to verify | Where to start |
