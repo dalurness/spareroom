@@ -30,11 +30,12 @@ pub(crate) fn describe() -> io::Result<Value> {
     } else {
         "claimed"
     });
-    view["founder"] = json!(founder);
     view["root"] = json!(fingerprint(&root)?);
+    let local_key = me.signing;
     let mut members = vec![me];
     if active {
         let group = roster()?;
+        view["local"] = json!(group.local);
         view["revision"] = json!(group.revision);
         view["retired"] = json!(group.retired);
         view["prior"] = json!(group.prior);
@@ -44,7 +45,8 @@ pub(crate) fn describe() -> io::Result<Value> {
         view["me"] = summary(&members[group.local]);
         view["pin"] = json!(fingerprint(&members[group.local])?);
     }
-    if founder {
+    view["founder"] = json!(founder);
+    if founder || active {
         let mut tickets = vec![];
         for item in fs::read_dir("/state/invites")? {
             let path = item?.path();
@@ -59,7 +61,7 @@ pub(crate) fn describe() -> io::Result<Value> {
                 continue;
             }
             let ticket: Signed<Invite> = load(path.to_str().ok_or_else(invalid)?)?;
-            verify(&ticket, root.issuer)?;
+            verify(&ticket, local_key)?;
             let approved = path.with_extension("approved");
             let accepted = approved.try_exists()?;
             if !active && accepted {
@@ -118,6 +120,19 @@ pub(super) fn apply_package(next: Package) -> io::Result<u64> {
         )?;
     }
     if updated > revision {
+        // Original clients staged founder edits without a parent hash.
+        // Bind those to the old tip before atomically installing a winner.
+        if Path::new(PENDING).try_exists()?
+            && let Pending::Legacy(change) = load(PENDING)?
+        {
+            let parent = current.project(&root)?.1;
+            let path = Path::new(PENDING);
+            let mut tmp = tempfile::NamedTempFile::new_in("/state")?;
+            serde_json::to_writer(&mut tmp, &Pending::Bound { parent, change })?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(path).map_err(|e| e.error)?;
+            fs::File::open("/state")?.sync_all()?;
+        }
         next.replace()?;
     }
     Ok(updated)
@@ -125,4 +140,26 @@ pub(super) fn apply_package(next: Package) -> io::Result<u64> {
 
 pub(crate) fn move_pin(raw: &str) -> io::Result<String> {
     fingerprint(&serde_json::from_str::<Signed<Relocation>>(raw)?)
+}
+
+/// Poll only identities present in our own signed roster. TLS pins and
+/// the recovery transport epoch are verified by the ordinary peer RPC.
+pub(in crate::node) fn follow(home: Arc<Node>) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(20));
+            for slot in home
+                .workers()
+                .filter(|&i| i != home.namespace && !home.net.retired.contains(&i))
+            {
+                let response = home.rpc(slot, peer::Request::RosterSince(home.net.revision), &[]);
+                if let Ok(bytes) = response
+                    && !bytes.is_empty()
+                    && admin::receive_roster(&bytes, home.net.revision).is_ok()
+                {
+                    break;
+                }
+            }
+        }
+    });
 }

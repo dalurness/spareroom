@@ -108,7 +108,7 @@ async function signIn(e) {
       cluster, account: owner, gatewayOwner, gatewayDevice: device, flow, revision: BigInt(revision),
     }, keys.signing, BigInt(Math.floor(Date.now() / 1000)));
     await api('finish', {nonce: hex(proof.nonce), signature: hex(proof.signature)});
-    wrapping = keys.wrapping;
+    wrapping = [keys.wrapping, ...keys.previousWrapping];
     expire();
     setTimeout(logout, 600000);
   } catch {
@@ -132,6 +132,13 @@ async function signIn(e) {
         ['SpareRoomExpire1',cluster + owner,revision,plan.through,plan.preview_tip,plan.created,plan.grace].join(':');
       const proof = hex(await crypto.subtle.sign('Ed25519', keys.signing, new TextEncoder().encode(text)));
       return {...plan, revision, proof};
+    }, async (n, evidence, zones) => {
+      const {reader, root, dependencies} = await openSnapshot(n);
+      if (evidence.size !== dependencies.length || dependencies.some(dep => {
+        const result = evidence.get(dep.id);
+        return result?.bytes !== dep.bytes || result?.kind !== dep.kind;
+      })) throw Error('Coverage inventory differs from the signed snapshot.');
+      return reader.coverage(root, evidence, zones);
     }))
       .catch(() => { $('message').textContent = 'Reload this page to access host management.'; });
   }
@@ -222,30 +229,42 @@ async function refresh() {
   }
 }
 
+async function openSnapshot(n) {
+  const page = pages[n - 1];
+  const {dependencies, wrapped} = await api('index', {seq: n});
+  const tip = await verifyHead(identity, identity.publicKey, bytes(page.head), dependencies, tips[n-2]);
+  let key;
+  for (const candidate of wrapping) {
+    try { key = await unwrapRoot(candidate, tip.id, wrapped); break; }
+    catch (error) { if (error.name !== 'OperationError') throw error; }
+  }
+  if (!key) throw Error('No recovery key could unlock this snapshot');
+  const objects = new Map(dependencies.map(d => [d.id, d]));
+  const reader = recovery(identity, async (resource, id, attempt) => {
+    const kind = resource === 'chunks' ? 1 : 2;
+    const dep = objects.get(id);
+    if (dep?.kind !== kind) throw Error('Outside signed inventory');
+    const body = await api('object', {seq:n, id, kind, attempt});
+    if (body.length !== dep.bytes) throw Error('Wrong length');
+    return body;
+  });
+  return {reader, root:{id:tip.root, key}, dependencies};
+}
+
 async function select(n) {
   $('vault').replaceChildren();
   $('entries').replaceChildren();
   $('crumbs').replaceChildren();
   $('result').textContent = '';
   $('versions').value = n;
+  const {reader: selected, dependencies, root} = await openSnapshot(n);
   const page = pages[n - 1];
-  const {dependencies, wrapped} = await api('index', {seq: n});
-  const tip = await verifyHead(identity, identity.publicKey, bytes(page.head), dependencies, tips[n-2]);
-  const key = await unwrapRoot(wrapping, tip.id, wrapped);
   seq = n;
-  const objects = new Map(dependencies.map(d => [d.id, d]));
-  reader = recovery(identity, async (resource, id, attempt) => {
-    const kind = resource === 'chunks' ? 1 : 2;
-    const dep = objects.get(id);
-    if (dep?.kind !== kind) throw Error('Outside signed inventory');
-    const body = await api('object', {seq, id, kind, attempt});
-    if (body.length !== dep.bytes) throw Error('Wrong length');
-    return body;
-  });
+  reader = selected;
   $('size').textContent = size(page.logical);
   $('summary').textContent = 'Snapshot ' + n + ' of ' + pages.length + ' · ' + dependencies.length +
     ' encrypted objects · ' + page.skipped + ' skipped links or special files';
-  await browse([{name: 'My files', ref: {id: tip.root, key}}]);
+  await browse([{name: 'My files', ref: root}]);
 }
 
 async function browse(next) {
@@ -362,12 +381,13 @@ function changePassphrase(e) {
     result.textContent = 'Choose a different passphrase and enter it twice.';
     return;
   }
+  const replaceWrapping = $('replaceWrapping').checked;
   $('rotate').reset();
   run(async () => {
     const {cluster,owner,bundle,revision} = identity;
     result.textContent = 'Checking current passphrase…';
     let change;
-    try { change = await rotateAccount(cluster+owner,current,password,bundle,revision+1); }
+    try { change = await rotateAccount(cluster+owner,current,password,bundle,revision+1,replaceWrapping); }
     catch { result.textContent = 'Check your current passphrase and try again.'; return; }
     result.textContent = 'Waiting for the voters and copying the new login…';
     try {

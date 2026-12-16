@@ -29,6 +29,10 @@ pub(super) struct Decision {
     page: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement: Option<u64>,
 }
 #[derive(Serialize, Deserialize)]
 struct Proposal {
@@ -44,6 +48,8 @@ impl Decision {
             previous: head.head().previous,
             head: head.id(),
             data: None,
+            member: None,
+            placement: page.index.placement,
             page: Sha256::digest(page.message()?).into(),
         })
     }
@@ -58,6 +64,7 @@ impl Decision {
     ) -> io::Result<Self> {
         let encoded = serde_json::to_string(data)?;
         let head = Sha256::digest(encoded.as_bytes()).into();
+        let placement = (source == 32 && zone_edit(&encoded)).then_some(sequence);
         Ok(Self {
             cluster,
             source,
@@ -66,9 +73,31 @@ impl Decision {
             head,
             page: head,
             data: Some(encoded),
+            member: None,
+            placement,
         })
     }
+    pub(super) fn by_member(mut self, slot: usize) -> io::Result<Self> {
+        self.member = (slot != 0).then_some(slot);
+        self.issuer()?;
+        Ok(self)
+    }
+    pub(super) fn member(&self) -> Option<usize> {
+        self.member
+    }
     fn issuer(&self) -> io::Result<usize> {
+        if self.source >= 32
+            && self.placement
+                != (self.source == 32 && self.data.as_deref().is_some_and(zone_edit))
+                    .then_some(self.sequence)
+        {
+            return Err(invalid());
+        }
+        if let Some(slot) = self.member
+            && (!(1..32).contains(&slot) || !matches!(self.source, 32 | 97 | 98))
+        {
+            return Err(invalid());
+        }
         match (self.source, &self.data) {
             (0..=31, None) => Ok(self.source),
             (32..=130, Some(s))
@@ -76,7 +105,7 @@ impl Decision {
                     && self.head == self.page =>
             {
                 Ok(match self.source {
-                    32 | 97 | 98 => 0,
+                    32 | 97 | 98 => self.member.unwrap_or(0),
                     33..=64 => self.source - 33,
                     99..=130 => self.source - 99,
                     _ => self.source - 65,
@@ -150,6 +179,20 @@ impl Decision {
             signature,
         })?)
     }
+    pub fn obsolete(&self, node: &Node) -> io::Result<bool> {
+        let bytes = self.signed(&node.net)?.into_bytes();
+        Ok(node
+            .net
+            .voters
+            .iter()
+            .filter(|&&slot| {
+                node.rpc(slot, peer::Request::Attest, &bytes)
+                    .is_ok_and(|reply| reply == b"obsolete-placement")
+            })
+            .take(2)
+            .count()
+            == 2)
+    }
     pub fn certify(&self, node: &Node) -> io::Result<BTreeMap<usize, String>> {
         self.certify_with(node, None)
     }
@@ -199,7 +242,20 @@ pub(super) fn proposal(net: &Network, bytes: &[u8]) -> io::Result<Decision> {
         .map_err(|_| invalid())?;
     Ok(p.value)
 }
+fn zone_edit(data: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(data)
+        .ok()
+        .is_some_and(|value| value[1]["data"]["Zone"].is_string())
+}
+fn placement_epoch(log: &Log) -> Option<u64> {
+    log.range((32, 1)..=(32, u64::MAX))
+        .rev()
+        .find_map(|(_, edit)| edit.placement)
+}
 fn apply(log: &mut Log, value: Decision) {
+    if value.source < 32 && value.placement != placement_epoch(log) {
+        return;
+    }
     let prev = if value.sequence == 1 || value.source >= 65 {
         Some([0; 32])
     } else {
@@ -304,8 +360,16 @@ impl Control {
     }
     pub fn attest(&self, nodes: &Nodes, node: &Node, body: &[u8]) -> io::Result<Vec<u8>> {
         let value = proposal(&node.net, body)?;
-        if value.issuer()? != node.namespace {
+        if value.issuer()? != node.namespace || node.net.retired.contains(&node.namespace) {
             return Err(invalid());
+        }
+        if value.source == 32 {
+            enroll::validate_proposal(
+                node.net.revision,
+                node.namespace,
+                value.previous,
+                value.data.as_deref().ok_or_else(invalid)?,
+            )?;
         }
         if (65..97).contains(&value.source) {
             drain::validate(
@@ -331,6 +395,19 @@ impl Control {
             {
                 return Err(invalid());
             }
+        }
+        if value.source < 32
+            && value.placement != node.net.zones.latest()
+            && log.get(&(value.source, value.sequence)) != Some(&value)
+        {
+            // A caught-up voter has applied the certified zone barrier. No
+            // later log entry can authorize this old-epoch candidate.
+            if value.placement < node.net.zones.latest()
+                && placement_epoch(&log) == node.net.zones.latest()
+            {
+                return Ok(b"obsolete-placement".to_vec());
+            }
+            return Err(invalid());
         }
         if value.source == 32 && value.sequence != node.net.revision + 1 {
             return Err(invalid());
@@ -717,6 +794,8 @@ mod tests {
             head: [1; 32],
             page: [2; 32],
             data: None,
+            member: None,
+            placement: None,
         };
         let frame = serde_json::to_vec(&legacy).unwrap();
         assert!(!String::from_utf8_lossy(&frame).contains("data"));
@@ -741,6 +820,35 @@ mod tests {
                 .issuer()
                 .is_err()
         );
+    }
+    #[test]
+    fn active_member_proposals_preserve_legacy_signatures_and_device_scope() {
+        for stream in [32, 97, 98] {
+            let original =
+                Decision::administrative([1; 16], stream, 1, [0; 32], &"change").unwrap();
+            let legacy_bytes = original.message(true).unwrap();
+            assert_eq!(
+                legacy_bytes,
+                original
+                    .clone()
+                    .by_member(0)
+                    .unwrap()
+                    .message(true)
+                    .unwrap()
+            );
+            let member = original.clone().by_member(3).unwrap();
+            assert_ne!(legacy_bytes, member.message(true).unwrap());
+            assert_eq!(member.issuer().unwrap(), 3);
+            assert!(original.by_member(32).is_err());
+        }
+        for stream in [33, 65, 99] {
+            assert!(
+                Decision::administrative([1; 16], stream, 1, [0; 32], &"change")
+                    .unwrap()
+                    .by_member(3)
+                    .is_err()
+            );
+        }
     }
     #[test]
     fn handoff_discards_old_tail_once_and_never_rewinds_new_votes() {
@@ -768,6 +876,36 @@ mod tests {
         assert!(activate_epoch(&mut db, 0, &mut hs, &mut entries, Some(1)).is_err());
     }
     #[test]
+    fn a_zone_barrier_rejects_late_snapshots_in_the_old_epoch() {
+        let mut log = Log::new();
+        let edit = Decision::administrative(
+            [1; 16],
+            32,
+            1,
+            [0; 32],
+            &serde_json::json!(["genesis", {"data":{"Zone":"north"}, "signature":"test"}]),
+        )
+        .unwrap();
+        assert_eq!(edit.placement, Some(1));
+        apply(&mut log, edit);
+        let mut page = Decision {
+            cluster: [1; 16],
+            source: 0,
+            sequence: 1,
+            previous: [0; 32],
+            head: [1; 32],
+            page: [2; 32],
+            data: None,
+            member: None,
+            placement: None,
+        };
+        apply(&mut log, page.clone());
+        assert!(!log.contains_key(&(0, 1)));
+        page.placement = Some(1);
+        apply(&mut log, page.clone());
+        assert_eq!(log.get(&(0, 1)), Some(&page));
+    }
+    #[test]
     fn replay_never_replaces_a_committed_sibling_or_skips_a_parent() {
         let mut log = Log::new();
         let first = Decision {
@@ -778,6 +916,8 @@ mod tests {
             head: [3; 32],
             page: [4; 32],
             data: None,
+            member: None,
+            placement: None,
         };
         let next = Decision {
             sequence: 2,

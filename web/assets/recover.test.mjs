@@ -127,3 +127,46 @@ test('reject unsafe or duplicate names, future formats, and malformed sizes', as
   await assert.rejects(reader.restore(await seal({...file, size: 14}), new WritableStream()));
   assert.equal(await reader.restore(await seal({...file, size: 0, chunks: []}), new WritableStream()), 0);
 });
+
+test('coverage counts logical ranges per path and includes every ancestor in loss estimates', async () => {
+  const {fetch, requests, seal} = rig();
+  const manifest = await seal(file);
+  const entries = ['first', 'second'].map(name => ({name, type:'file', ref:manifest}));
+  const dir = await seal({v:1, type:'directory', entries});
+  const root = await seal({v:1, type:'directory', entries:[{name:'folder', type:'directory', ref:dir}]});
+  const evidence = new Map([
+    [root.id, {zoneIds:['a','c']}], [dir.id, {zoneIds:['b']}],
+    [manifest.id, {zoneIds:['a','b']}], [ref.id, {kind:1, bytes:47, zoneIds:['a','c']}],
+  ]);
+  const inspect = () => recovery(context, fetch).coverage(root, evidence, ['a','b','c']);
+  const report = await inspect();
+  assert.deepEqual(report.bytes, [0, 30, 0]);
+  assert.deepEqual(report.readable, [30, 0, 30]);
+  assert.equal(report.unknown, 0);
+  assert.ok(requests.every(([kind]) => kind === 'metadata'));
+  evidence.get(dir.id).zoneIds = ['b','c'];
+  assert.deepEqual((await inspect()).bytes, [0,0,30]);
+  evidence.get(ref.id).zoneIds = [];
+  assert.deepEqual((await inspect()).bytes, [30,0,0]);
+  const missing = recovery(context, (kind,id,attempt) => id === dir.id ? null : fetch(kind,id,attempt));
+  const partial = await missing.coverage(root, evidence, ['a']);
+  assert.equal(partial.unknown, 1);
+  assert.deepEqual(partial.bytes, [0,0,0]);
+});
+
+test('a multi-chunk file receives separate logical coverage for its tail', async () => {
+  const {fetch, requests, seal} = rig();
+  const first = {id:'aa'.repeat(32), key:'11'.repeat(32)};
+  const manifest = await seal({...file, size:size + 15, chunks:[first, ref]});
+  const root = await seal({v:1, type:'directory', entries:[{name:'large', type:'file', ref:manifest}]});
+  const evidence = new Map([
+    [root.id, {zoneIds:['a','b']}], [manifest.id, {zoneIds:['a','b']}],
+    [first.id, {kind:1, bytes:size + 32, zoneIds:['a','b','b']}],
+    [ref.id, {kind:1, bytes:47, zoneIds:['b','b']}],
+  ]);
+  const report = await recovery(context, fetch).coverage(root, evidence, ['a','b']);
+  assert.deepEqual(report.bytes, [0,15,size]);
+  assert.deepEqual(report.readable, [size + 15,size]);
+  assert.equal(report.unknown, 0);
+  assert.ok(requests.every(([kind]) => kind === 'metadata'));
+});

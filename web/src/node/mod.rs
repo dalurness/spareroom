@@ -6,9 +6,11 @@ mod enroll;
 mod quorum;
 mod retention;
 mod rotation;
+mod zones;
 use enroll::Member;
 use std::path::PathBuf;
 use std::sync::{OnceLock, atomic::AtomicU64};
+use zones::ZoneHistory;
 mod history;
 mod http;
 mod peer;
@@ -87,6 +89,7 @@ struct Network {
     extra: Vec<Member>,
     server: Arc<ServerConfig>,
     client: Arc<ClientConfig>,
+    zones: ZoneHistory,
     retired: std::collections::BTreeSet<usize>,
     revision: u64,
     retry_after: Vec<AtomicU64>,
@@ -136,6 +139,7 @@ impl Network {
             local,
             retired,
             revision,
+            zones,
             voters,
             prior,
             recovery,
@@ -147,6 +151,7 @@ impl Network {
                 local,
                 retired,
                 revision,
+                zones,
                 voters,
                 prior,
                 recovery,
@@ -164,6 +169,7 @@ impl Network {
                 Some(local),
                 retired,
                 revision,
+                zones,
                 voters,
                 prior,
                 recovery,
@@ -181,6 +187,7 @@ impl Network {
                 None,
                 Default::default(),
                 0,
+                ZoneHistory::default(),
                 vec![],
                 vec![],
                 None,
@@ -215,6 +222,7 @@ impl Network {
             signing,
             client,
             server,
+            zones,
             retired,
             revision,
             retry_after,
@@ -271,15 +279,22 @@ impl Node {
         !self.net.retired.contains(&slot) && self.historically_eligible(slot)
     }
     fn historically_eligible(&self, slot: usize) -> bool {
+        self.eligible_at(slot, self.net.zones.latest())
+    }
+    fn eligible_at(&self, slot: usize, revision: Option<u64>) -> bool {
         let worker = &self.net.members[slot];
         self.net.local.is_none()
-            || (worker.device != self.scope.source && worker.zone_id() != self.source.zone_id())
+            || (worker.device != self.scope.source
+                && self.zone_at(slot, revision) != self.zone_at(self.namespace, revision))
     }
     fn zone(&self, slot: usize) -> String {
+        self.zone_at(slot, self.net.zones.latest())
+    }
+    fn zone_at(&self, slot: usize, revision: Option<u64>) -> String {
         if self.net.local.is_none() {
             slot.to_string()
         } else {
-            self.net.members[slot].zone_id()
+            self.net.zones.zone(&self.net.members, slot, revision)
         }
     }
 }
@@ -319,6 +334,9 @@ pub fn run() -> io::Result<ExitCode> {
     }
     if net.slot().is_some() {
         peer::serve(nodes.clone())?;
+        if let Some(local) = net.local {
+            enroll::dashboard::follow(nodes[local].clone());
+        }
         if net.local.is_none() {
             loop {
                 std::thread::park()

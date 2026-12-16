@@ -34,6 +34,8 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -46,9 +48,11 @@ jobs:
           name: container-footprint
           path: ${{ runner.temp }}/container-footprint.jsonl
           if-no-files-found: ignore
+      - run: git archive 78b63fcc46ebe5107cd98c2bc5813dae062729da | docker build -t spareroom:upgrade-from -
       - run: docker build -t spareroom:host .
-      - run: node tests/multihost.mjs
+      - run: SPAREROOM_UPGRADE_FROM=spareroom:upgrade-from node tests/multihost.mjs
       - run: node tests/dashboard.mjs
+      - run: node tests/dashboard.mjs --zone-change
       - run: node tests/dashboard.mjs --majority-loss
       - run: node tests/dashboard.mjs --majority-loss --fresh-voter
       - name: Package and reload the tested host image

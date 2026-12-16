@@ -1,13 +1,13 @@
 # Recover after losing two voters
 
-Use this offline procedure after permanent loss of two of the three voters. For a temporary outage, reconnect the original machines. One surviving voter needs its intact committed SQLite log. The founder, every other active surviving member and both replacement voters must participate. If the founder was a voter, it must be the surviving voter. Recovery preserves certified history available to those hosts. File recovery still requires a readable copy of each object. Information held only by the two lost machines may be gone.
+Use this offline procedure after permanent loss of two of the three voters. For a temporary outage, reconnect the original machines. One surviving voter needs its intact committed SQLite log. Every active surviving member and both replacement voters must participate. The original founder signs first when still active and surviving. If the founder was retired or is one of the two permanently fenced voters, the surviving voter signs first. A missing active non-voter still blocks unanimous recovery. Recovery preserves certified history available to those hosts. File recovery still requires a readable copy of each object. Information held only by the two lost machines may be gone.
 
 ## Prepare the group
 
 1. Restore a sample of the old backups through a surviving gateway. Preserve the surviving state volumes and storage. Record the last known snapshot and credential changes. A host that observes a certified decision missing from the proposed log will refuse to sign.
 2. Permanently fence both lost voters. Disable their private network access and prevent any recovered volume, clone or old gateway from serving the original group. A partition alone cannot establish permanent loss. Two old machines brought up together could still form their own majority.
 3. Use the same current image on every participating machine. Use the shell helpers from [multi-host setup](multi-host.md#command-line-setup) with the same Compose project and volume overrides. Run `sr_compose stop node` on every remaining host. Keep all volumes. Choose two replacements that have never voted. All three new voters need distinct zones.
-4. On the surviving voter, save the installed roster with `sr_node export > current.roster`. Use the independently recorded cluster fingerprint. The examples assume Alice is the surviving voter and founder, with Bob and Eve as replacements. If the founder is a non-voter, export on the surviving voter and sign first on the founder.
+4. On the surviving voter, save the installed roster with `sr_node export > current.roster`. Use the independently recorded cluster fingerprint. The examples assume Alice is the surviving voter and founder, with Bob and Eve as replacements. If a different machine coordinates recovery, substitute its name for Alice in the signing sequence. The checkpoint always comes from the surviving voter.
 
 ### Enroll a fresh replacement if needed
 

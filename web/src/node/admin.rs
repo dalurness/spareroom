@@ -197,6 +197,8 @@ fn detail(node: Option<&Node>) -> io::Result<Value> {
         let workers: Vec<_> = node.workers().map(|i| node.status(i).ok()).collect();
         info["workers"] = json!(workers);
         info["localReserved"] = json!(peer::reserved_storage());
+        info["zones"] = json!(node.workers().map(|i| node.zone(i)).collect::<Vec<_>>());
+        info["eligible"] = json!(node.workers().map(|i| node.eligible(i)).collect::<Vec<_>>());
         info["local"] = json!(net.local);
         info["loaded"] = json!(net.revision);
         info["retention"] = retention::detail(node)?;
@@ -307,12 +309,13 @@ fn coverage_budget_stops_new_probes_without_certifying_a_partial_object() {
 
 fn coverage(node: &Node, v: &Value) -> io::Result<Value> {
     let seq = v["sequence"].as_u64().ok_or_else(invalid)?;
-    if seq > node.visible_count() as u64 {
+    if seq <= retention::expired(node) || seq > node.visible_count() as u64 {
         return Err(invalid());
     }
     let page = node.page(seq)?;
     let offset =
         usize::try_from(v["offset"].as_u64().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let started = now()?;
     let total = page.index.dependencies.len();
     let view = format!("{}:{}", node.net.revision, page.signature);
     if offset >= total || (offset != 0 && v["view"].as_str() != Some(view.as_str())) {
@@ -352,7 +355,7 @@ fn coverage(node: &Node, v: &Value) -> io::Result<Value> {
             break;
         };
         let (zones, copies): (BTreeSet<_>, Vec<_>) = hits.into_iter().unzip();
-        checks.push(json!({"id":object.id,"bytes":dep.bytes,"kind":object.kind,"copies":copies,"zones":zones.len()}));
+        checks.push(json!({"id":object.id,"bytes":dep.bytes,"kind":object.kind,"copies":copies,"zones":zones.len(),"zoneIds":zones}));
         observed.push(zones);
     }
     if checks.is_empty() {
@@ -365,7 +368,9 @@ fn coverage(node: &Node, v: &Value) -> io::Result<Value> {
         .into_iter()
         .map(|(zone, members)| json!({"members":members,"counts":preview_zone_loss(&zone, &observed)}))
         .collect();
-    Ok(json!({"view":view,"total":total,"objects":checks,"zone_loss":loss,"short_page":short_page}))
+    Ok(
+        json!({"view":view,"total":total,"objects":checks,"zone_loss":loss,"short_page":short_page,"started":started,"checked":now()?}),
+    )
 }
 fn send_roster(node: &Node) -> io::Result<Value> {
     let data = dashboard::export()?;
@@ -373,7 +378,7 @@ fn send_roster(node: &Node) -> io::Result<Value> {
     let mut failed = vec![];
     for i in node
         .workers()
-        .filter(|&i| i != 0 && !group.retired.contains(&i))
+        .filter(|&i| i != node.namespace && !group.retired.contains(&i))
     {
         if !node
             .rpc(i, peer::Request::Update, &data)
@@ -442,9 +447,9 @@ pub fn operate(node: Option<&Node>, v: &Value) -> io::Result<Value> {
         "install" if building && phase["phase"] == "claimed" => {
             invoke(&["install"], Some(data()?))?
         }
-        "invite" if founder && (live || building) => invoke(&["invite", name()?], None)?,
-        "revoke" if founder && (live || building) => invoke(&["revoke", pin()?], None)?,
-        "approve" if founder && (live || building) => invoke(&["approve", pin()?], Some(data()?))?,
+        "invite" if live || (founder && building) => invoke(&["invite", name()?], None)?,
+        "revoke" if live || (founder && building) => invoke(&["revoke", pin()?], None)?,
+        "approve" if live || (founder && building) => invoke(&["approve", pin()?], Some(data()?))?,
         "seal" if building && founder => {
             let voters = v["voters"].as_array().ok_or_else(invalid)?;
             let mut args = vec!["seal"];
@@ -470,23 +475,28 @@ pub fn operate(node: Option<&Node>, v: &Value) -> io::Result<Value> {
         _ => {
             let home = node.ok_or_else(invalid)?;
             match action {
-                "send" if founder => return send_roster(home),
+                "send" => return send_roster(home),
                 "update" => {
                     dashboard::receive(data()?.as_bytes())?;
                     String::new()
                 }
-                "retire" if founder && text("confirm")? == name()? => {
-                    invoke(&["retire", name()?], None)?
-                }
-                "replace" if founder && text("confirm")? == name()? => {
+                "retire" if text("confirm")? == name()? => invoke(&["retire", name()?], None)?,
+                "replace" if text("confirm")? == name()? => {
                     let incoming = text("incoming")?;
                     if !enroll::label(incoming) {
                         return Err(invalid());
                     }
                     invoke(&["replace-voter", name()?, incoming], None)?
                 }
-                "retry" if founder => invoke(&["retry"], None)?,
-                "move" if founder => invoke(&["move", pin()?], Some(data()?))?,
+                "retry" => invoke(&["retry"], None)?,
+                "zone" if text("confirm")? == home.net.me.name => {
+                    let zone = text("zone")?;
+                    if !zone.is_empty() && !enroll::label(zone) {
+                        return Err(invalid());
+                    }
+                    invoke(&["change-zone", zone], None)?
+                }
+                "move" => invoke(&["move", pin()?], Some(data()?))?,
                 "prepare" => {
                     let me = &home.net.me;
                     dashboard::check(&me.name, text("address")?, &me.zone)?;

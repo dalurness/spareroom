@@ -63,6 +63,8 @@
 <summary>Change passphrase</summary>
 <p>Existing snapshots stay readable. An offline gateway may still accept your previous passphrase. Keep both until you verify the change on another host.</p>
 <form id="rotate">
+<label><input id="replaceWrapping" type="checkbox"> Replace backup encryption keys for future snapshots</label>
+<p>Choose this after suspected key exposure. The next backup uploads fresh copies of all files and needs space alongside retained versions. Previously exposed files may still be readable with the old keys.</p>
 <label>Current passphrase<input id="oldPass" type="password" autocomplete="current-password" required></label>
 <label>New passphrase<input id="newPass" type="password" autocomplete="new-password" minlength="16" required></label>
 <label>Repeat new passphrase<input id="repeatPass" type="password" autocomplete="new-password" required></label>

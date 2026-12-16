@@ -80,15 +80,69 @@ export function recovery({cluster, owner, source, replicaCount = 3}, fetchReplic
     return entries;
   }
 
+  async function fileManifest(ref) {
+    const {size, chunks, modified, sha256} = await metadata(ref, 'file');
+    check(Number.isSafeInteger(size) && size >= 0 && Number.isSafeInteger(modified));
+    check(Array.isArray(chunks) && chunks.length === Math.ceil(size / maxPlain));
+    chunks.forEach(validateRef);
+    return {size, chunks, sha256};
+  }
+
+  // A file range needs its chunk and every manifest on its path. Separate
+  // objects may survive on different hosts. Deduplicated logical ranges each
+  // count once per occurrence, while verification reuses the same evidence.
+  async function coverage(root, objects, zones) {
+    const bytes = [0, 0, 0];
+    const readable = zones.map(() => 0);
+    let unknown = 0;
+    let visits = 0;
+    const narrow = (parent, id) => {
+      const copies = new Set(objects.get(id)?.zoneIds || []);
+      return {
+        count: Math.min(parent.count, copies.size),
+        survives: parent.survives.map((available, i) =>
+          available && (copies.size > 1 || (copies.size === 1 && !copies.has(zones[i])))),
+      };
+    };
+    async function visit(ref, type, parent, depth) {
+      if (++visits > 100000 || depth > 256) throw Error('Snapshot exceeds the coverage scan limit.');
+      const path = narrow(parent, ref.id);
+      let manifest;
+      try {
+        manifest = type === 'directory' ? await browse(ref) : await fileManifest(ref);
+      } catch (error) {
+        if (error?.name === 'AbortError') throw error;
+        unknown++;
+        return;
+      }
+      if (type === 'directory') {
+        for (const entry of manifest) await visit(entry.ref, entry.type, path, depth + 1);
+        return;
+      }
+      const {size, chunks} = manifest;
+      for (const [i, chunk] of chunks.entries()) {
+        const length = Math.min(maxPlain, size - i * maxPlain);
+        const dep = objects.get(chunk.id);
+        if (dep?.kind !== 1 || dep.bytes !== length + 32) {
+          unknown++;
+          continue;
+        }
+        const range = narrow(path, chunk.id);
+        bytes[range.count] += length;
+        range.survives.forEach((yes, j) => { if (yes) readable[j] += length; });
+      }
+    }
+    await visit(root, 'directory', {count:2, survives:zones.map(() => true)}, 0);
+    check(Number.isSafeInteger(bytes.reduce((sum,n) => sum + n, 0)));
+    return {bytes, readable, unknown};
+  }
+
   // Supply a transactional WritableStream (e.g. a temporary download file).
   // Callers must discard partial data if restore rejects.
   async function restore(ref, destination) {
     const writer = destination.getWriter();
     try {
-      const {size, chunks, modified, sha256} = await metadata(ref, 'file');
-      check(Number.isSafeInteger(size) && size >= 0 && Number.isSafeInteger(modified));
-      check(Array.isArray(chunks) && chunks.length === Math.ceil(size / maxPlain));
-      chunks.forEach(validateRef);
+      const {size, chunks, sha256} = await fileManifest(ref);
       const hash = sha256 === undefined ? null : await createSHA256();
       let written = 0;
       for (const part of chunks) {
@@ -109,5 +163,5 @@ export function recovery({cluster, owner, source, replicaCount = 3}, fetchReplic
     }
   }
 
-  return {browse, restore};
+  return {browse, restore, coverage};
 }
