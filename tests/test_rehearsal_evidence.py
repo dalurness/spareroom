@@ -58,6 +58,46 @@ class RehearsalEvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "separate evidence"):
             rehearsal_evidence.verify(self.baseline, self.c, self.c)
 
+    def test_cleanup_reports_require_shared_exclusive_and_no_unexpected_loss(self):
+        old = {self.one, self.two}
+        kept = {self.two, self.extra}
+        unrelated = digest("unrelated")
+        before = old | kept | {unrelated}
+        after = kept | {unrelated}
+        self.assertEqual(rehearsal_evidence.cleanup_delta(old, kept, before, after), (1, 2))
+        for invalid, reason in (
+            (after | {self.one}, "still present"),
+            (after - {unrelated}, "unexpectedly disappeared"),
+            (after - {self.two}, "missing retained"),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                rehearsal_evidence.cleanup_delta(old, kept, before, invalid)
+        with self.assertRaisesRegex(ValueError, "missing pre-expiration"):
+            rehearsal_evidence.cleanup_delta(old, kept, before - {self.one}, after)
+        with self.assertRaisesRegex(ValueError, "shared and exclusive"):
+            rehearsal_evidence.cleanup_delta(kept, kept, before, after)
+
+    def test_cleanup_cannot_reuse_reports_across_hosts_or_phases(self):
+        retained = self.baseline.with_name("retained")
+        retained.write_text(f"{self.two}\n{self.extra}\n")
+        b_after = self.baseline.with_name("b_after")
+        c_after = self.baseline.with_name("c_after")
+        before = checksum(self.one) + checksum(self.two) + checksum(self.extra)
+        after = checksum(self.two) + checksum(self.extra)
+        for file, contents in ((self.c, before), (self.d, before), (b_after, after), (c_after, after)):
+            file.write_text(contents)
+        self.assertEqual(rehearsal_evidence.verify_cleanup(
+            self.baseline, retained, self.c, self.d, b_after, c_after), (1, 2))
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertEqual(rehearsal_evidence.main(list(map(str, (
+                self.baseline, self.c, self.d, "--cleanup", retained, b_after, c_after)))), 0)
+        self.assertIn("lost exactly 1 expired-only IDs", stdout.getvalue())
+        c_after.unlink()
+        c_after.hardlink_to(b_after)
+        with self.assertRaisesRegex(ValueError, "separate evidence files"):
+            rehearsal_evidence.verify_cleanup(self.baseline, retained, self.c, self.d, b_after, c_after)
+
     def test_cli_fails_on_invalid_empty_or_duplicate_baseline(self):
         for baseline in ("", "aabb\n", f"{self.one}\n{self.one}\n"):
             with self.subTest(baseline=baseline):

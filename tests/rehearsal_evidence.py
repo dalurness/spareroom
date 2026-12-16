@@ -65,19 +65,70 @@ def verify(baseline, c_report, d_report):
     return len(expected), extras
 
 
+def cleanup_delta(old, retained, before, after):
+    exclusive = old - retained
+    if not exclusive or not old & retained:
+        raise ValueError("fixture needs both shared and exclusive object IDs")
+    if (old | retained) - before:
+        raise ValueError("missing pre-expiration objects")
+    if retained - after:
+        raise ValueError("missing retained objects after expiration")
+    if exclusive & after:
+        raise ValueError("exclusive objects still present after expiration")
+    if before - after - exclusive:
+        raise ValueError("objects outside the expired set unexpectedly disappeared")
+    return len(exclusive), len(retained)
+
+
+def verify_cleanup(old, retained, b_before, c_before, b_after, c_after):
+    paths = (old, retained, b_before, c_before, b_after, c_after)
+    for i, path in enumerate(paths):
+        if any(path.samefile(previous) for previous in paths[:i]):
+            raise ValueError("use separate evidence files for each snapshot, host and phase")
+
+    def baseline(path):
+        with path.open(encoding="ascii") as lines:
+            return expected_ids(lines)
+
+    def inventory(path, label):
+        with path.open(encoding="ascii") as lines:
+            return verified_ids(lines, label)
+
+    old_ids, retained_ids = baseline(old), baseline(retained)
+    for host, before, after in (("B", b_before, b_after), ("C", c_before, c_after)):
+        try:
+            result = cleanup_delta(old_ids, retained_ids,
+                                   inventory(before, f"{host} before"),
+                                   inventory(after, f"{host} after"))
+        except ValueError as error:
+            raise ValueError(f"{host}: {error}") from error
+    return result
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("worker_c", type=Path)
     parser.add_argument("worker_d", type=Path)
+    parser.add_argument("--cleanup", nargs=3, type=Path,
+                        metavar=("RETAINED_IDS", "B_AFTER", "C_AFTER"),
+                        help="compare old baseline and B/C before reports against retained IDs and B/C after")
     args = parser.parse_args(argv)
     try:
-        count, extras = verify(args.baseline, args.worker_c, args.worker_d)
+        if args.cleanup:
+            retained, b_after, c_after = args.cleanup
+            exclusive_count, retained_count = verify_cleanup(
+                args.baseline, retained, args.worker_c, args.worker_d, b_after, c_after)
+        else:
+            count, extras = verify(args.baseline, args.worker_c, args.worker_d)
     except (OSError, ValueError) as error:
         print(f"Evidence check failed: {error}", file=sys.stderr)
         return 1
-    print(f"Both reports contain all {count} baseline IDs with matching hashes.")
-    print(f"Extra verified IDs: C={extras[0]}, D={extras[1]}.")
+    if args.cleanup:
+        print(f"Both workers lost exactly {exclusive_count} expired-only IDs and still verify {retained_count} retained IDs.")
+    else:
+        print(f"Both reports contain all {count} baseline IDs with matching hashes.")
+        print(f"Extra verified IDs: C={extras[0]}, D={extras[1]}.")
     print("This comparison cannot prove host independence, browser recovery, or quorum state.")
     return 0
 
