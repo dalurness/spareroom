@@ -197,6 +197,7 @@ fn detail(node: Option<&Node>) -> io::Result<Value> {
         let workers: Vec<_> = node.workers().map(|i| node.status(i).ok()).collect();
         info["workers"] = json!(workers);
         info["localReserved"] = json!(peer::reserved_storage());
+        info["localStorageObservation"] = json!(peer::storage_observation());
         info["zones"] = json!(node.workers().map(|i| node.zone(i)).collect::<Vec<_>>());
         info["eligible"] = json!(node.workers().map(|i| node.eligible(i)).collect::<Vec<_>>());
         info["local"] = json!(net.local);

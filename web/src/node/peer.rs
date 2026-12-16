@@ -322,11 +322,22 @@ pub fn balance_status() -> io::Result<serde_json::Value> {
     let state = BALANCE.lock().map_err(|_| invalid())?;
     Ok(serde_json::json!({"moved":state.0,"message":state.1}))
 }
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct StorageObservation {
+    at: u64,
+    scope: &'static str,
+    orphan: u64,
+    missing: u64,
+    corrupt: u64,
+    unexpected: u64,
+}
+
 struct Worker {
     nodes: Nodes,
     slot: usize,
     repaired: AtomicU64,
     receiver: Mutex<Receiver>,
+    storage_observation: Mutex<Option<StorageObservation>>,
     volume: Volume,
     quota: AtomicU64,
     gate: Admission,
@@ -794,6 +805,9 @@ static ACTIVE_WORKER: OnceLock<Arc<Worker>> = OnceLock::new();
 pub(super) fn reserved_storage() -> Option<u64> {
     ACTIVE_WORKER.get()?.gate.reserved_bytes()
 }
+pub(super) fn storage_observation() -> Option<StorageObservation> {
+    *ACTIVE_WORKER.get()?.storage_observation.lock().ok()?
+}
 
 pub fn set_quota(value: u64) -> io::Result<()> {
     let worker = ACTIVE_WORKER.get().ok_or_else(invalid)?;
@@ -839,6 +853,14 @@ pub(super) fn serve(nodes: Nodes) -> io::Result<()> {
         slot,
         repaired: AtomicU64::new(0),
         receiver: Mutex::new(receiver),
+        storage_observation: Mutex::new(now().ok().map(|at| StorageObservation {
+            at,
+            scope: "startup",
+            orphan: counts.orphan as u64,
+            missing: counts.missing as u64,
+            corrupt: counts.corrupt as u64,
+            unexpected: counts.unexpected as u64,
+        })),
         volume: Volume::open("/storage")?,
         quota: AtomicU64::new(quota),
         gate: Admission::new(quota),
@@ -885,6 +907,18 @@ pub(super) fn serve(nodes: Nodes) -> io::Result<()> {
                         match result {
                             Ok(true) => {
                                 eprintln!("Storage reconciliation complete: {totals:?}");
+                                if let Ok(at) = now()
+                                    && let Ok(mut last) = worker.storage_observation.lock()
+                                {
+                                    *last = Some(StorageObservation {
+                                        at,
+                                        scope: "sweep",
+                                        orphan: totals.orphans,
+                                        missing: totals.missing,
+                                        corrupt: totals.corrupt,
+                                        unexpected: totals.unexpected,
+                                    });
+                                }
                                 break;
                             }
                             Ok(false) => std::thread::sleep(Duration::from_secs(2)),

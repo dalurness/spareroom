@@ -1,6 +1,6 @@
 # Worker storage reconciliation
 
-Each Linux worker audits its private object volume before binding the peer listener. After startup, a background pass compares active transfer claims and signed receipts with the installed files, including files outside published snapshot indexes. The results appear in the worker log as `Storage reconciliation complete`.
+Each Linux worker audits its private object volume before binding the peer listener. After startup, a background pass compares active transfer claims and signed receipts with the installed files, including files outside published snapshot indexes. The results appear in the worker log as `Storage reconciliation complete`. The local owner’s **Storage → Local storage audit** shows counts from the startup audit or most recent completed sweep, when available. An interrupted sweep leaves the last completed observation in place; check the host log for errors. Counts can overlap, are not live cluster evidence, and never authorize deletion.
 
 The journal pass fixes the last transfer row at the start of a sweep so new uploads cannot indefinitely postpone checking disk contents. It validates each active claim's worker, transfer ID and generation, checks any stored signature, and verifies the installed object's length and digest. The reverse pass visits all 256 chunk shards and all 256 metadata shards. It looks up each canonical kind and digest using a SQLite expression index and also checks the contents of unclaimed objects. Released generations are excluded from the active set.
 

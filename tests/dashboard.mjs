@@ -1,7 +1,7 @@
 // Exercise the shipped UI and storage with disposable local volumes and distinct signing keys.
 import assert from 'node:assert/strict';
 import {execFileSync,spawnSync} from 'node:child_process';
-import {randomBytes} from 'node:crypto';
+import {createHash,randomBytes} from 'node:crypto';
 import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {setTimeout as wait} from 'node:timers/promises';
@@ -9,6 +9,9 @@ import {chromium} from 'playwright-core';
 
 const prefix = 'srdash' + randomBytes(5).toString('hex');
 const hosts = ['alice','bob','carol','dan','eve'];
+const auditSample='Disposable unclaimed storage audit fixture';
+const auditDigest=createHash('sha256').update(auditSample).digest('hex');
+const auditPath='/storage/chunks/'+auditDigest.slice(0,2)+'/'+auditDigest;
 const coverageFiles=Array.from({length:17},(_,i)=>'Unique synthetic coverage file '+i);
 const coverageBytes=Buffer.byteLength('Synthetic browser setup alice')+
   coverageFiles.reduce((sum,file)=>sum+Buffer.byteLength(file),0);
@@ -120,6 +123,12 @@ try {
       await wait(350);
     }
     if (!ready) throw Error('Host setup listener unavailable for ' + hosts[i]);
+    // The setup listener is running, but before activation no receiver owns Bob's disposable volume.
+    if (i===1 && !disaster && !zoneChange) {
+      docker(['exec',address(i),'sh','-ec',
+        'mkdir -p "${1%/*}"; (set -C; printf "%s" "$2" > "$1")',
+        'sh',auditPath,auditSample]);
+    }
     if (i) docker(['network','connect',prefix+'0_default',address(i)]);
   }
   for (let i=0; i<initial; i++) pages.push(await open(i));
@@ -376,12 +385,19 @@ async function operations(alice,roster,pin) {
   await bob.click('[data-tab=storage]');
   await submit(bob, 'save', {quota:'0', interval:'3600',upload:'128',download:'256'});
   await checkStorage(bob, 1, 0);
+  assert.match(await bob.locator('#storage-audit-summary').textContent(),/^(Startup audit|Background sweep) completed /);
+  for (const category of ['orphan','missing','corrupt','unexpected']) {
+    assert.equal(await bob.locator('#storage-audit-'+category).textContent(),
+      category === 'orphan' ? '1' : '0', 'Expected local audit count for '+category);
+  }
   console.log('Dashboard storage charges matched the disposable volume at zero quota.');
   await submit(bob, 'preview');
   assert.match(await drainResult(bob), /published allocations/);
   await submit(bob, 'drain', {confirm:'dan'}, true);
   await submit(bob, 'drain', {confirm:'bob'});
   assert.match(await drainResult(bob), /released/);
+  assert.equal(docker(['exec',address(1),'cat',auditPath]),auditSample,
+    'The audit and drain must not remove unclaimed files');
   await alice.click('[data-tab=membership]');
   await submit(alice,'invite',{name:'eve'});
   await alice.click('[data-revoke]');
