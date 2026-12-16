@@ -502,22 +502,34 @@ async function operations(alice,roster,pin) {
     } catch { return false; }
   },'returning voters');
   console.log('Post-grace expiration waited for quorum without hiding history or reclaiming ciphertext.');
+  // A dashboard opened before the outage need not still have a usable
+  // session after grace and re-election. Observe the durable commit from
+  // a fresh authenticated browser without resubmitting the signed plan.
+  const afterQuorum=await login(4,4);
+  let observation;
   // First observe the saved expiration commit and its reclamation with
   // normal quota. Do not add a competing release during Raft re-election.
   try {
     await until(async () => {
-      const expired=(await status(promoted)).expired;
+      observation=await status(afterQuorum);
+      if (observation.failure) return false;
+      const {expired}=observation;
+      assert.ok(Number.isSafeInteger(expired), 'Status must include an expiration counter');
       assert.ok(expired<=newest-1,'Expiration crossed its signed cutoff');
       return expired===newest-1;
     },'signed tombstone after quorum returns',95000);
   } catch(error) {
-    const state=(await info(promoted)).retention;
+    const report=await info(afterQuorum).catch(()=>null);
+    const state=report?.retention;
     console.error('Retention after voter return:', JSON.stringify({
+      statusHttp:observation?.failure, infoHttp:report?.failure,
       expired:state?.expired, committing:state?.committing, status:state?.status,
     }));
     throw error;
   }
-  assert.ok((await call(promoted,{op:'index',seq:1})).failure);
+  const retained=await call(afterQuorum,{op:'index',seq:newest});
+  assert.ok(retained.dependencies?.length,'Fresh session can read the retained index');
+  assert.ok((await call(afterQuorum,{op:'index',seq:1})).failure,'Expired index is refused');
   const files=()=>[0,1,2].map(inventory);
   await until(async()=>files().every(list=>!hasChunk(list,unique[0])),'exclusive chunk reclamation',55000);
   assert.ok(files().filter(list=>hasChunk(list,shared[0])).length>=2);
