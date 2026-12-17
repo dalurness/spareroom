@@ -1,6 +1,6 @@
 // Disposable five-host acceptance test. No private credentials cross host boundaries.
 import assert from 'node:assert/strict';
-import {execFileSync, spawnSync} from 'node:child_process';
+import {execFile, execFileSync, spawnSync} from 'node:child_process';
 import {createHash,randomBytes} from 'node:crypto';
 import {chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync, unlinkSync} from 'node:fs';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -58,13 +58,26 @@ function docker(args, env = {}, input, fail = false) {
   }
   return p;
 }
-function compose(i, args, input, fail) {
-  return docker(['compose','-p',project(i),'-f','compose.host.yaml','-f','compose.volume.yaml','-f','compose.recovery.yaml',...args], {
+function composeCommand(i, args) {
+  return [['compose','-p',project(i),'-f','compose.host.yaml','-f','compose.volume.yaml','-f','compose.recovery.yaml',...args], {
     SPAREROOM_QUOTA_BYTES:cappedWorkers.has(i)||(i===4&&draining)?'0':'10737418240',
     SPAREROOM_SOURCE:path(i), SPAREROOM_BIND:'127.0.0.1',SPAREROOM_IMAGE:runningImage,
     SPAREROOM_RECOVERY_PORT:String(18600+i), SPAREROOM_RECOVERY_ORIGIN:origin(i,true),
     SPAREROOM_PORT:String(18400+i), SPAREROOM_PEER_PORT:String(18500+i), SPAREROOM_INTERVAL:'0',
-  },input,fail);
+  }];
+}
+function compose(i, args, input, fail) {
+  const [command,env]=composeCommand(i,args);
+  return docker(command,env,input,fail);
+}
+function startDrain(i) {
+  const [command,env]=composeCommand(i,['exec','-T','node','sh','/app/host.sh','drain','apply']);
+  return new Promise((resolve,reject) => {
+    execFile('docker',command,{env:{...process.env,...env},timeout:90000},(error,stdout,stderr) => {
+      if (error && !Number.isInteger(error.code)) reject(error);
+      else resolve({status:error?.code??0,stdout,stderr});
+    });
+  });
 }
 function cli(i, args, input, fail) {
   return compose(i,['run','--no-deps','--rm','-T','node',...args],input,fail);
@@ -522,19 +535,24 @@ try {
 
   let released=0;
   let finished=false;
-  for (let attempt=0;attempt<3;attempt++) {
-    const result=live(4,['drain','apply'],undefined,'either');
+  const accountDrain=result=>{
     const counts=result.stdout.match(/^(\d+) published allocations .*?, (\d+) released/m);
     assert.ok(counts,result.stderr);
     released+=Number(counts[2]);
     if (result.status===0) {
       assert.equal(counts[1],counts[2]);
       finished=true;
-      break;
+    } else {
+      assert.match(result.stderr,/drain incomplete/);
+      console.log('Drain kept unverified or already released copies:',result.stdout.trim());
     }
-    assert.match(result.stderr,/drain incomplete/);
-    console.log('Drain kept unverified copies and will retry:',result.stdout.trim());
+  };
+  // Duplicate operator submissions can overlap after connectivity returns.
+  // Count releases across both callers, then compare against physical paths.
+  await Promise.all([0,1].map(()=>startDrain(4))).then(results=>results.forEach(accountDrain));
+  for (let attempt=0;!finished&&attempt<3;attempt++) {
     await delay(3500);
+    accountDrain(live(4,['drain','apply'],undefined,'either'));
   }
   assert.ok(finished&&released>0,'Drain must finish with verified replacements');
   assert.match(live(4,['drain','preview']).stdout,/^0 published/);
@@ -544,7 +562,7 @@ try {
   assert.ok(remaining.every(line=>beforeDrain.includes(line)),
     'Draining must not replace or rewrite existing ciphertext');
   const removed=beforeDrain.filter(line=>!remaining.includes(line));
-  assert.equal(removed.length,released,'The release count must match objects removed from disk');
+  assert.equal(removed.length,released,'Across overlapping drains, each object removed from disk must be counted only once');
 
   // Inspect disk again, independently of the drain API's success response.
   // The three initial voters are in distinct configured zones in this fixture.
