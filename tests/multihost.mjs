@@ -134,11 +134,22 @@ async function login(i, owner, setup=false, readOnly=false, observe) {
   if (observe) page.on('request', observe);
   page.setDefaultTimeout(35000);
   page.on('pageerror',e=>console.log(e.message));
-  page.on('response',r=>{if(!r.ok()) console.log(r.status(),r.request().postDataJSON()?.op)});
+  const destination = origin(i,readOnly);
+  const pathOf = request => new URL(request.url()).pathname;
+  page.on('response', response => {
+    if (!response.ok()) {
+      const req = response.request();
+      console.log(response.status(),pathOf(req),req.method()==='POST' ? req.postDataJSON()?.op : '');
+    }
+  });
+  page.on('requestfailed', req => console.log('Browser request failed:',pathOf(req),req.failure()?.errorText));
   await page.addInitScript(()=>{delete window.showSaveFilePicker;});
-  await page.goto(origin(i,readOnly));
+  const navigation = await page.goto(destination);
+  assert.ok(navigation?.ok(), 'The gateway warning document did not load');
+  // Do not interact with the static warning before the module displays
+  // the exact gateway origin and wires up the consent control.
+  await page.waitForFunction(expected => document.getElementById('origin')?.textContent === expected, destination);
   assert.equal(await page.locator('input').count(),0);
-  assert.equal(await page.locator('#origin').textContent(),origin(i,readOnly));
   await page.click('#continue');
   await page.waitForSelector('#user');
   if (setup) {
