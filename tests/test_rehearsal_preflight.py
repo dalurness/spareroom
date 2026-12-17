@@ -22,6 +22,9 @@ class RehearsalPreflightTest(unittest.TestCase):
         self.config = {
             "name": self.project,
             "services": {"node": {
+                "user": "10001:10001", "read_only": True,
+                "entrypoint": ["sh", "/app/host.sh"], "cap_drop": ["ALL"],
+                "security_opt": ["no-new-privileges:true"], "tmpfs": ["/tmp"],
                 "environment": {"BACKUP_INTERVAL": "0", "SPAREROOM_SETUP_CODE": "fixture-private"},
                 "networks": {"default": None},
                 "volumes": [
@@ -88,6 +91,39 @@ class RehearsalPreflightTest(unittest.TestCase):
             config["services"]["node"]["ports"][index]["host_ip"] = host
             with self.subTest(index=index, host=host), self.assertRaises(UnsafeConfig):
                 check(config, self.project, self.root)
+
+    def test_rejects_overrides_that_weaken_container_isolation(self):
+        for field, value in (
+            ("privileged", True), ("network_mode", "host"), ("pid", "host"),
+            ("ipc", "host"), ("cap_add", ["SYS_ADMIN"]), ("devices", ["/dev/kvm"]),
+            ("post_start", [{"command": "true"}]), ("command", ["sh"]),
+            ("user", "root"), ("read_only", False), ("cap_drop", []),
+            ("security_opt", ["no-new-privileges:true", "seccomp:unconfined"]),
+            ("entrypoint", ["sh"]), ("tmpfs", ["/tmp", "/storage"]),
+        ):
+            config = copy.deepcopy(self.config)
+            config["services"]["node"][field] = value
+            with self.subTest(field=field), self.assertRaises(UnsafeConfig):
+                check(config, self.project, self.root)
+        node = self.config["services"]["node"]
+        node["security_opt"] = ["no-new-privileges=true"]
+        check(self.config, self.project, self.root)
+
+    def test_checks_stock_build_context_and_private_binds(self):
+        node = self.config["services"]["node"]
+        node["build"] = {"context": str(Path(__file__).resolve().parents[1]), "dockerfile": "Dockerfile"}
+        check(self.config, self.project, self.root)
+        node["build"]["privileged"] = True
+        with self.assertRaises(UnsafeConfig):
+            check(self.config, self.project, self.root)
+        del node["build"]["privileged"]
+        node["build"]["dockerfile"] = "Dockerfile.other"
+        with self.assertRaises(UnsafeConfig):
+            check(self.config, self.project, self.root)
+        del node["build"]
+        node["volumes"][1]["bind"]["propagation"] = "rshared"
+        with self.assertRaises(UnsafeConfig):
+            check(self.config, self.project, self.root)
 
     def test_refuses_external_network(self):
         self.config["networks"]["default"]["external"] = True

@@ -18,6 +18,29 @@ def require(ok, message):
         raise UnsafeConfig(message)
 
 
+def check_isolation(node):
+    # This rehearses the shipped node, not arbitrary Compose overrides.
+    supported = {
+        "build", "cap_drop", "dns_opt", "entrypoint", "environment", "image",
+        "networks", "ports", "read_only", "restart", "security_opt", "tmpfs",
+        "user", "volumes",
+    }
+    require(set(node) <= supported, "Use only the shipped node settings and documented rehearsal overrides.")
+    require(node.get("user") == "10001:10001" and node.get("read_only") is True
+            and node.get("entrypoint") == ["sh", "/app/host.sh"],
+            "Keep the normal entry point, non-root user and read-only container filesystem.")
+    if "build" in node:
+        build = node["build"]
+        require(set(build) <= {"context", "dockerfile"}
+                and Path(build["context"]).resolve(strict=True) == Path(__file__).resolve().parents[1]
+                and build.get("dockerfile", "Dockerfile") == "Dockerfile",
+                "Local builds must use this checkout and its unmodified build settings.")
+    require(node.get("cap_drop") == ["ALL"]
+            and node.get("security_opt") in (["no-new-privileges:true"], ["no-new-privileges=true"])
+            and node.get("tmpfs") == ["/tmp"],
+            "Keep all capabilities dropped, no-new-privileges enabled and only /tmp in tmpfs.")
+
+
 def check(config, project, root):
     require(re.fullmatch(r"sr-rehearsal-[a-z0-9][a-z0-9-]*", project) and config.get("name") == project,
             "Compose project must match the explicit sr-rehearsal-* name.")
@@ -26,8 +49,7 @@ def check(config, project, root):
     services = config["services"]
     require(set(services) == {"node"}, "Expected only the SpareRoom host service.")
     node = services["node"]
-    require(not node.get("network_mode") and not node.get("privileged") and not node.get("container_name"),
-            "The rehearsal node must use the normal unprivileged Compose network.")
+    check_isolation(node)
     networks = config["networks"]
     require(set(networks) == {"default"} and set(node["networks"]) == {"default"},
             "Use only the rehearsal project's default network.")
@@ -51,9 +73,11 @@ def check(config, project, root):
 
     def bind(target, read_only):
         mount = mounts[target]
+        options = mount.get("bind", {})
         require(mount["type"] == "bind" and mount.get("read_only", False) is read_only
-                and mount.get("bind", {}).get("create_host_path", False) is False,
-                "Bind mounts must have the expected access mode and must not auto-create paths.")
+                and options.get("create_host_path", False) is False
+                and options.get("propagation", "rprivate") in ("private", "rprivate"),
+                "Bind mounts need the expected access mode, private propagation and existing paths.")
         path = Path(mount["source"])
         require(path.is_absolute() and path.is_dir() and path.resolve(strict=True) == path
                 and root in path.parents, "Bind paths must be existing canonical directories inside the rehearsal root.")
