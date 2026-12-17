@@ -21,6 +21,21 @@ use tempfile::NamedTempFile;
 
 const QUARANTINE_DIR: &str = "quarantine";
 const EVIDENCE_PREFIX: &str = ".tmp";
+const STAGING_PREFIX: &str = ".tmp";
+const STAGING_RANDOM_LEN: usize = 6;
+
+fn staging_name(name: &str) -> bool {
+    name.strip_prefix(STAGING_PREFIX).is_some_and(|suffix| {
+        suffix.len() == STAGING_RANDOM_LEN && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+fn staging_file(shard: &Path) -> io::Result<NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(STAGING_PREFIX)
+        .rand_bytes(STAGING_RANDOM_LEN)
+        .tempfile_in(shard)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
@@ -95,7 +110,7 @@ impl Store {
         fs::create_dir_all(shard)?;
         sync_dir(&self.root)?;
         sync_dir(&group)?;
-        let mut staged = NamedTempFile::new_in(shard)?;
+        let mut staged = staging_file(shard)?;
         verify_stream(source, expected_size, id, staged.as_file_mut())?;
         staged.as_file().sync_all()?;
 
@@ -148,7 +163,7 @@ impl Store {
             return Err(io::Error::other("corrupt object is not a regular file"));
         }
         let shard = path.parent().expect("object has a shard");
-        let mut replacement = NamedTempFile::new_in(shard)?;
+        let mut replacement = staging_file(shard)?;
         verify_stream(source, size, id, replacement.as_file_mut())?;
         replacement.as_file().sync_all()?;
 

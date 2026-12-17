@@ -614,7 +614,7 @@ mod tests {
             .parent()
             .unwrap()
             .to_owned();
-        let staged = tempfile::NamedTempFile::new_in(&shard)?
+        let staged = crate::staging_file(&shard)?
             .into_temp_path()
             .keep()
             .unwrap();
@@ -630,6 +630,7 @@ mod tests {
         while !restarted.reconcile_step(&volume, &mut sweep, &mut totals, 1)? {}
         assert_eq!(totals.pending, 1);
         assert_eq!(totals.removed_staging, 1);
+        assert_eq!(totals.unexpected, 1);
         assert_eq!(totals.orphans, 1);
         assert_eq!(totals.corrupt, 1);
         assert!(!staged.exists());

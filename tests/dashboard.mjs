@@ -12,6 +12,7 @@ const hosts = ['alice','bob','carol','dan','eve','contender'];
 const auditSample='Disposable unclaimed storage audit fixture';
 const auditDigest=createHash('sha256').update(auditSample).digest('hex');
 const auditPath='/storage/chunks/'+auditDigest.slice(0,2)+'/'+auditDigest;
+const auditLookalike=auditPath.slice(0,-64)+'.tmp-operator';
 const coverageFiles=Array.from({length:17},(_,i)=>'Unique synthetic coverage file '+i);
 const coverageBytes=Buffer.byteLength('Synthetic browser setup alice')+
   coverageFiles.reduce((sum,file)=>sum+Buffer.byteLength(file),0);
@@ -127,8 +128,8 @@ try {
     // The setup listener is running, but before activation no receiver owns Bob's disposable volume.
     if (i===1 && !disaster && !zoneChange) {
       docker(['exec',address(i),'sh','-ec',
-        'mkdir -p "${1%/*}"; (set -C; printf "%s" "$2" > "$1")',
-        'sh',auditPath,auditSample]);
+        'mkdir -p "${1%/*}"; (set -C; printf "%s" "$2" > "$1"; printf "%s" "$2" > "$3")',
+        'sh',auditPath,auditSample,auditLookalike]);
     }
     if (i) docker(['network','connect',prefix+'0_default',address(i)]);
   }
@@ -319,7 +320,7 @@ async function checkStorage(page, host, quota) {
     const match = line.match(/^(\d+) (\d+) (\/storage(?:\/.*)?)$/);
     assert.ok(match, 'expected a disposable volume stat line');
     const charge = Math.max(Number(match[1]), Number(match[2]) * 512);
-    if (match[3].split('/').at(-1).startsWith('.tmp')) staging += charge;
+    if (/^\/storage\/(?:chunks|metadata)\/[0-9a-f]{2}\/\.tmp[A-Za-z0-9]{6}$/.test(match[3])) staging += charge;
     else occupied += charge;
   }
   const size = docker(['exec',address(host),'stat','-f','-c','%S %b','/storage']);
@@ -425,7 +426,7 @@ async function operations(alice,roster,pin) {
   assert.match(await bob.locator('#storage-audit-summary').textContent(),/^(Startup audit|Background sweep) completed /);
   for (const category of ['orphan','missing','corrupt','unexpected']) {
     assert.equal(await bob.locator('#storage-audit-'+category).textContent(),
-      category === 'orphan' ? '1' : '0', 'Expected local audit count for '+category);
+      ['orphan','unexpected'].includes(category) ? '1' : '0', 'Expected local audit count for '+category);
   }
   console.log('Dashboard storage charges matched the disposable volume at zero quota.');
   await submit(bob, 'preview');
@@ -435,6 +436,8 @@ async function operations(alice,roster,pin) {
   assert.match(await drainResult(bob), /released/);
   assert.equal(docker(['exec',address(1),'cat',auditPath]),auditSample,
     'The audit and drain must not remove unclaimed files');
+  assert.equal(docker(['exec',address(1),'cat',auditLookalike]),auditSample,
+    'Temporary-looking operator files remain stored and are never removed by the audit');
   await alice.click('[data-tab=membership]');
   await submit(alice,'invite',{name:'eve'});
   await alice.click('[data-revoke]');

@@ -81,7 +81,7 @@ impl Report {
     }
 }
 
-fn lower_hex(name: &str) -> bool {
+pub(crate) fn lower_hex(name: &str) -> bool {
     name.bytes()
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
@@ -211,7 +211,7 @@ pub fn inspect(
                 continue;
             }
             let len = entry.metadata()?.len();
-            let staging = shard.is_some() && name.starts_with(".tmp");
+            let staging = shard.is_some() && crate::staging_name(name);
             let total = if staging {
                 &mut report.temporary
             } else {
@@ -276,6 +276,8 @@ mod tests {
             fs::create_dir_all(&shard)?;
             let staged = shard.join(".tmpupload");
             fs::write(&staged, b"123")?;
+            let unexpected = shard.join(".tmp-operator");
+            fs::write(&unexpected, b"retained")?;
             let final_path = shard.join("ab".repeat(32));
             fs::write(&final_path, b"4567")?;
             let report = inspect(root, [], |kind, id, bytes| {
@@ -284,13 +286,14 @@ mod tests {
                 assert_eq!(bytes, 4);
                 Ok(())
             })?;
-            assert_eq!(report.occupied, 4);
+            assert_eq!(report.occupied, 12);
             assert_eq!(report.temporary, 3);
             assert_eq!(
                 report.counts(),
                 Counts {
                     orphan: 1,
                     staging: 1,
+                    unexpected: 1,
                     ..Counts::default()
                 }
             );
@@ -302,6 +305,11 @@ mod tests {
                 report.files[final_path.strip_prefix(root).unwrap()],
                 Status::Orphan
             );
+            assert_eq!(
+                report.files[Path::new("chunks/ab/.tmp-operator")],
+                Status::Unexpected
+            );
+            assert_eq!(fs::read(unexpected)?, b"retained");
             assert_eq!(fs::read(staged)?, b"123");
             assert_eq!(fs::read(final_path)?, b"4567");
             Ok(())

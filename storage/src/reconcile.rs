@@ -51,13 +51,6 @@ fn inspect_bytes(file: File, id: ObjectId, bytes: u64) -> io::Result<()> {
     crate::verify_stream(file, bytes, id, io::sink())
 }
 
-fn staging(name: &str) -> bool {
-    // tempfile v3's default private shard filename. Evidence is in another tree.
-    name.strip_prefix(".tmp").is_some_and(|suffix| {
-        suffix.len() == 6 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
-    })
-}
-
 impl Receiver {
     /// Inspect at most `budget` journal rows, directory entries or shard positions.
     /// Pass the same cursor and totals until true, then start the next sweep with defaults.
@@ -135,7 +128,7 @@ impl Receiver {
                         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                         Err(e) => return Err(e.into()),
                     };
-                    if staging(name) {
+                    if crate::staging_name(name) {
                         unlinkat(&*shard, &filename, AtFlags::empty()).map_err(io::Error::from)?;
                         shard.sync_all()?;
                         totals.removed_staging += 1;

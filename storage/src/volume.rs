@@ -2,13 +2,13 @@
 //! validation and startup reconciliation. The worker must be the sole writer.
 //! A full traversal is intentional until a durable accounting index exists.
 
-use crate::admission::Usage;
+use crate::{Kind, admission::Usage};
 use rustix::fs::{StatVfsMountFlags, fstatvfs};
 use std::{
     fs::{self, File},
     io,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -41,6 +41,28 @@ fn mount_id(file: &File) -> io::Result<u64> {
         .find_map(|s| s.strip_prefix("mnt_id:"))
         .and_then(|s| s.trim().parse().ok())
         .ok_or_else(invalid)
+}
+
+fn is_staging(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut parts = relative.components();
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (
+            Some(Component::Normal(kind)),
+            Some(Component::Normal(shard)),
+            Some(Component::Normal(name)),
+            None,
+        ) => {
+            (kind == Kind::Chunk.dir() || kind == Kind::Metadata.dir())
+                && shard
+                    .to_str()
+                    .is_some_and(|s| s.len() == 2 && crate::inventory::lower_hex(s))
+                && name.to_str().is_some_and(crate::staging_name)
+        }
+        _ => false,
+    }
 }
 
 pub struct Volume {
@@ -141,10 +163,7 @@ impl Volume {
                     pending.push(entry?.path());
                 }
             }
-            let staging = metadata.is_file()
-                && path
-                    .file_name()
-                    .is_some_and(|n| n.as_encoded_bytes().starts_with(b".tmp"));
+            let staging = metadata.is_file() && is_staging(&self.root, &path);
             let counter = if staging {
                 &mut temporary
             } else {
@@ -207,6 +226,15 @@ mod tests {
         let finished = volume.sample()?;
         assert_eq!(finished.temporary, 0);
         assert!(finished.occupied >= allocation);
+        let lookalike = shard.join(".tmp-operator");
+        fs::write(&lookalike, b"retained")?;
+        let usage = volume.sample()?;
+        let metadata = fs::metadata(lookalike)?;
+        assert_eq!(usage.temporary, 0);
+        assert!(usage.occupied >= finished.occupied + charge(metadata.len(), metadata.blocks())?);
+        // Even a valid staging basename outside a data shard is not a writer temporary.
+        fs::write(root.path().join(".tmpABC123"), b"not-staged")?;
+        assert_eq!(volume.sample()?.temporary, 0);
         Ok(())
     }
 
