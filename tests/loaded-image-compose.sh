@@ -46,7 +46,10 @@ if wrong_image=$(preflight "sha256:$(printf '%064d' 0)" 2>&1); then
     echo 'Preflight accepted an incorrect archive image ID' >&2
     exit 1
 fi
-[[ $wrong_image == 'The local image does not match the verified Linux x86-64 archive.' ]]
+if [[ $wrong_image != 'The local image does not match the verified Linux x86-64 archive.' ]]; then
+    echo 'Preflight failed before reaching the wrong-image check. Run configuration preflight separately.' >&2
+    exit 1
+fi
 preflight
 [[ $(compose config --images) == "$tag" ]]
 trap cleanup EXIT
@@ -60,5 +63,8 @@ if check=$(preflight 2>&1); then
     echo 'Preflight accepted a project with an existing container' >&2
     exit 1
 fi
-[[ $check == 'Existing Docker resources use the rehearsal project. Choose a new project name.' ]]
+if [[ $check != 'Existing Docker resources use the rehearsal project. Choose a new project name.' ]]; then
+    echo 'Preflight stopped for a reason other than detecting the started project.' >&2
+    exit 1
+fi
 echo "Compose started the pinned image $tag and reached the setup listener"

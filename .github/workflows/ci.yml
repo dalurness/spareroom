@@ -49,6 +49,17 @@ jobs:
           printf '{}\n' > "$config/config.json"
           printf 'DOCKER_CONFIG=%s\n' "$config" >> "$GITHUB_ENV"
           DOCKER_CONFIG="$config" docker compose version
+      - name: Check rendered rehearsal settings before building images
+        run: |
+          set -o pipefail
+          rehearsal=$(mktemp -d "$RUNNER_TEMP/sr-render.XXXXXX")
+          mkdir "$rehearsal/backup" "$rehearsal/storage"
+          export SPAREROOM_SOURCE="$rehearsal/backup" SPAREROOM_STORAGE="$rehearsal/storage"
+          export SPAREROOM_INTERVAL=0 SPAREROOM_RECOVERY_ORIGIN=https://recovery.example.invalid
+          docker compose -p sr-rehearsal-render -f compose.host.yaml config --format json |
+            python3 tests/rehearsal_preflight.py sr-rehearsal-render "$rehearsal"
+          docker compose -p sr-rehearsal-render -f compose.host.yaml -f compose.volume.yaml -f compose.recovery.yaml config --format json |
+            python3 tests/rehearsal_preflight.py sr-rehearsal-render "$rehearsal"
       - run: SPAREROOM_PRESSURE=1 SPAREROOM_PROFILE_OUT="$RUNNER_TEMP/container-footprint.jsonl" bash tests/container.sh
       - uses: actions/upload-artifact@v4
         if: always()

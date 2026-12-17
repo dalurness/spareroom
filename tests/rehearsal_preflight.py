@@ -21,11 +21,13 @@ def require(ok, message):
 def check_isolation(node):
     # This rehearses the shipped node, not arbitrary Compose overrides.
     supported = {
-        "build", "cap_drop", "dns_opt", "entrypoint", "environment", "image",
+        "build", "cap_drop", "command", "dns_opt", "entrypoint", "environment", "image",
         "networks", "ports", "read_only", "restart", "security_opt", "tmpfs",
         "user", "volumes",
     }
     require(set(node) <= supported, "Use only the shipped node settings and documented rehearsal overrides.")
+    # Compose v2.38.2 materializes the inherited image command as null.
+    require(node.get("command") is None, "Do not override the shipped container command.")
     require(node.get("user") == "10001:10001" and node.get("read_only") is True
             and node.get("entrypoint") == ["sh", "/app/host.sh"],
             "Keep the normal entry point, non-root user and read-only container filesystem.")

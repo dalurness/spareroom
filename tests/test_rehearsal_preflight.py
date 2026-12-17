@@ -22,7 +22,7 @@ class RehearsalPreflightTest(unittest.TestCase):
         self.config = {
             "name": self.project,
             "services": {"node": {
-                "user": "10001:10001", "read_only": True,
+                "user": "10001:10001", "read_only": True, "command": None,
                 "entrypoint": ["sh", "/app/host.sh"], "cap_drop": ["ALL"],
                 "security_opt": ["no-new-privileges:true"], "tmpfs": ["/tmp"],
                 "environment": {"BACKUP_INTERVAL": "0", "SPAREROOM_SETUP_CODE": "fixture-private"},
@@ -96,7 +96,7 @@ class RehearsalPreflightTest(unittest.TestCase):
         for field, value in (
             ("privileged", True), ("network_mode", "host"), ("pid", "host"),
             ("ipc", "host"), ("cap_add", ["SYS_ADMIN"]), ("devices", ["/dev/kvm"]),
-            ("post_start", [{"command": "true"}]), ("command", ["sh"]),
+            ("post_start", [{"command": "true"}]), ("command", ["sh"]), ("command", []),
             ("user", "root"), ("read_only", False), ("cap_drop", []),
             ("security_opt", ["no-new-privileges:true", "seccomp:unconfined"]),
             ("entrypoint", ["sh"]), ("tmpfs", ["/tmp", "/storage"]),
