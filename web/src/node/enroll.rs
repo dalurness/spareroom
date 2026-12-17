@@ -625,21 +625,27 @@ fn authorize_invite(stream: usize, challenge: [u8; 32], data: &impl Serialize) -
     .certify(&nodes[local])?;
     Ok(())
 }
-// Reading the clock before certifying issuance can be too early when voters
-// are temporarily unreachable. Recheck immediately before proposing consumption.
-fn confirm_then_consume(
+// Either majority wait can cross the deadline. Do not start the next
+// decision after expiry, even if the previous decision already committed.
+fn approve_live_invite(
     ticket: &Invite,
     name: &str,
     confirm_issue: impl FnOnce() -> io::Result<()>,
-    current_time: impl FnOnce() -> io::Result<u64>,
+    current_time: impl Fn() -> io::Result<u64>,
     consume: impl FnOnce() -> io::Result<()>,
+    propose_admission: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     confirm_issue()?;
     require(
         ticket.matches_recipient_at(name, current_time()?),
         "invitation expired while waiting for voters",
     )?;
-    consume()
+    consume()?;
+    require(
+        ticket.matches_recipient_at(name, current_time()?),
+        "invitation expired before proposing membership",
+    )?;
+    propose_admission()
 }
 fn ticket_path(key: &[u8; 32]) -> String {
     format!("/state/invites/{}", hex(key))
@@ -929,15 +935,17 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
                     if active {
                         let issued: Signed<Invite> = load(&path)?;
                         require(issued.signature == ticket.signature, "invitation mismatch")?;
-                        confirm_then_consume(
+                        approve_live_invite(
                             t,
                             &m.name,
                             || authorize_invite(97, t.challenge, &issued),
                             now,
                             || authorize_invite(98, t.challenge, &member),
+                            || {
+                                let mut package: Package = load(ACTIVE)?;
+                                package.extend(Edit::Add(m.clone()))
+                            },
                         )?;
-                        let mut package: Package = load(ACTIVE)?;
-                        package.extend(Edit::Add(m.clone()))?;
                     } else {
                         save(&(path + ".approved"), m)?;
                     }
@@ -1008,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    fn invite_consumption_does_not_start_after_issuance_wait_crosses_deadline() {
+    fn invite_next_decision_does_not_start_after_a_wait_crosses_deadline() {
         let invite = Invite {
             root: Root {
                 cluster: [0; 16],
@@ -1020,10 +1028,11 @@ mod tests {
             author: None,
         };
         let time = std::cell::Cell::new(98);
-        let consumed = std::cell::Cell::new(false);
-        for after_confirmation in [100, 99] {
+        for (after_confirmation, after_consumption) in [(100, 100), (99, 100), (98, 99)] {
             time.set(98);
-            let result = confirm_then_consume(
+            let consumed = std::cell::Cell::new(false);
+            let admitted = std::cell::Cell::new(false);
+            let result = approve_live_invite(
                 &invite,
                 "bob",
                 || {
@@ -1033,11 +1042,17 @@ mod tests {
                 || Ok(time.get()),
                 || {
                     consumed.set(true);
+                    time.set(after_consumption);
+                    Ok(())
+                },
+                || {
+                    admitted.set(true);
                     Ok(())
                 },
             );
-            assert_eq!(result.is_ok(), after_confirmation < invite.expires);
             assert_eq!(consumed.get(), after_confirmation < invite.expires);
+            assert_eq!(admitted.get(), after_consumption < invite.expires);
+            assert_eq!(result.is_ok(), admitted.get());
         }
     }
 
