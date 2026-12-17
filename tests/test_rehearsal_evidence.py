@@ -93,6 +93,18 @@ class RehearsalEvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "separate evidence files"):
             rehearsal_evidence.verify_return(self.baseline, self.c, self.d, c_after, d_after)
 
+    def test_return_refuses_lost_or_moved_nonbaseline_paths(self):
+        c_after = self.c.with_name("c-after")
+        d_after = self.d.with_name("d-after")
+        c_before = self.c.read_text()
+        self.c.write_text(c_before + checksum(self.extra))
+        d_after.write_text(self.d.read_text() + checksum(self.extra))
+        for report in (c_before, c_before + checksum(self.extra, "metadata")):
+            with self.subTest(report=report):
+                c_after.write_text(report)
+                with self.assertRaisesRegex(ValueError, "After return: C: 1 verified path"):
+                    rehearsal_evidence.verify_return(self.baseline, self.c, self.d, c_after, d_after)
+
     def test_cleanup_reports_require_shared_exclusive_and_no_unexpected_loss(self):
         old = {self.one, self.two}
         kept = {self.two, self.extra}

@@ -26,9 +26,8 @@ def expected_ids(lines):
     return result
 
 
-def verified_ids(lines, host):
-    result = set()
-    paths = set()
+def verified_objects(lines, host):
+    paths = {}
     for number, line in enumerate(lines, 1):
         match = CHECKSUM.fullmatch(line.rstrip("\r\n"))
         if not match:
@@ -38,23 +37,26 @@ def verified_ids(lines, host):
             raise ValueError(f"{host} line {number}: digest or shard disagrees with live filename")
         if path in paths:
             raise ValueError(f"{host} line {number}: duplicate path")
-        paths.add(path)
-        result.add(digest)
+        paths[path] = digest
     if not paths:
         raise ValueError(f"{host}: no verified serving files")
-    return result
+    return paths
 
 
-def verify(baseline, c_report, d_report):
-    if c_report.samefile(d_report):
-        raise ValueError("C and D must have separate evidence files")
-    with baseline.open(encoding="ascii") as lines:
-        expected = expected_ids(lines)
+def verified_ids(lines, host):
+    return set(verified_objects(lines, host).values())
+
+
+def read_report(report, host):
+    with report.open(encoding="ascii") as lines:
+        return verified_objects(lines, host)
+
+
+def verify_pair(expected, c_objects, d_objects):
     errors = []
     extras = []
-    for host, report in (("C", c_report), ("D", d_report)):
-        with report.open(encoding="ascii") as lines:
-            observed = verified_ids(lines, host)
+    for host, objects in (("C", c_objects), ("D", d_objects)):
+        observed = set(objects.values())
         missing = expected - observed
         if missing:
             example = min(missing)
@@ -65,6 +67,13 @@ def verify(baseline, c_report, d_report):
     return len(expected), extras
 
 
+def verify(baseline, c_report, d_report):
+    if c_report.samefile(d_report):
+        raise ValueError("C and D must have separate evidence files")
+    with baseline.open(encoding="ascii") as lines:
+        expected = expected_ids(lines)
+    return verify_pair(expected, read_report(c_report, "C"), read_report(d_report, "D"))
+
 def require_separate(paths):
     for i, path in enumerate(paths):
         if any(path.samefile(previous) for previous in paths[:i]):
@@ -73,11 +82,23 @@ def require_separate(paths):
 
 def verify_return(baseline, c_before, d_before, c_after, d_after):
     require_separate((baseline, c_before, d_before, c_after, d_after))
+    with baseline.open(encoding="ascii") as lines:
+        expected = expected_ids(lines)
     phases = []
+    previous = None
     for phase, c_report, d_report in (("Before return", c_before, d_before),
                                       ("After return", c_after, d_after)):
         try:
-            phases.append(verify(baseline, c_report, d_report))
+            current = read_report(c_report, "C"), read_report(d_report, "D")
+            phases.append(verify_pair(expected, *current))
+            if previous is not None:
+                for host, old, new in zip(("C", "D"), previous, current):
+                    lost = old.keys() - new.keys()
+                    if lost:
+                        raise ValueError(
+                            f"{host}: {len(lost)} verified path(s) disappeared, including {min(lost)}"
+                        )
+            previous = current
         except ValueError as error:
             raise ValueError(f"{phase}: {error}") from error
     return phases
@@ -130,7 +151,7 @@ def main(argv=None):
                         metavar=("RETAINED_IDS", "B_AFTER", "C_AFTER"),
                         help="compare old baseline and B/C before reports against retained IDs and B/C after")
     mode.add_argument("--after-return", nargs=2, type=Path, metavar=("C_AFTER", "D_AFTER"),
-                      help="require both independent worker inventories before and after the peer returns")
+                      help="require both independent worker inventories before and after the peer returns, without losing any verified path")
     args = parser.parse_args(argv)
     try:
         if args.cleanup:
