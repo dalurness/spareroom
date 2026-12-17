@@ -273,14 +273,41 @@ async function deviceLifecycle() {
   const token = () => docker(['exec',address(4),'preflight','--mount-token']).trim();
   const before = token();
   assert.match(before,/^[0-9a-f]{64}$/);
+  const replacement = await login(4,0);
+  const versions = replacement.locator('#versions option');
+  await versions.first().waitFor({state:'attached'});
+  const published = await versions.count();
+  async function restoreNested(gateway, expected) {
+    await gateway.locator('.file').filter({hasText:'photos'}).getByRole('button').click();
+    const download = gateway.waitForEvent('download');
+    await gateway.locator('.file').filter({hasText:'image.txt'}).getByRole('button').click();
+    assert.equal(readFileSync(await (await download).path(),'utf8'),expected);
+  }
   renameSync(extra+'/image.txt',extra+'.saved');
   try {
     assert.throws(token, error => /empty/.test(error.stderr));
+    await replacement.click('#backup');
+    await replacement.locator('#job').filter({hasText:"Backup paused: source check failed"}).waitFor();
+    assert.equal(await versions.count(),published,'An empty nested source must not publish');
+    assert.equal(await replacement.locator('#pending-capture').isVisible(),false,
+      'An empty registered source must fail before a new attempt can be saved');
+    const old = await login(2,0,false,true);
+    try {
+      await old.selectOption('#devices','eve');
+      await restoreNested(old,'independent source');
+    } finally {
+      await old.close();
+    }
   } finally {
     renameSync(extra+'.saved',extra+'/image.txt');
   }
   assert.equal(token(),before);
-  const replacement = await login(4,0);
+  const returned = 'independent source after return';
+  writeFileSync(extra+'/image.txt',returned);
+  await replacement.click('#backup');
+  await replacement.waitForFunction(n=>document.querySelectorAll('#versions option').length===n+1,published);
+  await replacement.locator('#job').filter({hasText:'Complete'}).waitFor();
+  console.log('An empty registered source blocked publication without blocking browser recovery; restoring it resumed capture.');
   await replacement.click('#security summary');
   await replacement.fill('#oldPass', passwords[0]);
   passwords[0] = secret();
@@ -299,12 +326,7 @@ async function deviceLifecycle() {
     const download = gateway.waitForEvent('download');
     await file.click();
     assert.equal(readFileSync(await (await download).path(),'utf8'),'Synthetic browser setup '+name);
-    if (name==='eve') {
-      await gateway.locator('.file').filter({hasText:'photos'}).getByRole('button').click();
-      const nested = gateway.waitForEvent('download');
-      await gateway.locator('.file').filter({hasText:'image.txt'}).getByRole('button').click();
-      assert.equal(readFileSync(await (await nested).path(),'utf8'),'independent source');
-    }
+    if (name==='eve') await restoreNested(gateway,returned);
   }
   compose(0,'start','node');
   await wait(4000);
