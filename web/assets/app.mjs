@@ -209,6 +209,10 @@ async function refresh() {
     $('workers').append(row);
   });
   $('job').textContent = identity.role === 'source' ? status.job : 'Read-only recovery';
+  const pending = $('pending-capture');
+  pending.hidden = identity.role !== 'source' || status.pendingCapture !== true;
+  pending.textContent = pending.hidden ? '' :
+    'A saved backup attempt is awaiting completion. It is not proof of a new recoverable version.';
   $('backup').disabled = status.job === 'Backing up';
   if ($('backup').disabled) {
     const retry = () => busy ? (poll = setTimeout(retry, 1000)) : run(refresh);

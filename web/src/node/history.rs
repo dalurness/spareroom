@@ -453,6 +453,9 @@ impl Node {
             .cloned()
             .ok_or_else(invalid)
     }
+    pub(super) fn has_pending_capture(&self) -> Option<bool> {
+        self.dir.join("pending").try_exists().ok()
+    }
     pub fn visible_count(&self) -> usize {
         let count = self.count();
         // Until the source has two acknowledgments, keep its pending tip

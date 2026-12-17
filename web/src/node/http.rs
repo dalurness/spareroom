@@ -632,10 +632,12 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
                     })
                 })
                 .collect();
-            Ok(Json(
-                json!({"expired":expired,"pages":pages,"job":job,"workers":workers,"peers":peers}),
-            )
-            .into_response())
+            let mut result =
+                json!({"expired":expired,"pages":pages,"job":job,"workers":workers,"peers":peers});
+            if source && !public && net.local.is_some() {
+                result["pendingCapture"] = json!(node.has_pending_capture());
+            }
+            Ok(Json(result).into_response())
         }
         "index" | "object" => {
             let seq = input["seq"].as_u64().ok_or_else(invalid)?;

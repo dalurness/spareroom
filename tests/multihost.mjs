@@ -387,6 +387,7 @@ try {
   for(const op of ['backup','setup']) assert.equal((await request(portal,0,{op},true)).status(),403);
   const status=await (await request(portal,0,{op:'status'},true)).json();
   assert.deepEqual(status.peers,[]);
+  assert.equal(Object.hasOwn(status,'pendingCapture'),false,'Private work is not exposed on recovery');
   assert.deepEqual(status.workers,[]);
   const previousCount=status.pages.length;
   const old=credentials[0];
@@ -435,12 +436,17 @@ try {
   await carol.click('#backup');
   await carol.locator('#job').filter({hasText:'voting majority'}).waitFor({timeout:55000});
   assert.equal(await carol.locator('#versions option').count(),1);
+  await carol.locator('#pending-capture').filter({hasText:'awaiting completion'}).waitFor();
+  const reloadedCarol=await login(2,2);
+  await reloadedCarol.locator('#pending-capture').filter({hasText:'awaiting completion'}).waitFor();
+  await reloadedCarol.close();
   console.log('Minority publication blocked despite two eligible storage zones.');
   compose(0,['start','node']);
   compose(1,['start','node']);
   await delay(5000);
   await carol.click('#backup');
   await carol.waitForFunction(()=>document.querySelectorAll('#versions option').length===2);
+  await carol.locator('#pending-capture').waitFor({state:'hidden'});
   await download(carol,2);
   const returning=await login(0,0);
   await returning.waitForFunction(n=>document.querySelectorAll('#versions option').length>n, previousCount);
