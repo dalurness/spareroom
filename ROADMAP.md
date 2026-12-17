@@ -56,9 +56,9 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Define and test a versioned Ed25519 worker receipt with independent verification fixtures.
 - [x] Persist local pending transfers and signed receipts, and verify idempotent replay across restart.
 - [x] Enroll by signed invitation and fingerprint approval, including revocation, wrong fingerprints, tampering and rollback checks in the five-host drill.
-- [ ] Exercise competing and forwarded claims and expiry in the live browser.
+- [x] Exercise competing and forwarded claims and reject expired claims and late approval in the [browser drill](https://github.com/dalurness/spareroom/actions/runs/50037257831). This does not test the instant a proposal commits across its deadline.
 - [x] Authenticate peers with pinned mutual TLS, reserve quota on admission and verify interrupted transfers on retry.
-- [ ] Resolve abandoned staging files with positive proof of safe release.
+- [x] Reclaim abandoned reserved staging names under the exclusive worker lock. The [restart drill](https://github.com/dalurness/spareroom/actions/runs/49979675573) keeps unexplained ciphertext, lookalikes and quarantine evidence. This is not reclamation of unknown installed ciphertext.
 - [x] Encrypt chunks and manifests, publish signed heads, and block minority publication in the five-host drill.
 - [ ] Keep pending, recoverable and protected status visible between verification scans.
 - [x] Verify a split dataset with three remote workers and two remote copies per chunk in the [container drill](tests/container.sh).
