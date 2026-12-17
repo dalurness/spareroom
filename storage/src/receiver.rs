@@ -133,7 +133,10 @@ impl Receiver {
         // Receipt v1 stores kind and digest contiguously at offset 65.
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS transfers_object
-             ON transfers(substr(claim,66,33))",
+             ON transfers(substr(claim,66,33));
+             CREATE TABLE IF NOT EXISTS pending_unlink_v1 (
+               transfer BLOB PRIMARY KEY REFERENCES released(transfer)
+             ) STRICT;",
         )?;
         tx.commit()?;
         // Persist the new SQLite database directory entry on first creation.
@@ -362,6 +365,19 @@ impl Receiver {
     /// move, or prove the absence of retained and in-flight references for
     /// an owner-authorized expiration. Writers share this exclusive receiver.
     pub fn release(&self, claim: Receipt) -> Result<(), ReceiveError> {
+        self.fence_unlink(claim)?;
+        let (kind, id) = object(claim);
+        let path = self.store.object_path(kind, id);
+        fs::remove_file(&path)?;
+        crate::sync_dir(path.parent().ok_or(ReceiveError::Layout)?)?;
+        self.db.execute(
+            "DELETE FROM pending_unlink_v1 WHERE transfer=?1",
+            [&claim.transfer],
+        )?;
+        Ok(())
+    }
+
+    fn fence_unlink(&self, claim: Receipt) -> Result<(), ReceiveError> {
         self.check_scope(claim)?;
         if !matches!(self.lookup(claim)?, Transfer::Complete(_)) {
             return Err(ReceiveError::Conflict);
@@ -370,7 +386,8 @@ impl Receiver {
         self.store.verify(kind, id, claim.bytes)?;
         // v1 receipt offsets 66..98. A second claim for these bytes, even a
         // pending one, is a reason to retain the physical file.
-        let stored = self.db.execute(
+        let tx = self.db.unchecked_transaction()?;
+        let stored = tx.execute(
             "INSERT INTO released(transfer) SELECT ?1
           WHERE NOT EXISTS(SELECT 1 FROM transfers WHERE transfer<>?1 AND transfer NOT IN (SELECT transfer FROM released) AND substr(claim,67,32)=?2)",
             params![&claim.transfer, &claim.digest],
@@ -378,10 +395,12 @@ impl Receiver {
         if stored != 1 {
             return Err(ReceiveError::Conflict);
         }
-        // Fence replay durably before unlink. A crash can leave excess bytes.
-        let path = self.store.object_path(kind, id);
-        fs::remove_file(&path)?;
-        crate::sync_dir(path.parent().ok_or(ReceiveError::Layout)?)?;
+        // Relocation also writes a fence but never this unlink intent.
+        tx.execute(
+            "INSERT INTO pending_unlink_v1 VALUES (?1)",
+            [&claim.transfer],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -641,6 +660,49 @@ mod tests {
         assert_eq!(restarted.resume(rig.claim)?, signed);
         Ok(())
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_generation_blocks_interrupted_unlink() -> Result<(), ReceiveError> {
+        use crate::reconcile::{Sweep, Totals};
+        let rig = Rig::new()?;
+        let mut receiver = rig.reopen()?;
+        let volume = crate::volume::Volume::open(&rig.objects)?;
+        receiver.receive(rig.claim, DATA)?;
+        receiver.fence_unlink(rig.claim)?;
+        let next = Receipt {
+            transfer: [4; 16],
+            allocation_generation: 9,
+            ..rig.claim
+        };
+        let signed = receiver.receive(next, DATA)?;
+        let mut sweep = Sweep::default();
+        let mut totals = Totals::default();
+        while !receiver.reconcile_step(&volume, &mut sweep, &mut totals, 8)? {}
+        assert_eq!(totals.removed_released, 0);
+        assert_eq!(receiver.resume(next)?, signed);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sweep_finishes_only_interrupted_unlinks() -> Result<(), ReceiveError> {
+        use crate::reconcile::{Sweep, Totals};
+        let rig = Rig::new()?;
+        let receiver = rig.reopen()?;
+        let volume = crate::volume::Volume::open(&rig.objects)?;
+        receiver.receive(rig.claim, DATA)?;
+        receiver.fence_unlink(rig.claim)?;
+        drop(receiver);
+        let mut receiver = rig.reopen()?;
+        let mut sweep = Sweep::default();
+        let mut totals = Totals::default();
+        while !receiver.reconcile_step(&volume, &mut sweep, &mut totals, 8)? {}
+        assert_eq!(totals.removed_released, 1);
+        let (kind, id) = object(rig.claim);
+        assert!(!receiver.store.object_path(kind, id).exists());
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn restarted_sweep_keeps_a_fenced_object_and_validates_active_claims()

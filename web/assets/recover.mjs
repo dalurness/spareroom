@@ -61,31 +61,70 @@ export function recovery({cluster, owner, source, replicaCount = 3}, fetchReplic
   async function metadata(ref, type) {
     const bytes = await read(ref, 2);
     const value = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes));
-    check(value?.v === 1 && value.type === type);
+    check(value?.type === type);
     return value;
   }
 
-  async function browse(ref) {
-    const {entries} = await metadata(ref, 'directory');
-    check(Array.isArray(entries));
-    const seen = new Set();
-    for (const entry of entries) {
-      const {name, type} = entry;
-      check(type === 'file' || type === 'directory');
-      check(typeof name === 'string' && name.length > 0 && name !== '.' && name !== '..');
-      check(!/[\\/\u0000-\u001f]/.test(name) && !seen.has(name));
-      seen.add(name);
-      validateRef(entry.ref);
+  async function manifest(ref, type) {
+    const value = await metadata(ref, type);
+    const field = type === 'directory' ? 'entries' : 'chunks';
+    const {size, modified, sha256} = value;
+    if (type === 'file') {
+      check(Number.isSafeInteger(size) && size >= 0 && Number.isSafeInteger(modified));
+      if (value.v === 2) decode(sha256, 32);
     }
-    return entries;
+    let total = 0;
+    let pages;
+    if (value.v === 1) {
+      check(Array.isArray(value[field]));
+      total = value[field].length;
+      pages = [{offset:0, rows:value[field]}];
+    } else {
+      check(value.v === 2 && value[field] === undefined && Array.isArray(value.pages));
+      check(value.pages.length > 0 && value.pages.length <= 4096);
+      const ids = new Set();
+      pages = value.pages.map(({ref, count}) => {
+        validateRef(ref);
+        check(!ids.has(ref.id) && Number.isInteger(count) && count > 0 && count <= 1024);
+        ids.add(ref.id);
+        const offset = total;
+        total += count;
+        return {ref, count, offset};
+      });
+    }
+    if (type === 'file') check(total === Math.ceil(size / maxPlain));
+    const seen = new Set();
+    async function load(page) {
+      let rows = page.rows;
+      if (page.ref) {
+        const data = await metadata(page.ref, type + '-page');
+        rows = data[field];
+        check(data.v === 2 && data.offset === page.offset && Array.isArray(rows) && rows.length === page.count);
+      }
+      if (type === 'file') rows.forEach(validateRef);
+      else for (const entry of rows) {
+        const {name, type} = entry;
+        check(type === 'file' || type === 'directory');
+        check(typeof name === 'string' && name.length > 0 && name !== '.' && name !== '..');
+        check(!/[\\/\u0000-\u001f]/.test(name) && !seen.has(name));
+        seen.add(name);
+        validateRef(entry.ref);
+      }
+      return rows;
+    }
+    return {size, sha256, pages, load};
   }
 
-  async function fileManifest(ref) {
-    const {size, chunks, modified, sha256} = await metadata(ref, 'file');
-    check(Number.isSafeInteger(size) && size >= 0 && Number.isSafeInteger(modified));
-    check(Array.isArray(chunks) && chunks.length === Math.ceil(size / maxPlain));
-    chunks.forEach(validateRef);
-    return {size, chunks, sha256};
+  async function* browsePages(ref, onCount) {
+    const {pages, load} = await manifest(ref, 'directory');
+    onCount?.(pages.length);
+    for (const page of pages) yield await load(page);
+  }
+
+  async function browse(ref) {
+    const entries = [];
+    for await (const page of browsePages(ref)) entries.push(...page);
+    return entries;
   }
 
   // A file range needs its chunk and every manifest on its path. Separate
@@ -107,29 +146,40 @@ export function recovery({cluster, owner, source, replicaCount = 3}, fetchReplic
     async function visit(ref, type, parent, depth) {
       if (++visits > 100000 || depth > 256) throw Error('Snapshot exceeds the coverage scan limit.');
       const path = narrow(parent, ref.id);
-      let manifest;
+      let index;
       try {
-        manifest = type === 'directory' ? await browse(ref) : await fileManifest(ref);
+        index = await manifest(ref, type);
       } catch (error) {
         if (error?.name === 'AbortError') throw error;
         unknown++;
         return;
       }
-      if (type === 'directory') {
-        for (const entry of manifest) await visit(entry.ref, entry.type, path, depth + 1);
-        return;
-      }
-      const {size, chunks} = manifest;
-      for (const [i, chunk] of chunks.entries()) {
-        const length = Math.min(maxPlain, size - i * maxPlain);
-        const dep = objects.get(chunk.id);
-        if (dep?.kind !== 1 || dep.bytes !== length + 32) {
+      for (const page of index.pages) {
+        if (page.ref && ++visits > 100000) throw Error('Snapshot exceeds the coverage scan limit.');
+        let rows;
+        try {
+          rows = await index.load(page);
+        } catch (error) {
+          if (error?.name === 'AbortError') throw error;
           unknown++;
           continue;
         }
-        const range = narrow(path, chunk.id);
-        bytes[range.count] += length;
-        range.survives.forEach((yes, j) => { if (yes) readable[j] += length; });
+        const branch = page.ref ? narrow(path, page.ref.id) : path;
+        if (type === 'directory') {
+          for (const entry of rows) await visit(entry.ref, entry.type, branch, depth + 1);
+          continue;
+        }
+        for (const [i, chunk] of rows.entries()) {
+          const length = Math.min(maxPlain, index.size - (page.offset + i) * maxPlain);
+          const dep = objects.get(chunk.id);
+          if (dep?.kind !== 1 || dep.bytes !== length + 32) {
+            unknown++;
+            continue;
+          }
+          const range = narrow(branch, chunk.id);
+          bytes[range.count] += length;
+          range.survives.forEach((yes, j) => { if (yes) readable[j] += length; });
+        }
       }
     }
     await visit(root, 'directory', {count:2, survives:zones.map(() => true)}, 0);
@@ -142,15 +192,17 @@ export function recovery({cluster, owner, source, replicaCount = 3}, fetchReplic
   async function restore(ref, destination) {
     const writer = destination.getWriter();
     try {
-      const {size, chunks, sha256} = await fileManifest(ref);
+      const {size, pages, load, sha256} = await manifest(ref, 'file');
       const hash = sha256 === undefined ? null : await createSHA256();
       let written = 0;
-      for (const part of chunks) {
-        const bytes = await read(part, 1);
-        check(bytes.length === Math.min(maxPlain, size - written));
-        hash?.update(bytes);
-        written += bytes.length;
-        await writer.write(bytes);
+      for (const page of pages) {
+        for (const part of await load(page)) {
+          const bytes = await read(part, 1);
+          check(bytes.length === Math.min(maxPlain, size - written));
+          hash?.update(bytes);
+          written += bytes.length;
+          await writer.write(bytes);
+        }
       }
       check(written === size && (!hash || hash.digest('hex') === sha256));
       await writer.close();
@@ -163,5 +215,5 @@ export function recovery({cluster, owner, source, replicaCount = 3}, fetchReplic
     }
   }
 
-  return {browse, restore, coverage};
+  return {browse, browsePages, restore, coverage};
 }

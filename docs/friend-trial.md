@@ -4,6 +4,8 @@ Use disposable files on a private network. Keep the originals and a separate kno
 
 ## Choose the group
 
+For an optional [second-device trial](devices.md), give one owner two host names. Pair before creating the second account. Put different disposable files on each device and verify both histories through a third host.
+
 Three separate locations can publish and restore with everyone online. **Four locations are preferable.** That gives the group a spare voting candidate and allows a source to reach two other storage zones while one peer is unavailable. Two computers in the same building belong in the same zone.
 
 Pick a founder who will keep their state volume available. Choose three voting machines in different zones that normally stay online. Decide how to reach each other if the private network is down. Each participant should have their own code, passphrase, source folder and storage allowance. Agree on disk and upload limits. Set per-host upload and download limits in **Manage → Storage**. Record the limits alongside transfer times.

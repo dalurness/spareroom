@@ -33,6 +33,7 @@ $('logout').onclick = logout;
 window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
 
 async function api(op, data = {}) {
+  if (identity?.multi && ['status','index','object'].includes(op)) data.device = identity.source;
   const r = await fetch('/api', {method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({op, ...data}), signal: AbortSignal.timeout(op === 'object' ? 300000 : 60000)});
   if (!r.ok) {
@@ -62,12 +63,16 @@ async function consent() {
   showLogin(identity.setup);
 }
 
-function showLogin(setup) {
+function showLogin(setup, pairing = false) {
   identity.setup = setup;
+  identity.pairing = pairing;
+  $('pair').hidden = !setup || !identity.multi || pairing;
+  $('pair').onclick = () => { $('login').reset(); showLogin(true,true); };
+  $('pairFields').hidden = !pairing;
   $('existing').hidden = !setup || !identity.multi;
   $('existing').onclick = () => { $('login').reset(); showLogin(false); };
-  $('user').readOnly = setup && identity.multi;
-  $('user').value = setup ? identity.login || '' : '';
+  $('user').readOnly = setup && identity.multi && !pairing;
+  $('user').value = setup && !pairing ? identity.login || '' : '';
   if (identity.multi) $('setupCommand').textContent = 'docker compose -f compose.host.yaml exec node cat /state/setup';
   $('first').hidden = $('confirmRow').hidden = !setup;
   $('code').required = $('confirm').required = setup;
@@ -75,6 +80,13 @@ function showLogin(setup) {
   $('pass').autocomplete = setup ? 'new-password' : 'current-password';
   $('title').textContent = setup ? 'Create your account' : 'Unlock backups';
   $('submit').textContent = setup ? 'Create account and back up' : 'Unlock';
+  if (pairing) {
+    $('title').textContent = 'Pair ' + identity.login + ' with your account';
+    $('confirmRow').hidden = true;
+    $('confirm').required = false;
+    $('pass').autocomplete = 'current-password';
+    $('submit').textContent = 'Authorize device';
+  }
   $('gate').hidden = true;
   $('auth').hidden = false;
   $(setup ? 'code' : 'user').focus();
@@ -88,7 +100,8 @@ async function signIn(e) {
   const password = $('pass').value;
   const login = $('user').value;
   const code = $('code').value.trim();
-  if (identity.setup && password !== $('confirm').value) {
+  const replace = $('replaceDevice').value.trim();
+  if (identity.setup && !identity.pairing && password !== $('confirm').value) {
     $('message').textContent = 'The passphrases do not match.';
     return;
   }
@@ -97,7 +110,7 @@ async function signIn(e) {
   $('login').reset();
   try {
     const {cluster, gatewayOwner, device} = identity;
-    if (identity.setup) {
+    if (identity.setup && !identity.pairing) {
       const account = await createAccount(cluster + gatewayOwner, password);
       await api('setup', {login, code, ...account});
     }
@@ -108,11 +121,22 @@ async function signIn(e) {
       cluster, account: owner, gatewayOwner, gatewayDevice: device, flow, revision: BigInt(revision),
     }, keys.signing, BigInt(Math.floor(Date.now() / 1000)));
     await api('finish', {nonce: hex(proof.nonce), signature: hex(proof.signature)});
+    if (identity.pairing) {
+      const message = ['SpareRoomPair1',cluster,owner,device,identity.roster,revision,replace || '-'].join(':');
+      const signature = await crypto.subtle.sign('Ed25519',keys.signing,new TextEncoder().encode(message));
+      await api('pair',{code,replace,proof:hex(signature)});
+      $('auth').hidden = true;
+      $('message').textContent = 'Device paired. Restarting this host…';
+      setTimeout(() => location.replace('/'), 3000);
+      return;
+    }
     wrapping = [keys.wrapping, ...keys.previousWrapping];
     expire();
     setTimeout(logout, 600000);
   } catch {
-    $('message').textContent = 'Could not unlock. Check the credentials and make sure a backup is available.';
+    $('message').textContent = identity.pairing ?
+      'Pairing unconfirmed. Check your login, setup code, published backup and voting majority. Replace a lost voting role before retiring that device.' :
+      'Could not unlock. Check the credentials and make sure a backup is available.';
     $('gate').hidden = false;
     $('auth').hidden = true;
     return;
@@ -121,17 +145,19 @@ async function signIn(e) {
   }
   $('role').textContent = identity.role === 'source' ? 'Source' : 'Recovery gateway';
   $('who').textContent = login;
+  if (identity.multi) await configureDevices(login);
   if (identity.multi && identity.role === 'source') {
     $('securityForm').replaceWith($('securityForm').content.cloneNode(true));
     $('rotate').onsubmit = changePassphrase;
     import('./manage.mjs').then(({mount}) => mount(expire, () => run(refresh), async (plan, password) => {
       const {cluster,owner,bundle,revision} = identity;
       const keys = await unlock(cluster + owner, password, bundle);
-      const text = plan.policy ?
+      const message = plan.policy ?
         ['SpareRoomRolling1',cluster + owner,revision,plan.policy.keep,plan.policy.start,plan.policy.authorized,plan.grace].join(':') :
         ['SpareRoomExpire1',cluster + owner,revision,plan.through,plan.preview_tip,plan.created,plan.grace].join(':');
+      const text = message + ':' + identity.source;
       const proof = hex(await crypto.subtle.sign('Ed25519', keys.signing, new TextEncoder().encode(text)));
-      return {...plan, revision, proof};
+      return {...plan, revision, proof, device:identity.source};
     }, async (n, evidence, zones) => {
       const {reader, root, dependencies} = await openSnapshot(n);
       if (evidence.size !== dependencies.length || dependencies.some(dep => {
@@ -146,6 +172,35 @@ async function signIn(e) {
   $('auth').hidden = true;
   $('workspace').hidden = $('logout').hidden = false;
   run(refresh);
+}
+
+async function configureDevices(login) {
+  const devices = await api('devices');
+  if (devices.length < 2) return;
+  const picker = $('devices');
+  for (const device of devices) {
+    picker.add(new Option(device.name + (device.retired ? ' (retired)' : ''),device.name));
+    if (device.source === identity.source) picker.value = device.name;
+  }
+  $('deviceRow').hidden = false;
+  const local = devices.find(d => d.local);
+  $('who').textContent = login + ' · ' + picker.value;
+  picker.onchange = () => run(async () => {
+    const selected = devices.find(d => d.name === picker.value);
+    Object.assign(identity, {source:selected.source,publicKey:selected.publicKey,role:selected.local?'source':'recovery'});
+    pages = [];
+    tips = [];
+    seq = reader = path = null;
+    for (const id of ['entries','vault','crumbs','result','versions']) $(id).replaceChildren();
+    $('backup').hidden = !selected.local;
+    if (local) {
+      $('manage').hidden = !selected.local;
+      $('security').hidden = !selected.local;
+    }
+    $('role').textContent = selected.local ? 'Source' : 'Recovery gateway';
+    $('who').textContent = login + ' · ' + selected.name;
+    await refresh();
+  });
 }
 
 async function run(action) {
@@ -269,7 +324,8 @@ async function select(n) {
 
 async function browse(next) {
   $('vault').replaceChildren();
-  const entries = await reader.browse(next.at(-1).ref);
+  let count = 0;
+  const listing = reader.browsePages(next.at(-1).ref, n => { count = n; });
   path = next;
   $('crumbs').replaceChildren();
   path.forEach(({name}, i) => {
@@ -279,6 +335,19 @@ async function browse(next) {
     $('crumbs').append(button);
   });
   $('entries').replaceChildren();
+  async function more() {
+    const {value} = await listing.next();
+    appendEntries(value || []);
+    if (--count > 0) {
+      const button = el('button', 'Show more files');
+      button.onclick = () => run(async () => { button.remove(); await more(); });
+      $('entries').append(button);
+    }
+  }
+  await more();
+}
+
+function appendEntries(entries) {
   if (!entries.length) $('entries').textContent = 'Empty folder';
   for (const entry of entries) {
     const row = el('div', '');

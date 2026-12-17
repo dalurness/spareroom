@@ -2,7 +2,7 @@
 
 [Design and acceptance criteria](DESIGN.md) · Status: multi-host deployment with signed changes, guarded voter replacement and an offline majority recovery procedure
 
-Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placement.rs) and [receiver checks](src/tests.rs). The simulator assumes verified writes and uses synthetic byte counts. It prefers diverse owners and uses capacity-weighted rendezvous ranking with a synthetic cluster ID and stable quota and disk limits. The live service has opt-in quota migration, owner-approved one-time and recurring expiration, and per-host peer bandwidth limits. See [group operations](docs/operations.md). General receipt reconciliation and smoothing of healthy replicas remain open.
+Run `cargo test --workspace` to reproduce the [placement scenarios](tests/placement.rs) and [receiver checks](src/tests.rs). The simulator assumes verified writes and uses synthetic byte counts. It prefers diverse owners and uses capacity-weighted rendezvous ranking with a synthetic cluster ID and stable quota and disk limits. The live service has opt-in quota migration, owner-approved one-time and recurring expiration, and per-host peer bandwidth limits. See [group operations](docs/operations.md). [Healthy balancing](docs/storage-reconciliation.md) is opt-in. Unexplained orphans remain quarantined or reported for investigation.
 
 ## Local pilot evidence
 
@@ -27,7 +27,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Restore publication after permanent loss of two voters with an offline signed checkpoint, restore old files and publish new ones. The [Docker drills](tests/dashboard.mjs) cover existing and fresh replacements.
 - [x] Admit a friend while the founder is offline, catch up on return, and retire a former voter. The [dashboard drills](tests/dashboard.mjs) also restore after permanent loss of a voting founder with a fresh replacement.
 - [x] Verify [fresh wrapping keys](docs/operations.md#change-a-passphrase) on a populated group across an [image upgrade](docs/upgrade.md).
-- [ ] Replace a lost source identity and pair multiple devices under one owner.
+- [x] [Pair and replace](docs/devices.md) devices under one owner and recover each history after retiring the original source.
 - [x] Back up three independent accounts. Deny a known object ID from another account. Keep the read-only listener separate from setup, private cookies and local backup controls.
 - [x] Stop two voters including the original source, recover a file through a surviving gateway and block a new publication despite two eligible storage zones. Restart the voters, elect a leader and complete the pending snapshot.
 - [x] Delete the disposable source files, private state and worker volume. Take another voter offline, restore a small file and a multi-chunk file byte for byte in a fresh browser and verify two surviving copies of every chunk.
@@ -55,7 +55,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Define and test a versioned Ed25519 worker receipt with independent verification fixtures.
 - [x] Persist local pending transfers and signed receipts, and verify idempotent replay across restart.
 - [x] Enroll by signed invitation and fingerprint approval, including revocation, wrong fingerprints, tampering and rollback checks in the five-host drill.
-- [ ] Exercise competing and forwarded claims, expiry and independent device pairing in the live browser.
+- [ ] Exercise competing and forwarded claims and expiry in the live browser.
 - [x] Authenticate peers with pinned mutual TLS, reserve quota on admission and verify interrupted transfers on retry.
 - [ ] Resolve abandoned staging files with positive proof of safe release.
 - [x] Encrypt chunks and manifests, publish signed heads, and block minority publication in the five-host drill.
@@ -90,7 +90,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Enable quota-driven migration on a non-voter and verify a release after reducing its quota to a positive limit. Show the retry state and moved count in Storage.
 - [x] Configure per-host upload and download limits and time real replicated writes and restores.
 - [x] Verify [signed physical zone changes](docs/zone-changes.md) and historical reads in the dashboard.
-- [ ] Balance healthy copies across spare capacity.
+- [x] [Balance healthy copies](docs/storage-reconciliation.md) from non-voters to eligible voters after sustained spare capacity. General balancing between arbitrary workers remains open.
 - [ ] Gate releases on committed placement decisions. Exercise partitions, lost voting majority, stale releases, interrupted writes and returning peers.
 
 ## 4. Operate the cluster
@@ -98,7 +98,8 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Show [verified logical coverage and zone loss](docs/snapshot-health.md), replica locations, hosted bytes, reservations and scan progress. Test manifest dependencies and unknown coverage.
 - [x] Preview a one-time snapshot expiration, reject a wrong passphrase, cancel during grace, commit a new plan, reclaim exclusive ciphertext and restore a shared chunk through another gateway.
 - [x] Persist an owner-signed recurring retention policy and exercise two expiration batches across restart, then disable it.
-- [ ] Add multi-device management.
+- [x] Select a device history in the dashboard. Restrict capture and management to the local device.
+- [x] Read [paged manifests](docs/manifest-v2.md) and store [compressed voter logs](docs/consensus-storage.md).
 - [ ] Validate dashboard totals against fixtures and run large transfers under disk pressure across independent machines.
 - The [worker disk-pressure drill](tests/disk-pressure.sh) uses an isolated 8 MiB Linux filesystem. It checks refusal when physical space is already low, a real out-of-space write after admission, receipt replay, and successful retry after space returns. This complements the memory-capped browser drill; it is not a multi-host full-disk test.
 

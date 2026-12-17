@@ -9,7 +9,7 @@ use spareroom_web::{
 };
 use std::collections::BTreeMap;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Account {
     pub record: String,
     pub wrapping: String,
@@ -144,6 +144,18 @@ pub(super) struct Page {
     #[serde(skip)]
     pub verified: Option<VerifiedHead>,
 }
+// Keep the signed head chain and one hot index per source. A cold read
+// must match the exact bytes verified on append or during startup replay.
+pub(super) struct Summary {
+    pub signature: String,
+    pub verified: VerifiedHead,
+    pub head: String,
+    pub created: u64,
+    pub logical: u64,
+    pub skipped: usize,
+    digest: [u8; 32],
+    hot: Option<Arc<Page>>,
+}
 impl Page {
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         Ok(serde_json::to_vec(self)?)
@@ -173,13 +185,13 @@ impl Page {
             || self.index.version != 1
             || record.record.account != node.scope.account
             || record.record.credential.is_none()
-            || (node.net.local.is_some() && record.record.login != node.source.name)
+            || (node.net.local.is_some() && record.record.login != node.owner().name)
         {
             return Err(invalid());
         }
         let mut catalog = Catalog::new(
             node.scope.cluster,
-            VerifyingKey::from_bytes(&node.source.authority).map_err(|_| invalid())?,
+            VerifyingKey::from_bytes(&node.owner().authority).map_err(|_| invalid())?,
         )
         .map_err(|_| invalid())?;
         catalog.ingest(vec![record]).map_err(|_| invalid())?;
@@ -446,12 +458,26 @@ impl Node {
         self.history.lock().unwrap().len()
     }
     pub fn page(&self, seq: u64) -> io::Result<Arc<Page>> {
-        self.history
-            .lock()
-            .unwrap()
-            .get(seq.checked_sub(1).ok_or_else(invalid)? as usize)
-            .cloned()
-            .ok_or_else(invalid)
+        let (digest, verified) = {
+            let history = self.history.lock().map_err(|_| invalid())?;
+            let item = history
+                .get(seq.checked_sub(1).ok_or_else(invalid)? as usize)
+                .ok_or_else(invalid)?;
+            if let Some(page) = &item.hot {
+                return Ok(page.clone());
+            }
+            (item.digest, item.verified)
+        };
+        let mut bytes = Vec::new();
+        fs::File::open(self.dir.join(format!("{seq:020}.json")))?
+            .take(MAX_INDEX as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_INDEX || <[u8; 32]>::from(Sha256::digest(&bytes)) != digest {
+            return Err(io::Error::other("stored snapshot index changed"));
+        }
+        let mut page: Page = serde_json::from_slice(&bytes)?;
+        page.verified = Some(verified);
+        Ok(Arc::new(page))
     }
     pub fn visible_count(&self) -> usize {
         let count = self.count();
@@ -494,11 +520,23 @@ impl Node {
             }
             return Err(invalid());
         }
-        head.check_after(history.last().and_then(|p| p.verified.as_ref()))
+        head.check_after(history.last().map(|p| &p.verified))
             .map_err(io::Error::other)?;
         let path = self.dir.join(format!("{seq:020}.json"));
         install(Path::new(&path), data)?;
-        history.push(Arc::new(page));
+        if let Some(last) = history.last_mut() {
+            last.hot = None;
+        }
+        history.push(Summary {
+            signature: page.signature.clone(),
+            verified: head,
+            head: page.index.head.clone(),
+            created: page.index.created,
+            logical: page.index.logical,
+            skipped: page.index.skipped,
+            digest: Sha256::digest(data).into(),
+            hot: Some(Arc::new(page)),
+        });
         Ok(())
     }
 
@@ -595,6 +633,9 @@ impl Node {
             return Err(invalid());
         }
         let account = Account::open()?;
+        if self.shared_account() {
+            rotation::refresh_chain(self, true)?;
+        }
         let (wrapping, key_revision) = rotation::capture_recipient(self, &account)?;
         let source_mount = source_mount_token()?;
         if self.net.local.is_some() && self.dir.join("pending").try_exists()? {
@@ -622,7 +663,7 @@ impl Node {
             .lock()
             .unwrap()
             .last()
-            .and_then(|page| page.verified);
+            .map(|page| page.verified);
         let mut uploads = Uploads::open(self, key_revision)?;
         let candidate = capture_to(
             Path::new("/backup"),

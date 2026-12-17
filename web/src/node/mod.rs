@@ -90,6 +90,7 @@ struct Network {
     server: Arc<ServerConfig>,
     client: Arc<ClientConfig>,
     zones: ZoneHistory,
+    links: std::collections::BTreeMap<usize, enroll::Pair>,
     retired: std::collections::BTreeSet<usize>,
     revision: u64,
     retry_after: Vec<AtomicU64>,
@@ -107,7 +108,7 @@ struct Node {
     source: Member,
     scope: Scope,
     dir: PathBuf,
-    history: Mutex<Vec<Arc<history::Page>>>,
+    history: Mutex<Vec<history::Summary>>,
     expired: AtomicU64,
 }
 
@@ -118,6 +119,7 @@ fn legacy(name: &str) -> io::Result<Member> {
         zone: String::new(),
         device: id(name)?,
         account: read("/state/public/account")?,
+        paired_owner: None,
         signing: public(name)?.to_bytes(),
         authority: public("authority")?.to_bytes(),
         cert: hex(&leaf(name)?),
@@ -140,6 +142,7 @@ impl Network {
             retired,
             revision,
             zones,
+            links,
             voters,
             prior,
             recovery,
@@ -152,6 +155,7 @@ impl Network {
                 retired,
                 revision,
                 zones,
+                links,
                 voters,
                 prior,
                 recovery,
@@ -170,6 +174,7 @@ impl Network {
                 retired,
                 revision,
                 zones,
+                links,
                 voters,
                 prior,
                 recovery,
@@ -188,6 +193,7 @@ impl Network {
                 Default::default(),
                 0,
                 ZoneHistory::default(),
+                Default::default(),
                 vec![],
                 vec![],
                 None,
@@ -223,6 +229,7 @@ impl Network {
             client,
             server,
             zones,
+            links,
             retired,
             revision,
             retry_after,
@@ -241,7 +248,7 @@ impl Network {
         for (namespace, source) in sources.iter().enumerate() {
             let scope = Scope {
                 cluster,
-                account: source.account,
+                account: source.paired_owner.unwrap_or(source.account),
                 source: source.device,
             };
             let mut dir = PathBuf::from("/state/history");
@@ -269,6 +276,25 @@ impl Network {
     }
 }
 impl Node {
+    fn owner_slot(&self) -> usize {
+        self.net
+            .links
+            .get(&self.namespace)
+            .map_or(self.namespace, |p| p.owner)
+    }
+    fn owner(&self) -> &Member {
+        if self.net.local.is_some() {
+            &self.net.members[self.owner_slot()]
+        } else {
+            &self.source
+        }
+    }
+    fn shared_account(&self) -> bool {
+        self.net
+            .links
+            .values()
+            .any(|p| p.owner == self.owner_slot())
+    }
     fn home(&self) -> bool {
         self.net.me.device == self.scope.source
     }

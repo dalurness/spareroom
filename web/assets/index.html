@@ -30,6 +30,10 @@
     <p>If you used browser setup, enter the same code. Otherwise run <code id="setupCommand">docker compose exec source cat /state/setup</code> in your project folder to get the one-time code.</p>
     <label>Setup code<input type="password" id="code" autocomplete="off" spellcheck="false"></label>
   </div>
+  <div id="pairFields" hidden>
+    <label>Lost device name (optional)<input id="replaceDevice" autocomplete="off" maxlength="32"></label>
+    <p>Leave blank to add a device. Naming an active non-voter retires it when the voters approve. Its snapshots stay in your account. Replace a lost voting role first.</p>
+  </div>
   <label>Username<input id="user" autocomplete="username" required pattern="[a-z][a-z0-9\-]{0,31}" maxlength="32" title="Start with a lowercase letter. Use lowercase letters, numbers and hyphens."></label>
   <label>Passphrase<input type="password" id="pass" required autocomplete="current-password"></label>
   <div id="confirmRow" hidden>
@@ -37,7 +41,8 @@
     <p class="muted">Use at least 16 characters. Save your passphrase somewhere safe. Losing it means losing access to every snapshot.</p>
   </div>
   <button class="primary" id="submit">Unlock</button>
-</form><button id="existing" hidden>Recover a different account</button></template>
+</form><button id="pair" hidden>Pair with an existing account</button>
+<button id="existing" hidden>Recover a different account</button></template>
 </section>
 <div id="workspace" hidden>
 <div class="heading">
@@ -45,6 +50,7 @@
   <div class="actions"><button id="refresh">Refresh</button><button class="primary" id="backup" hidden>Back up now</button></div>
 </div>
 <p id="job" role="status"></p>
+<label id="deviceRow" hidden>Backup device<select id="devices"></select></label>
 <div class="columns">
 <section class="card files">
 <div class="tools"><h2>Files</h2><select id="versions" aria-label="Snapshot"></select></div>

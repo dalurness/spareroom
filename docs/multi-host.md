@@ -1,6 +1,6 @@
 # Run SpareRoom on separate hosts
 
-Use a fresh group of 3–32 hosts in at least three independent locations. Each runs one Linux container with a read-only source, an encrypted store for other people and a private Docker state volume. Each host has one login and one device. Every participant can recover through a surviving host with access to the required objects.
+Use a fresh group of 3–32 hosts in at least three independent locations. Each runs one Linux container with a read-only source, an encrypted store for other people and a private Docker state volume. Owners can [share one login across devices](devices.md). Every participant can recover through a surviving host with access to the required objects.
 
 **Use disposable data and keep independent backups.** Choose the founder, initial voters and physical zones before sealing. Use [group operations](operations.md) for later additions, planned host moves, TLS renewal, login changes, voluntary drains and non-voter retirement. A single-machine pilot cannot migrate in place. Loss of two voting states pauses new snapshots until the original quorum returns or the operators complete [offline recovery](majority-recovery.md). The recovery path can still read previously certified history. Do not use this for real vaults.
 
@@ -137,7 +137,7 @@ sr_compose logs --tail 30 node
 sr_compose exec node cat /state/setup
 ```
 
-Each owner opens [the private dashboard](http://localhost:8000) on their own host, verifies the address, accepts the warning and uses their one-time code. On a headless Linux server use a trusted SSH tunnel with the same local port, for example `ssh -N -L 8000:127.0.0.1:8000 alice@10.33.0.11`. Use the exact hostname `localhost`. Pick a unique high-entropy passphrase of at least 16 characters. There is no reset. Wait for **Complete**. Record a checksum for a test file and verify a recovered download on another machine.
+For an additional or replacement device, [pair before creating an account](devices.md). Otherwise each owner opens [the private dashboard](http://localhost:8000) on their own host, verifies the address, accepts the warning and uses their one-time code. On a headless Linux server use a trusted SSH tunnel with the same local port, for example `ssh -N -L 8000:127.0.0.1:8000 alice@10.33.0.11`. Use the exact hostname `localhost`. Pick a unique high-entropy passphrase of at least 16 characters. There is no reset. Wait for **Complete**. Record a checksum for a test file and verify a recovered download on another machine.
 
 On a surviving host choose **Recover a different account** if prompted to set up a new account. Enter the original login and passphrase. Check the snapshot date. The gateway can have stale history. Browse to a file, download it and sign out. Only the original account on its private host can trigger a backup. The [browser formats and trust assumptions](local-cluster.md#browser) apply here too. A malicious gateway can replace the JavaScript. A stolen bundle permits offline password guessing.
 
@@ -157,7 +157,7 @@ The [five-host CI drill](https://github.com/dalurness/spareroom/actions/runs/493
 
 - The source signs each snapshot. Publication requires signed receipts from two distinct remote zones per object, a committed Raft decision with two voter signatures and two remote history acknowledgments before the source reports completion. Zone labels are self-reported. Check physical separation yourself.
 - A minority cannot publish. Keep the pending state and bring back the **original** voters. Retry **Back up now** to finish the pending snapshot, then run again to capture subsequent changes. A completed snapshot still depends on surviving readable ciphertext. Metadata targets three copies when available.
-- Repairs copy verified ciphertext without owner credentials, including during a partition. Excess replicas can remain. Lowering a quota limits new writes. Use [automatic quota rebalancing](operations.md#rebalance-contributed-storage) or [set one-time or recurring retention](operations.md#expire-older-snapshots) in Storage. Both default to off. Monitor free space on the separate state volume too. History and the consensus log grow without compaction.
+- Repairs copy verified ciphertext without owner credentials, including during a partition. Excess replicas can remain. Lowering a quota limits new writes. Use [automatic quota rebalancing](operations.md#rebalance-contributed-storage) or [set one-time or recurring retention](operations.md#expire-older-snapshots) in Storage. Both default to off. Monitor free space on the separate state volume too. Each source keeps history summaries and its latest index in memory. [Consensus storage](consensus-storage.md) compresses committed blocks. History and compressed data continue to grow.
 - Use `sr_compose stop` and `sr_compose start` to pause and resume. Keep the state volume and storage together. Never clone a voter, delete its journal, rerun initialization to recover, or use `down -v`. Protect local state like the original files. It contains identity keys and local reuse keys.
 - TLS leaf certificates expire after 825 days. There is no automatic renewal. Use [the signed move procedure](operations.md#move-a-host-or-renew-its-tls-certificate) to renew a pin before expiry. Members and voters must be trusted to follow the protocol. Raft assumes crash failures and partitions. Malicious voters are outside its threat model.
 
@@ -173,11 +173,11 @@ Existing snapshot decisions omit `data` and use source slots 0 through 31. Admin
 
 | Stream | Signer | Meaning |
 | --- | --- | --- |
-| 32 | Founder | Ordered, hash-linked roster edits bound to the founding roster fingerprint |
-| 33–64 | Account's source | Ordered [login changes](recovery-login-v1.md#running-application), starting with sequence 1 for revision 2 |
+| 32 | Active member | Ordered, hash-linked roster edits bound to the founding roster fingerprint |
+| 33–64 | Active source belonging to the account | Ordered [login changes](recovery-login-v1.md#running-application), starting with sequence 1 for revision 2 |
 | 65–96 | Outgoing worker | A [drain release](operations.md#drain-contributed-storage) for one exact allocation and roster revision |
-| 97 | Founder | Issuance of a signed invitation containing a challenge public key |
-| 98 | Founder | Acceptance of one signed device claim or cancellation of that invitation |
+| 97 | Inviting member | Issuance of a signed invitation containing a challenge public key |
+| 98 | Inviting member | Acceptance of one signed device claim or cancellation of that invitation |
 | 99–130 | Account’s source | Owner-signed prefix expiration, sequenced by the final snapshot to retire |
 
 The independent release and invitation decisions use the first eight bytes of the transfer ID or challenge public key as an unsigned big-endian sequence, mapping zero to one. A collision blocks a conflicting change. Complete identities and signature checks remain mandatory. With explicit selection, the signed founding data contains `voters`, an array of three zero-based member slots in different zones. Omitting it preserves the original signed representation and deterministic selection. Upgrade every host before using explicit selection. The old on-disk roster has no edits. Later versions append signed changes and voter certificates. The roster size limit is 1 MiB. Keep a current copy, including after TLS moves.

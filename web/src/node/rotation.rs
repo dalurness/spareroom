@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Change {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    writer: Option<usize>,
     revision: u64,
     public_key: String,
     bundle: String,
@@ -52,7 +54,14 @@ impl Directory for View<'_> {
     }
 }
 fn path(node: &Node, seq: u64) -> PathBuf {
-    node.dir.join(format!("login-{seq:020}.cert"))
+    let name = format!("login-{seq:020}.cert");
+    if node.owner_slot() == node.namespace {
+        node.dir.join(name)
+    } else {
+        PathBuf::from("/state/history")
+            .join(hex(&node.owner().device))
+            .join(name)
+    }
 }
 pub fn cached(node: &Node, seq: u64) -> io::Result<Vec<u8>> {
     match fs::read(path(node, seq)) {
@@ -63,7 +72,7 @@ pub fn cached(node: &Node, seq: u64) -> io::Result<Vec<u8>> {
 fn decision(node: &Node, change: &Change, previous: [u8; 32]) -> io::Result<Decision> {
     Decision::administrative(
         node.scope.cluster,
-        33 + node.namespace,
+        33 + node.owner_slot(),
         change.revision.checked_sub(1).ok_or_else(invalid)?,
         previous,
         change,
@@ -130,12 +139,17 @@ pub fn cache(node: &Node, bytes: &[u8]) -> io::Result<Vec<u8>> {
     save(node, &cert, previous)?;
     Ok(b"ok".to_vec())
 }
-fn pull(node: &Node, seq: u64, previous: [u8; 32]) -> io::Result<Option<Certified>> {
+fn pull(node: &Node, seq: u64, previous: [u8; 32], capture: bool) -> io::Result<Option<Certified>> {
     let mut votes = BTreeMap::new();
+    let mut current = 0;
     for &slot in &node.net.voters {
         let Ok(data) = node.rpc(slot, Request::Credential(seq), &[]) else {
             continue;
         };
+        if data.is_empty() {
+            current += 1;
+            continue;
+        }
         let Ok((value, sig)) = serde_json::from_slice::<(Decision, String)>(&data) else {
             continue;
         };
@@ -171,11 +185,19 @@ fn pull(node: &Node, seq: u64, previous: [u8; 32]) -> io::Result<Option<Certifie
     if !votes.is_empty() {
         return Err(invalid());
     }
+    if capture && current < 2 {
+        return Err(io::Error::other(
+            "Waiting for a voter majority to check the shared account key.",
+        ));
+    }
     Ok(None)
 }
 // Do not hold the shared authentication lock across network I/O.
 // The directory view validates every cached owner endorsement before use.
 pub fn refresh(node: &Node) -> io::Result<()> {
+    refresh_chain(node, false)
+}
+pub(super) fn refresh_chain(node: &Node, capture: bool) -> io::Result<()> {
     if node.net.local.is_none() {
         return Ok(());
     }
@@ -184,7 +206,7 @@ pub fn refresh(node: &Node) -> io::Result<()> {
         let data = cached(node, seq)?;
         let cert: Certified = if !data.is_empty() {
             serde_json::from_slice(&data)?
-        } else if let Some(cert) = pull(node, seq, previous)? {
+        } else if let Some(cert) = pull(node, seq, previous, capture)? {
             save(node, &cert, previous)?;
             cert
         } else {
@@ -226,7 +248,8 @@ impl View<'_> {
     pub fn owner_key(&self) -> io::Result<AccountKey> {
         self.key.ok_or_else(invalid)
     }
-    pub fn prepare(&self, node: &Node, change: Change) -> io::Result<Prepared> {
+    pub fn prepare(&self, node: &Node, mut change: Change) -> io::Result<Prepared> {
+        change.writer = (node.namespace != node.owner_slot()).then_some(node.namespace);
         verify(&change, self.key.ok_or_else(invalid)?)?;
         Ok(Prepared {
             request: decision(node, &change, self.previous)?,
@@ -311,10 +334,18 @@ pub(super) fn capture_recipient(
             .certify(node)?;
         } else {
             let cert: Certified = serde_json::from_slice(&existing)?;
-            if decision(node, &cert.change, previous)? != request {
-                return Err(invalid());
+            // Another linked device may have won this revision. Follow only
+            // the certified change. The loop below checks owner signatures.
+            let winner = decision(node, &cert.change, previous)?;
+            winner.verify_certificate(&node.net, &cert.votes)?;
+            if winner != request {
+                install(
+                    &node
+                        .dir
+                        .join(format!("superseded-rekey-{}", change.revision)),
+                    &fs::read(&intent)?,
+                )?;
             }
-            request.verify_certificate(&node.net, &cert.votes)?;
         }
         fs::remove_file(intent)?;
         fs::File::open(&node.dir)?.sync_all()?;

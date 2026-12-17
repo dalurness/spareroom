@@ -56,6 +56,7 @@ pub(super) fn run(nodes: Nodes) -> io::Result<ExitCode> {
         device: net.me.device,
     };
     let home = net.local.unwrap_or(0);
+    enroll::resume(&nodes[home])?;
     let mut catalogs = Vec::new();
     for node in nodes.iter() {
         let path = if net.local.is_some() {
@@ -74,7 +75,10 @@ pub(super) fn run(nodes: Nodes) -> io::Result<ExitCode> {
             VerifyingKey::from_bytes(&node.source.authority).map_err(|_| invalid())?,
         )
         .map_err(|_| invalid())?;
-        if node.home() && Path::new(ACCOUNT).try_exists()? {
+        if node.namespace == nodes[home].owner_slot()
+            && nodes[home].home()
+            && Path::new(ACCOUNT).try_exists()?
+        {
             catalog
                 .ingest(vec![Account::open()?.signed()?])
                 .map_err(|_| invalid())?;
@@ -319,7 +323,16 @@ async fn api(req: Request, public: bool) -> Response {
     if public
         && !matches!(
             input["op"].as_str(),
-            Some("consent" | "start" | "finish" | "logout" | "status" | "index" | "object")
+            Some(
+                "consent"
+                    | "start"
+                    | "finish"
+                    | "logout"
+                    | "status"
+                    | "index"
+                    | "object"
+                    | "devices"
+            )
         )
     {
         return protected(StatusCode::FORBIDDEN.into_response());
@@ -388,7 +401,7 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
     if op == "consent" {
         let identity = json!({"setup":setup,"replicaCount":net.members.len(),"multi":net.local.is_some(),
             "login":if setup && net.local.is_some(){Some(&net.me.name)}else{None},
-            "cluster":hex(&net.cluster),"gatewayOwner":hex(&net.me.account),"device":hex(&net.me.device)});
+            "cluster":hex(&net.cluster),"gatewayOwner":hex(&net.me.account),"device":hex(&net.me.device),"roster":net.revision});
         let mut auth = a.auth.lock().map_err(|_| invalid())?;
         if let Ok(old) = cookie(headers, public) {
             auth.flows[surface].logout(old)
@@ -414,7 +427,7 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
             if net.local.is_some() {
                 a.nodes
                     .iter()
-                    .position(|n| n.source.name == login)
+                    .position(|n| n.source.name == login && n.owner_slot() == n.namespace)
                     .unwrap_or(a.home)
             } else {
                 0
@@ -426,24 +439,38 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
                 .ok_or_else(invalid)?;
             a.nodes
                 .iter()
-                .position(|n| n.scope.account == account)
+                .position(|n| n.scope.account == account && n.owner_slot() == n.namespace)
                 .ok_or_else(invalid)?
         }
     };
-    let node = &a.nodes[slot];
+    let owner = &a.nodes[slot];
+    let selected = if op == "setup" {
+        slot
+    } else if let Some(id) = input.get("device") {
+        let id = fixed::<16>(id.as_str().ok_or_else(invalid)?)?;
+        a.nodes
+            .iter()
+            .position(|n| n.scope.source == id && n.owner_slot() == slot)
+            .ok_or_else(invalid)?
+    } else if home.owner_slot() == slot && !public {
+        a.home
+    } else {
+        slot
+    };
+    let node = &a.nodes[selected];
     let scope = node.scope;
     let source = node.home();
-    if op == "start" && !source {
-        node.sync()?;
-        if let Ok(latest) = node.page(node.count() as u64) {
+    if op == "start" && !owner.home() {
+        owner.sync()?;
+        if let Ok(latest) = owner.page(owner.count() as u64) {
             let record = latest.index.account.signed()?;
             a.auth.lock().map_err(|_| invalid())?.catalogs[slot]
                 .ingest(vec![record])
                 .map_err(|_| invalid())?;
         }
     }
-    if op == "start" || op == "rotate" {
-        rotation::refresh(node)?;
+    if matches!(op, "start" | "rotate" | "pair") {
+        rotation::refresh(owner)?;
     }
     let mut auth = a.auth.lock().map_err(|_| invalid())?;
     let Auth { flows, catalogs } = &mut *auth;
@@ -452,7 +479,9 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
     let time = now()?;
     if op == "setup" && setup && flow.awaiting_lookup(token, time) {
         let _guard = admin::exclusive()?;
-        if net.local.is_some() && text("login")? != net.me.name {
+        if net.local.is_some()
+            && (text("login")? != net.me.name || Path::new("/state/next-edit").try_exists()?)
+        {
             return Err(invalid());
         }
         let code = fs::read_to_string("/state/setup")?;
@@ -485,7 +514,7 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
         start_job();
         return Ok(Json(json!({})).into_response());
     }
-    let current = rotation::view(node, catalog)?;
+    let current = rotation::view(owner, catalog)?;
     if op == "start" {
         let start = flow
             .start(token, text("login")?, &current, time)
@@ -509,6 +538,19 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
     let session = flow.read(token, &current, time).map_err(|_| invalid())?;
     if session.account != scope.account || session.cluster != scope.cluster {
         return Err(invalid());
+    }
+    if op == "pair" && setup && net.local.is_some() && !source {
+        let key = current.owner_key()?;
+        drop(auth);
+        enroll::pair(home, owner, &input, key)?;
+        return reply(public, json!({}), None, 0);
+    }
+    if op == "devices" {
+        let devices:Vec<_>=a.nodes.iter().filter(|n|n.owner_slot()==slot).map(|n|json!({
+            "name":n.source.name,"source":hex(&n.scope.source),"publicKey":hex(&n.source.signing),
+            "retired":net.retired.contains(&n.namespace),"local":!public && n.home()
+        })).collect();
+        return Ok(Json(json!(devices)).into_response());
     }
     if op == "rotate" && source && !public && net.local.is_some() {
         let _guard = admin::exclusive()?;
@@ -583,10 +625,10 @@ fn dispatch(headers: &HeaderMap, input: Value, public: bool) -> io::Result<Respo
                 .take(count)
                 .map(|p| {
                     json!({
-                        "head":p.index.head,
-                        "created":p.index.created,
-                        "logical":p.index.logical,
-                        "skipped":p.index.skipped,
+                        "head":p.head,
+                        "created":p.created,
+                        "logical":p.logical,
+                        "skipped":p.skipped,
                     })
                 })
                 .collect();
