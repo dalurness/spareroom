@@ -120,6 +120,8 @@ try {
   if (process.env.SPAREROOM_PRESSURE_READ === '1') {
     assert.ok(!source);
     assert.match(process.env.SPAREROOM_PRESSURE_SHA,/^[a-f0-9]{64}$/);
+    const chunkCount=Number(process.env.SPAREROOM_PRESSURE_CHUNKS??17);
+    assert.ok(Number.isInteger(chunkCount) && chunkCount>=17 && chunkCount<=65 && (chunkCount-17)%3===0);
     await page.evaluate(() => {
       // Headless Chromium has no native picker. Keep the app's real
       // WritableStream path, but hash each write instead of opening a file.
@@ -157,10 +159,10 @@ try {
     await page.locator('.file').filter({hasText:'pressure.bin'}).getByRole('button').click();
     await page.waitForFunction(()=>window.pressureResult,{},{timeout:120000});
     const result=await page.evaluate(()=>window.pressureResult);
-    assert.equal(result.total,68*1048576);
+    assert.equal(result.total,chunkCount*4*1048576);
     assert.equal(result.maxWrite,4*1048576);
     assert.equal(result.sha256,process.env.SPAREROOM_PRESSURE_SHA);
-    assert.equal(requested.size,17);
+    assert.equal(requested.size,chunkCount);
     assert.ok(interrupted&&retried,'a later replica served the interrupted object');
     const row={phase:'memory_capped_stream',file_bytes:result.total,largest_browser_write:result.maxWrite,
       elapsed_seconds:(performance.now()-started)/1000,interrupted_and_retried:true};

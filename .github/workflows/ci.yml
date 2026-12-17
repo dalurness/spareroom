@@ -60,7 +60,7 @@ jobs:
             python3 tests/rehearsal_preflight.py sr-rehearsal-render "$rehearsal"
           docker compose -p sr-rehearsal-render -f compose.host.yaml -f compose.volume.yaml -f compose.recovery.yaml config --format json |
             python3 tests/rehearsal_preflight.py sr-rehearsal-render "$rehearsal"
-      - run: SPAREROOM_PRESSURE=1 SPAREROOM_PROFILE_OUT="$RUNNER_TEMP/container-footprint.jsonl" bash tests/container.sh
+      - run: SPAREROOM_PRESSURE=1 SPAREROOM_PRESSURE_CHUNKS=65 SPAREROOM_PROFILE_OUT="$RUNNER_TEMP/container-footprint.jsonl" bash tests/container.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -42,14 +42,16 @@ truncate -s 4194305 "$SPAREROOM_SOURCE/big.bin"
 expected_chunks=4
 if [[ ${SPAREROOM_PRESSURE:-0} == 1 ]]; then
     export SPAREROOM_PRESSURE_SHA
-    SPAREROOM_PRESSURE_SHA=$(python3 tests/pressure-fixture.py "$SPAREROOM_SOURCE/pressure.bin")
+    export SPAREROOM_PRESSURE_CHUNKS=${SPAREROOM_PRESSURE_CHUNKS:-17}
+    SPAREROOM_PRESSURE_SHA=$(python3 tests/pressure-fixture.py "$SPAREROOM_SOURCE/pressure.bin" \
+        "$SPAREROOM_PRESSURE_CHUNKS")
     # Each small file adds one chunk. Keep the count a multiple of three
     # so rotating through the fixture leaves ordinary replica pairs intact.
     mkdir -m 755 "$SPAREROOM_SOURCE/zz-scrub"
     for n in {1..84}; do
         printf 'Distinct scrub fixture %03d\n' "$n" > "$SPAREROOM_SOURCE/zz-scrub/$n.txt"
     done
-    expected_chunks=105 # 4 ordinary + 17 pressure chunks + 84 scrub chunks
+    expected_chunks=$((4 + SPAREROOM_PRESSURE_CHUNKS + 84))
 fi
 # Ordinary nested folders are fine. A separately mounted directory must
 # fail closed until per-mount source identity tracking exists.
