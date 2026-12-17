@@ -468,6 +468,8 @@ async function operations(alice,roster,pin) {
   assert.equal(offset,firstScan.total);
   const coverage=await alice.textContent('#coverage');
   assert.ok(coverage.includes(coverageBytes+' B in two or more zones'));
+  assert.match(coverage,/Protected at the check: every required object/);
+  assert.match(coverage,/This is not a restore test/);
   assert.match(coverage,/Simulated zone loss/);
   assert.ok(coverage.includes(coverageBytes+' B readable'));
   const exported = alice.waitForEvent('download');
@@ -489,6 +491,7 @@ async function operations(alice,roster,pin) {
   await alice.click('[data-tab=overview]');
   assert.equal(Number(await alice.inputValue('#check-version')),seq);
   assert.match(await alice.textContent('#last-coverage'),new RegExp('Last sampled result for snapshot #'+seq));
+  assert.match(await alice.textContent('#last-coverage'),/Protected at the check/);
   assert.match(await alice.textContent('#last-coverage'),/Run a new check/);
   assert.equal(await alice.getByRole('button',{name:'Download baseline IDs'}).count(),0,
     'A historical summary must not offer a fresh rehearsal baseline');

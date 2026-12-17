@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {addPage, baselineText} from './coverage-progress.mjs';
+import {addPage, baselineText, replicaFloor} from './coverage-progress.mjs';
 
 const page = (n, lost, view = 'signed-view') => ({
   view, total: 18, objects: Array(n).fill({}),
@@ -60,4 +60,19 @@ test('blocks baseline export for weak, duplicate, invalid or oversized observati
   assert.equal(baselineText(across), null);
   const oversized = addPage(null, 0, {...protectedPage(0,16), total:4097});
   assert.equal(oversized.baseline, null);
+});
+
+test('the least replicated signed dependency decides the protection sample', () => {
+  const object = (...zoneIds) => ({zones:zoneIds.length, zoneIds});
+  const inventory = new Map([['chunk',object('A','B','C')], ['metadata',object('B','C')]]);
+  assert.equal(replicaFloor(inventory, 0), 2);
+  inventory.set('metadata',object('B'));
+  assert.equal(replicaFloor(inventory, 0), 1);
+  inventory.set('metadata',object());
+  assert.equal(replicaFloor(inventory, 0), 0);
+  inventory.set('metadata',object('A','A'));
+  assert.equal(replicaFloor(inventory, 0), null);
+  inventory.set('metadata',object('A','B'));
+  assert.equal(replicaFloor(inventory, 1), null);
+  assert.equal(replicaFloor(new Map(), 0), null);
 });

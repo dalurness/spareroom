@@ -8,6 +8,8 @@ Each eligible remote worker checks the encrypted object on disk and its allocati
 
 The browser verifies the signed snapshot inventory and reads authenticated directory and file manifests. A logical range needs its chunk, the file manifest and every directory from the root. Its coverage is the lowest distinct-zone count among these dependencies. Two copies of a 10 MiB file protect 10 MiB. Two files referencing the same 10 MiB chunk represent 20 MiB of logical data. Chunks stay on the workers during this check. An actual restore additionally decrypts the chunks and checks the file digest when present.
 
+A version is labeled **Protected at the check** only if every object in the signed inventory, including metadata, was observed in two or more eligible remote zones and manifests could be checked. **Recoverable at the check** means at least one verified remote copy per required object but not two zones for every object. These labels describe the scan, not a restore or a current guarantee. Incomplete manifest checks cannot produce either label.
+
 A range with no verified path may still exist on an offline host. If a manifest cannot be opened or a range conflicts with the signed inventory, the report flags partial totals and excludes that portion. A missing directory can conceal any number of files. An empty snapshot can legitimately have zero logical bytes. Expand **Replica locations** to see checked hosts and encrypted sizes per object.
 
 ## Losing one zone

@@ -1,4 +1,4 @@
-import {addPage, baselineText} from './coverage-progress.mjs';
+import {addPage, baselineText, replicaFloor} from './coverage-progress.mjs';
 // Served only on the private listener. Never store codes or signed transfers in browser storage.
 const $ = id => document.getElementById(id);
 const wizard = !!$('setup');
@@ -110,7 +110,7 @@ function overview() {
   for (const option of versions.options) option.defaultSelected = option.value === selected;
   return '<div class="stack">' + card('Cluster hosts', '<p class="badge">' + online + ' of 3 voters reachable</p>' +
     note('Two voters must agree to commit a change. Reachability alone cannot confirm agreement. Verify that zones correspond to separate sites.') + nodes) +
-    card('Snapshot health', note('Check remote copies and read encrypted manifests to measure logical file bytes. Offline hosts may hold more copies.') +
+    card('Snapshot health', note('A published version is not proof of current protection. Check remote copies and read encrypted manifests to measure logical file bytes. Offline hosts may hold more copies.') +
       (versions.options.length ? form('coverage', 'Check copies', versions.outerHTML) : 'No published snapshots yet.') +
       '<div id="last-coverage">' + lastCoverage(Number(selected)) + '</div>' +
       '<div id="coverage" aria-live="polite"></div>') + '</div>';
@@ -276,16 +276,23 @@ function rebuildEstimate(objects, lost) {
     'Placement and reservations still need confirmation.';
   return bytes(needed) + ' to copy · ' + bytes(headroom) + ' reported headroom. ' + reason;
 }
+function protectionSample(floor) {
+  return ({
+    0: 'Some required objects had no verified remote copy.',
+    1: 'Recoverable at the check: every required object had a verified remote copy, but some had only one zone.',
+    2: 'Protected at the check: every required object had verified copies in at least two remote zones.',
+  })[floor] ?? 'Protection was not verified for the complete snapshot.';
+}
 function lastCoverage(sequence) {
   const value = lastObservation;
   if (!value || value.sequence !== sequence || value.revision !== state.loaded ||
       state.loaded !== state.revision) return '';
-  const {checked, counts, unknown} = value;
+  const {checked, counts, unknown, floor} = value;
   return note('Last sampled result for snapshot #' + sequence + ' (' +
     escape(new Date(checked * 1000).toLocaleString()) + '): ' +
     bytes(counts[2]) + ' in two or more zones, ' + bytes(counts[1]) + ' in one zone, ' +
     bytes(counts[0]) + ' without a verified copy on the full path.' +
-    (unknown ? ' Partial totals.' : '') + ' Run a new check for current observations.');
+    (unknown ? ' Partial totals.' : '') + ' ' + protectionSample(floor) + ' Run a new check for current observations.');
 }
 
 async function check() {
@@ -314,7 +321,8 @@ async function check() {
   const {bytes: counts, readable, unknown} = await inspectCoverage(sequence, objects, zones);
   if (epoch !== scanEpoch) return;
   scan = progress;
-  lastObservation = {sequence, revision:state.loaded, checked, counts, unknown};
+  const floor = replicaFloor(objects, unknown);
+  lastObservation = {sequence, revision:state.loaded, checked, counts, unknown, floor};
   $('last-coverage').replaceChildren(); // The fresh, detailed result follows.
   const zoneName = zone => {
     const names = state.members.filter((member, i) => state.zones[i] === zone && !member.zone).map(m => m.name);

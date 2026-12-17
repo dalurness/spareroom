@@ -38,3 +38,16 @@ export function baselineText(scan) {
   if (!scan?.baseline || scan.checked !== scan.total || scan.baseline.size !== scan.total) return null;
   return [...scan.baseline].sort().join('\n') + '\n';
 }
+
+// Called after the complete object map has been matched to the signed inventory.
+export function replicaFloor(objects, unknownManifests) {
+  if (unknownManifests || !objects.size) return null;
+  let floor = 2;
+  for (const {zones, zoneIds} of objects.values()) {
+    if (!count(zones) || !Array.isArray(zoneIds) || zoneIds.length !== zones ||
+        zoneIds.some(zone => typeof zone !== 'string' || !zone) ||
+        new Set(zoneIds).size !== zones) return null;
+    floor = Math.min(floor, zones);
+  }
+  return floor;
+}
