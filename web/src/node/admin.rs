@@ -191,6 +191,8 @@ fn invoke(args: &[&str], payload: Option<&str>) -> io::Result<String> {
             "Drain incomplete. Check voter capacity and preview again."
         } else if message.contains("duplicate") {
             "Duplicate login, key or endpoint."
+        } else if message.contains("invitation lifetime") {
+            "Choose an invitation lifetime from 1 to 1440 minutes."
         } else if message.contains("invitation") {
             "This invitation is invalid, expired, used or revoked."
         } else {
@@ -465,7 +467,10 @@ pub fn operate(node: Option<&Node>, v: &Value) -> io::Result<Value> {
         "install" if building && phase["phase"] == "claimed" => {
             invoke(&["install"], Some(data()?))?
         }
-        "invite" if live || (founder && building) => invoke(&["invite", name()?], None)?,
+        "invite" if live || (founder && building) => match v.get("minutes") {
+            Some(_) => invoke(&["invite", name()?, text("minutes")?], None)?,
+            None => invoke(&["invite", name()?], None)?,
+        },
         "revoke" if live || (founder && building) => invoke(&["revoke", pin()?], None)?,
         "approve" if live || (founder && building) => invoke(&["approve", pin()?], Some(data()?))?,
         "seal" if building && founder => {

@@ -152,6 +152,25 @@ try {
   const founder = pages[0];
   await submit(founder, 'found');
   const pin = await founder.textContent('#cluster-pin');
+  if (contender && !pairing) {
+    const started = Math.floor(Date.now() / 1000);
+    await founder.selectOption('#do-invite [name=minutes]','1');
+    await submit(founder,'invite',{name:'bob'});
+    const payload = await transfer(founder);
+    const deadline = JSON.parse(payload).ticket.data.expires;
+    assert.ok(deadline >= started+60 && deadline <= Math.ceil(Date.now()/1000)+60,
+      'The issuer signed the short deadline');
+    await submit(contender,'claim',{pin,payload});
+    const early = {pin:await contender.textContent('#device-pin'),payload:await transfer(contender)};
+    // All disposable containers share the runner's wall clock. Wait for
+    // the signed deadline rather than altering the application clock.
+    await wait(Math.max(0,deadline*1000-Date.now())+500);
+    await submit(pages[1],'claim',{pin,payload},true);
+    assert.match(await pages[1].textContent('#message'),/invalid, expired, used or revoked/);
+    await submit(founder,'approve',early,true);
+    assert.match(await founder.textContent('#message'),/invalid, expired, used or revoked/);
+    console.log('The expired invitation rejected both a late claim and approval of an earlier claim.');
+  }
   for (let i=1; i<initial; i++) {
     const member = pages[i];
     await submit(founder, 'invite', {name:hosts[i]});

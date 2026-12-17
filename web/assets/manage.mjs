@@ -50,8 +50,11 @@ function invitations() {
     '<div class="worker"><span>' + escape(t.name) + '<br><small>' +
     (t.approved ? 'Approved' : 'Expires ' + new Date(t.expires * 1000).toLocaleString()) +
     '</small></span><button data-revoke="' + escape(t.id) + '">Revoke</button></div>').join('');
-  return card('Invite a member', note('Send each invitation privately. It expires in 24 hours and is shown once. Share the cluster fingerprint separately.') +
-    form('invite', 'Create invitation', login) + tickets) +
+  return card('Invite a member', note('Send each invitation privately. The default is 24 hours. Choose a shorter lifetime when the recipient is ready. The invitation is shown once. Share the cluster fingerprint separately.') +
+    form('invite', 'Create invitation', login +
+      '<label>Expires after<select name="minutes"><option value="1440" selected>24 hours</option>' +
+      '<option value="60">1 hour</option><option value="15">15 minutes</option>' +
+      '<option value="1">1 minute</option></select></label>') + tickets) +
     card('Approve a device', form('approve', 'Approve claim', transfer('Claim', 'Device')));
 }
 function setup() {

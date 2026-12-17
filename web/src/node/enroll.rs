@@ -629,6 +629,19 @@ fn ticket_path(key: &[u8; 32]) -> String {
     format!("/state/invites/{}", hex(key))
 }
 
+fn invitation_deadline(at: u64, minutes: Option<&str>) -> io::Result<u64> {
+    let minutes = match minutes {
+        None => 1440,
+        Some(value) => value.parse::<u64>().unwrap_or(0),
+    };
+    if !(1..=1440).contains(&minutes) {
+        return Err(io::Error::other(
+            "invitation lifetime must be from 1 to 1440 minutes",
+        ));
+    }
+    at.checked_add(minutes * 60).ok_or_else(invalid)
+}
+
 pub fn cli(args: &[String]) -> io::Result<ExitCode> {
     let get = |i: usize| {
         args.get(i)
@@ -842,7 +855,7 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
                     let ticket = sign(Invite {
                         root,
                         name: name.into(),
-                        expires: now()? + 86400,
+                        expires: invitation_deadline(now()?, args.get(2).map(String::as_str))?,
                         challenge,
                         author: (local != 0).then_some(local),
                     })?;
@@ -970,6 +983,17 @@ mod tests {
         assert!(!invite.matches_recipient_at("carol", 99));
         assert!(!invite.matches_recipient_at("bob", 100));
         assert!(!invite.matches_recipient_at("bob", 101));
+    }
+
+    #[test]
+    fn invitation_lifetime_can_only_shorten_the_default() {
+        assert_eq!(invitation_deadline(100, None).unwrap(), 86500);
+        assert_eq!(invitation_deadline(100, Some("1")).unwrap(), 160);
+        assert_eq!(invitation_deadline(100, Some("1440")).unwrap(), 86500);
+        for value in ["0", "1441", "-1", "", "sixty"] {
+            assert!(invitation_deadline(100, Some(value)).is_err());
+        }
+        assert!(invitation_deadline(u64::MAX, Some("1")).is_err());
     }
 
     #[test]
