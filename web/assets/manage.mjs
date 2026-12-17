@@ -331,6 +331,7 @@ async function check() {
   const rows = [...objects.values()];
   output.innerHTML = '<h3>Snapshot #' + sequence + '</h3>' + note('Remote checks from ' +
     new Date(firstCheck * 1000).toLocaleTimeString() + ' to ' + new Date(checked * 1000).toLocaleString() + '.') +
+    '<p id="protection-sample" class="muted">' + protectionSample(floor) + ' This is not a restore test.</p>' +
     '<p><strong>' + bytes(counts[2]) + '</strong> in two or more zones · ' + bytes(counts[1]) +
     ' in one zone · ' + bytes(counts[0]) + ' with no verified copy on the full path</p>' +
     (unknown ? note('Partial totals. Unknown size for ' + unknown + ' unreadable manifests or invalid ranges.') : '') +
