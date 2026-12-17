@@ -596,9 +596,10 @@ try {
   assert.ok(dependencies.some(dep=>dep.kind===2),'Baseline must include metadata');
   writeFileSync(baseline,dependencies.map(dep=>dep.id).sort().join('\n')+'\n',{flag:'wx'});
   const inventoryArgs=['exec','-T','node','find','/storage/chunks','/storage/metadata','-type','f'];
+  const reportScript=readFileSync(new URL('./rehearsal_inventory.sh',import.meta.url),'utf8');
   const collectReports=phase=>[2,3].map(i=>{
     const report=resolve('target',prefix,hosts[i]+'-'+phase+'.sha256');
-    const bytes=compose(i,[...inventoryArgs,'-exec','sha256sum','{}','+']).stdout;
+    const bytes=compose(i,['exec','-T','node','sh','-s'],reportScript).stdout;
     writeFileSync(report,bytes,{flag:'wx'});
     return report;
   });

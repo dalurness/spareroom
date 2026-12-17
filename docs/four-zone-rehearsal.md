@@ -68,8 +68,7 @@ After A reports **Complete**, record the snapshot number. In **Manage → Overvi
 (
     set -eC
     umask 077
-    sr_compose exec -T node find /storage/chunks /storage/metadata -type f \
-        -exec sha256sum '{}' + > worker-c.sha256
+    sr_compose exec -T node sh -s < tests/rehearsal_inventory.sh > worker-c.sha256
 )
 ```
 
@@ -85,7 +84,7 @@ Bring the two reports and `baseline.ids` together privately. Compare each surviv
 python3 tests/rehearsal_evidence.py baseline.ids worker-c.sha256 worker-d.sha256
 ```
 
-The comparison requires every original ID in **both** reports, and requires every reported live file to hash to its name in the correct shard. Quarantine does not count. Other verified objects are reported but do not substitute for missing ones. The checker cannot determine whether the reports came from separate machines; the operators must record that evidence, the browser checksum comparisons and the voter state separately. If repair stalls, record the missing object, available bytes, peer status and the error. Don't reset or re-enroll a host to get a passing result.
+The comparison requires every original ID in **both** reports, and requires every reported live file to hash to its name in the correct shard. The collector skips only reserved writer staging names in canonical shards; those are not installed copies. Quarantine does not count. Other verified objects are reported but do not substitute for missing ones. The checker cannot determine whether the reports came from separate machines; the operators must record that evidence, the browser checksum comparisons and the voter state separately. If repair stalls, record the missing object, available bytes, peer status and the error. Don't reset or re-enroll a host to get a passing result.
 
 ## 4. Reconnect and record the result
 

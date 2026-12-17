@@ -1,6 +1,7 @@
 import contextlib
 import hashlib
 import io
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -53,6 +54,25 @@ class RehearsalEvidenceTest(unittest.TestCase):
                 self.c.write_text(valid + line)
                 with self.assertRaises(ValueError):
                     self.verify()
+
+    def test_inventory_skips_only_reserved_temporaries_and_hashes_live_files(self):
+        root = self.baseline.parent / "storage"
+        for kind, text in (("chunks", "one"), ("metadata", "two")):
+            item = digest(text)
+            shard = root / kind / item[:2]
+            shard.mkdir(parents=True)
+            (shard / item).write_text(text)
+            (shard / ".tmpAbC123").write_text("in flight")
+            (shard / ".tmp-operator").write_text("not reserved")
+        report = subprocess.check_output(
+            ["sh", Path(__file__).with_name("rehearsal_inventory.sh"), root], text=True,
+        ).replace(str(root), "/storage")
+        self.assertNotIn(".tmpAbC123", report)
+        self.assertEqual(report.count(".tmp-operator"), 2)
+        with self.assertRaisesRegex(ValueError, "non-serving path"):
+            rehearsal_evidence.verified_ids(report.splitlines(), "C")
+        live = [line for line in report.splitlines() if not line.endswith(".tmp-operator")]
+        self.assertEqual(rehearsal_evidence.verified_ids(live, "C"), {self.one, self.two})
 
     def test_cannot_reuse_one_evidence_file(self):
         with self.assertRaisesRegex(ValueError, "separate evidence"):
