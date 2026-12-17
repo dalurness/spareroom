@@ -92,7 +92,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Configure per-host upload and download limits and time real replicated writes and restores.
 - [x] Verify [signed physical zone changes](docs/zone-changes.md) and historical reads in the dashboard.
 - [x] [Balance healthy copies](docs/storage-reconciliation.md) from non-voters to eligible voters after sustained spare capacity. General balancing between arbitrary workers remains open.
-- [ ] Gate releases on committed placement decisions. Exercise partitions, lost voting majority, stale releases, interrupted writes and returning peers.
+- [ ] Gate releases on committed placement decisions. Exercise partitions, lost voting majority, stale releases, interrupted writes and returning peers. The [live network partition drill](https://github.com/dalurness/spareroom/actions/runs/50133906272) preserved every outgoing object with two still-running voters cut off; after reconnect it verified each release left two matching copies.
 - [x] [Verify manual drain preserves on-disk ciphertext under a minority](https://github.com/dalurness/spareroom/actions/runs/49854666198), then completes once voters return. This does not authorize general post-partition cleanup.
 - [x] [Verify every required chunk and metadata digest](https://github.com/dalurness/spareroom/actions/runs/49955559837) on both survivors, before and after a peer returns with the source still gone. The Docker zones share one machine.
 

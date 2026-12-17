@@ -572,6 +572,24 @@ mod tests {
         assert!(receiver.receive(rig.claim, Unread).is_err());
         assert!(receiver.release(rig.claim).is_err());
         assert!(receiver.inventory()?.files.is_empty());
+
+        // Reinstall identical ciphertext under a fresh transfer and generation.
+        // A retained old decision must not unlink this newly committed copy.
+        let next = Receipt {
+            transfer: [4; 16],
+            allocation_generation: 9,
+            ..rig.claim
+        };
+        let signed = receiver.receive(next, DATA)?;
+        drop(receiver);
+        let receiver = rig.reopen()?;
+        assert!(matches!(
+            receiver.release(rig.claim),
+            Err(ReceiveError::Conflict)
+        ));
+        assert_eq!(receiver.resume(next)?, signed);
+        let (kind, id) = object(next);
+        assert_eq!(fs::read(receiver.store.object_path(kind, id))?, DATA);
         Ok(())
     }
 
