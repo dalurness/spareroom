@@ -61,6 +61,7 @@ jobs:
       - run: SPAREROOM_UPGRADE_FROM=spareroom:upgrade-from node tests/multihost.mjs
       - run: node tests/dashboard.mjs
       - run: node tests/dashboard.mjs --zone-change
+      - run: node tests/dashboard.mjs --devices
       - run: node tests/dashboard.mjs --majority-loss
       - run: node tests/dashboard.mjs --majority-loss --fresh-voter
       - name: Package and reload the tested host image

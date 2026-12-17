@@ -21,6 +21,8 @@ struct Preferences {
     #[serde(default)]
     balance: bool,
     #[serde(default)]
+    smooth: bool,
+    #[serde(default)]
     upload: u64,
     #[serde(default)]
     download: u64,
@@ -54,11 +56,24 @@ pub fn quota() -> io::Result<u64> {
         .unwrap_or(max)
         .min(max))
 }
-pub fn balancing() -> bool {
-    PREFS
-        .get()
-        .is_some_and(|p| p.lock().is_ok_and(|c| c.balance))
-        && DRAIN.lock().is_ok_and(|d| d.as_deref() != Some("Running"))
+#[test]
+fn quota_opt_in_does_not_authorize_healthy_moves() {
+    let old: Preferences =
+        serde_json::from_str(r#"{"quota":12,"interval":60,"balance":true}"#).unwrap();
+    assert!(old.balance && !old.smooth);
+    let healthy = Preferences {
+        smooth: true,
+        ..Preferences::default()
+    };
+    let saved: Preferences =
+        serde_json::from_slice(&serde_json::to_vec(&healthy).unwrap()).unwrap();
+    assert!(saved.smooth && !saved.balance);
+}
+pub fn balancing(healthy: bool) -> bool {
+    PREFS.get().is_some_and(|p| {
+        p.lock()
+            .is_ok_and(|c| if healthy { c.smooth } else { c.balance })
+    }) && DRAIN.lock().is_ok_and(|d| d.as_deref() != Some("Running"))
         && !reloading()
 }
 pub fn bandwidth(upload: bool) -> u64 {
@@ -93,6 +108,7 @@ fn configure(v: &Value) -> io::Result<()> {
             quota: Some(quota),
             interval: Some(interval),
             balance: v["balance"] == true,
+            smooth: v["smooth"] == true,
             upload: rate(&v["upload"])?,
             download: rate(&v["download"])?,
         }
@@ -131,7 +147,7 @@ pub fn receive_roster(data: &[u8], loaded: u64) -> io::Result<()> {
     }
     Ok(())
 }
-fn reload() -> io::Result<()> {
+pub(super) fn reload() -> io::Result<()> {
     RELOADING.store(true, Ordering::Release);
     if DRAIN.lock().map_err(|_| invalid())?.as_deref() == Some("Running") || !http::idle() {
         RELOADING.store(false, Ordering::Release);
@@ -209,6 +225,7 @@ fn detail(node: Option<&Node>) -> io::Result<Value> {
         info["upload"] = json!(prefs.upload);
         info["download"] = json!(prefs.download);
         info["balance"] = json!(prefs.balance);
+        info["smooth"] = json!(prefs.smooth);
         info["balanceStatus"] = peer::balance_status()?;
         info["custom"] = json!(prefs.interval.is_some());
         info["drain"] = json!(*DRAIN.lock().map_err(|_| invalid())?);
@@ -373,7 +390,7 @@ fn coverage(node: &Node, v: &Value) -> io::Result<Value> {
         json!({"view":view,"total":total,"objects":checks,"zone_loss":loss,"short_page":short_page,"started":started,"checked":now()?}),
     )
 }
-fn send_roster(node: &Node) -> io::Result<Value> {
+pub(super) fn send_roster(node: &Node) -> io::Result<Value> {
     let data = dashboard::export()?;
     let group = enroll::roster()?;
     let mut failed = vec![];

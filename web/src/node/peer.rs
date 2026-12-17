@@ -331,6 +331,12 @@ pub(super) struct StorageObservation {
     corrupt: u64,
     unexpected: u64,
 }
+#[derive(Default)]
+struct HealthySweep {
+    source: usize,
+    page: RepairCursor,
+    stable: drain::Stability,
+}
 
 struct Worker {
     nodes: Nodes,
@@ -368,14 +374,25 @@ impl Worker {
 
     // Move at most one published allocation per pass. Exclude staging
     // bytes from the trigger so temporary writes don't force evacuation.
-    fn balance(&self, cursor: &mut BalanceCursor) -> io::Result<()> {
+    fn balance(&self, cursor: &mut BalanceCursor, healthy: &mut HealthySweep) -> io::Result<()> {
         let net = &self.nodes[0].net;
         let quota = self.quota.load(Ordering::Acquire);
-        if !admin::balancing() || !pressure(true, self.volume.sample()?.occupied, quota) {
+        let used = self.volume.sample()?.occupied;
+        if !pressure(admin::balancing(false), used, quota) {
             *cursor = BalanceCursor::default();
             BALANCE.lock().unwrap().1.clear();
+            if used > 0
+                && used <= quota
+                && !net.voters.contains(&self.slot)
+                && admin::balancing(true)
+            {
+                self.smooth(healthy, used, quota)?;
+            } else {
+                *healthy = HealthySweep::default();
+            }
             return Ok(());
         }
+        *healthy = HealthySweep::default();
         if net.voters.contains(&self.slot) {
             BALANCE.lock().unwrap().1 =
                 "A voter cannot release protected copies. Increase capacity or replace this voter."
@@ -434,7 +451,7 @@ impl Worker {
         let _guard = admin::exclusive()?;
         if seq <= retention::expired(node)
             || !pressure(
-                admin::balancing(),
+                admin::balancing(false),
                 self.volume.sample()?.occupied,
                 self.quota.load(Ordering::Acquire),
             )
@@ -450,6 +467,72 @@ impl Worker {
         let mut state = BALANCE.lock().unwrap();
         state.0 += 1;
         state.1 = "Rebalancing toward the local quota.".into();
+        Ok(())
+    }
+    // Visit one history page per tick. Only probe voters for one local
+    // allocation, even if many dependencies were duplicated across pages.
+    fn smooth(&self, sweep: &mut HealthySweep, used: u64, quota: u64) -> io::Result<()> {
+        let node = &self.nodes[sweep.source];
+        sweep.page.begin(node.count() as u64);
+        let seq = sweep.page.sequence;
+        if !node.eligible(self.slot) || seq <= retention::expired(node) {
+            sweep.source = (sweep.source + 1) % self.nodes.len();
+            sweep.page = RepairCursor::default();
+            return Ok(());
+        }
+        let page = node.page(seq)?;
+        let deps = &page.index.dependencies;
+        let mut budget = REPAIR_OBJECTS_PER_TICK;
+        while budget > 0 {
+            let range = sweep.page.take(deps.len(), &mut 1);
+            if sweep.page.sequence == 0 {
+                sweep.source = (sweep.source + 1) % self.nodes.len();
+            }
+            let Some(object) = deps[range].first() else {
+                break;
+            };
+            let dep = object.dep()?;
+            let claim = history::claim(node, self.slot, dep)?;
+            if self.resume(node, dep)?.is_empty() {
+                sweep.stable.ready(claim.transfer, None, Instant::now());
+                if sweep.page.sequence != seq {
+                    break;
+                }
+                budget -= 1;
+                continue;
+            }
+            let proposal = drain::plan(node, seq, object, used, quota);
+            let ready = sweep.stable.ready(
+                claim.transfer,
+                proposal.as_ref().ok().copied().flatten(),
+                Instant::now(),
+            );
+            proposal?;
+            let Some(plan) = ready else { break };
+            let _guard = admin::exclusive()?;
+            if !admin::balancing(true)
+                || quota != self.quota.load(Ordering::Acquire)
+                || drain::plan(node, seq, object, self.volume.sample()?.occupied, quota)?
+                    != Some(plan)
+            {
+                break;
+            }
+            drain::protect_with(&self.nodes, node, seq, object, self.slot, &plan.keepers)?;
+            self.receiver
+                .lock()
+                .map_err(|_| invalid())?
+                .release(claim)
+                .map_err(io::Error::other)?;
+            let mut state = BALANCE.lock().unwrap();
+            state.0 += 1;
+            state.1 = if plan.excess {
+                "Removed a verified excess copy."
+            } else {
+                "Moved a copy to a less full voter."
+            }
+            .into();
+            break;
+        }
         Ok(())
     }
     fn reclaim(&self, node: &Node) -> io::Result<()> {
@@ -873,10 +956,14 @@ pub(super) fn serve(nodes: Nodes) -> io::Result<()> {
             if worker.nodes[0].net.local.is_some() {
                 scope.spawn(|| {
                     let mut cursor=BalanceCursor::default();
+                    let mut healthy=HealthySweep::default();
                     loop {
                         std::thread::sleep(Duration::from_secs(10));
                         retention::process(&worker.nodes[worker.slot]);
-                        if worker.balance(&mut cursor).is_err() {
+                        if !admin::balancing(false) && !admin::balancing(true) {
+                            healthy=HealthySweep::default();
+                            cursor=BalanceCursor::default();
+                        } else if worker.balance(&mut cursor,&mut healthy).is_err() {
                             let message="Waiting for two eligible voter copies, quota and agreement. Retrying automatically.";
                             BALANCE.lock().unwrap().1=message.into();
                         }

@@ -200,6 +200,8 @@ function storage() {
       ['upload','download'].map(k => field(k,k === 'upload' ? 'Upload limit' : 'Download limit','type="number" min="0" max="1048576" value="' + state[k] + '"')).join('') +
       '<label class="choice"><input name="balance" type="checkbox" ' + (state.balance ? 'checked' : '') + '>Automatically rebalance when over quota</label>' +
       note('A non-voter can release one allocation per pass after two voters verify replacement copies. Zero quota requests a full drain when enabled.') +
+      '<label class="choice"><input name="smooth" type="checkbox" ' + (state.smooth ? 'checked' : '') + '>Balance healthy copies and remove verified excess copies</label>' +
+      note('Within quota, a non-voter waits at least six hours before moving a copy to a less full voter or releasing an extra copy. Two voters must verify the bytes and a majority must approve.') +
       note('Moved since startup · ' + state.balanceStatus.moved + '. ' + escape(state.balanceStatus.message))) +
     (custom ? form('defaults', 'Use Docker defaults', '', '') : '')) +
     retention() + (voters.includes(local) ? card('Protected voter', note('Replace this voter before draining or retiring it.')) :
@@ -414,6 +416,7 @@ async function apply(action, data) {
   }
   if (action === 'save') {
     data.balance = data.balance === 'on';
+    data.smooth = data.smooth === 'on';
     data.quota = Number(data.quota);
     for (const k of ['upload','download']) {
       data[k] = Number(data[k]);

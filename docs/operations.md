@@ -37,11 +37,13 @@ A replacement preserves the three-voter group size. It does not restore lost dat
 
 ## Rebalance contributed storage
 
+A separate [healthy copy setting](storage-reconciliation.md#healthy-copies-and-excess-replicas) allows a non-voter within quota to move a copy to a less full voter or release an extra copy after at least six hours of matching observations. It is off by default.
+
 In **Manage → Storage**, set the quota and opt into **Automatically rebalance when over quota**. The default is off. On a non-voter, a background pass attempts one published allocation at a time when occupied bytes exceed the quota. At zero, enabling the option requests a full drain. The worker waits at least ten seconds between attempts and uses the [same replacement checks as a manual drain](#drain-contributed-storage). Refresh to see the count since startup and any blocking condition. Disable the option to stop future attempts.
 
 **Manage → Storage → Local contribution** shows this host’s exact disk charges separately from logical backup size: stored files and directories plus temporary writes, alongside the quota and filesystem space available. Charges account for logical or allocated size, whichever is greater for each entry. Available space is for the whole filesystem, not a promise of writable quota. The active reservation total includes allocation overhead and can overlap temporary writes. Do not add it to the displayed storage charge. It can be unavailable while admission is scanning the filesystem and does not measure upload progress. A zero quota stops new storage admission; it does not remove existing bytes. The snapshot is taken when the screen loads or you select Refresh.
 
-Current voters keep protected copies. If a voter needs to shrink, first replace it or add storage. Unverified files, quarantine, staging and filesystem overhead can leave a host over quota. The quota-migration scan checks up to eight snapshot pages and 64 allocation references across all sources per pass. It resumes on the next pass and attempts at most one move. Full-volume accounting and the network checks for that move can still take time. Spare capacity on a new host also affects where new uploads go. Equalizing existing healthy copies across hosts remains open.
+Current voters keep protected copies. If a voter needs to shrink, first replace it or add storage. Unverified files, quarantine, staging and filesystem overhead can leave a host over quota. Quota migration checks at most eight snapshot pages and 64 allocation references per pass, attempting at most one move. Full-volume accounting and network checks can still take time. Spare capacity on a new host also affects where new uploads go. Healthy balancing moves non-voter allocations to eligible voters. It cannot equalize utilization across every host.
 
 ## Limit peer bandwidth
 
@@ -81,7 +83,7 @@ Here Eve joins as an ordinary member. The limit is 32 slots including retired de
 2. On any running member run `sr_live invite eve > eve.invite`. Share the invitation privately and verify the cluster fingerprint on an independent channel. The ticket expires in 24 hours. To cancel before approval use `sr_live revoke INVITATION_ID`. The invitation alone grants no access.
 3. On Eve's machine run `sr_node claim CLUSTER_FINGERPRINT < eve.invite > eve.claim`. Send the signed claim back. The initiating member verifies the 64-character device fingerprint with Eve separately.
 4. On the initiating member run `sr_live approve DEVICE_FINGERPRINT < eve.claim > next.roster`. The command records the claim, commits the roster addition and installs it on the initiating member. Keep the command's diagnostic output separate from the roster.
-5. [Apply the roster](#apply-the-roster) to existing members. On Eve's machine use `sr_node install < next.roster` and `sr_compose up -d --no-build`. Create her account privately with her own setup code.
+5. [Apply the roster](#apply-the-roster) to existing members. On Eve's machine use `sr_node install < next.roster` and `sr_compose up -d --no-build`. Use her private setup code to create a new account or [pair with an existing one](devices.md).
 
 ## Apply the roster
 
@@ -110,7 +112,7 @@ sr_live move MOVE_FINGERPRINT < eve.move > next.roster
 
 Apply the roster everywhere. The moving host needs its staged private key. For hardware replacement, stop the old service before copying the **current, complete** state volume and storage directory to the replacement over a secure channel. Preserve ownership and permissions. Restore the read-only source mount, configure the new bind address and start the replacement with its transferred volumes. Never run both copies, restore an earlier voter database or initialize the replacement from scratch under an existing identity. Use the separate [signed zone change](zone-changes.md) for a physical site change. The move stages fresh key material before approval. Older private keys can remain in the state volume, which must stay protected. After cutover verify that only the new host is running.
 
-A lost state volume cannot sign a move. For a lost non-voter, recover its old snapshots through another trusted host and enroll a fresh device under a new name. Preserve old history. The new account has separate credentials and history. For a lost voting machine, [replace its voting role](#replace-one-voter) before retirement.
+A lost state volume cannot sign a move. [Pair a replacement](devices.md) under a fresh device name with the original owner's passphrase and a voter majority. For a lost voting machine, [replace its voting role](#replace-one-voter) first.
 
 ## Change a passphrase
 

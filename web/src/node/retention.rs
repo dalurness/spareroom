@@ -32,6 +32,8 @@ impl Policy {
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Plan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<String>,
     pub through: u64,
     pub preview_tip: u64,
     pub revision: u64,
@@ -70,11 +72,12 @@ fn exclusive<T: Ord>(old: Vec<T>, keep: Vec<T>) -> BTreeSet<T> {
 pub fn unused(node: &Node, through: u64) -> io::Result<BTreeMap<String, (u64, Dependency)>> {
     let mut old = BTreeMap::new();
     let mut live = vec![];
-    let pages = node.history.lock().map_err(|_| invalid())?;
-    if through >= pages.len() as u64 {
+    let count = node.count();
+    if through >= count as u64 {
         return Err(invalid());
     }
-    for (index, page) in pages.iter().enumerate() {
+    for index in 0..count {
+        let page = node.page(index as u64 + 1)?;
         for o in &page.index.dependencies {
             if index < through as usize {
                 old.insert(o.id.clone(), (index as u64 + 1, o.dep()?));
@@ -83,13 +86,16 @@ pub fn unused(node: &Node, through: u64) -> io::Result<BTreeMap<String, (u64, De
             }
         }
     }
+    if node.count() != count {
+        return Err(invalid());
+    }
     let ids = exclusive(old.keys().cloned().collect(), live);
     old.retain(|id, _| ids.contains(id));
     Ok(old)
 }
 impl Plan {
     pub fn verify(&self, node: &Node, key: VerifyingKey) -> io::Result<()> {
-        let message = if let Some(policy) = &self.policy {
+        let mut message = if let Some(policy) = &self.policy {
             if !policy.permits(self.through, self.preview_tip, self.created)
                 || !(60..=31_536_000).contains(&self.grace)
                 || (self.preview_tip > 0
@@ -120,6 +126,15 @@ impl Plan {
                 self.grace
             )
         };
+        if let Some(device) = &self.device {
+            if *device != hex(&node.scope.source) {
+                return Err(invalid());
+            }
+            message.push(':');
+            message.push_str(device);
+        } else if node.owner_slot() != node.namespace {
+            return Err(invalid());
+        }
         key.verify_strict(
             message.as_bytes(),
             &Signature::from_bytes(&fixed(&self.proof)?),

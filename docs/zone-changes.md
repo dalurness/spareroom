@@ -13,4 +13,4 @@ Each zone edit starts a placement epoch identified by the roster revision. A sna
 
 A moved worker rechecks an existing eligible allocation on disk and can issue a receipt under the new zone revision. A single journal transaction creates the new generation and fences the earlier one. The ciphertext stays in place. This needs journal headroom. Missing, corrupt, stale and unreachable copies cannot increase verified coverage. Quorum replay rejects delayed snapshot proposals with an obsolete placement epoch. A source with an interrupted capture keeps the original candidate until it recovers its committed decision or two voters confirm the old epoch has passed without that candidate. A superseded candidate stays in the private history directory.
 
-Earlier software cannot consume a roster containing a zone edit. Complete the software rollout before editing zones. Zone changes do not enroll a second device under an account or replace a lost source signing key.
+Earlier software cannot consume a roster containing a zone edit. Complete the software rollout before editing zones. Use [device pairing](devices.md) to enroll another device or replace a lost source.

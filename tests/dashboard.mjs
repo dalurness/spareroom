@@ -1,8 +1,8 @@
 // Exercise the shipped UI and storage with disposable local volumes and distinct signing keys.
 import assert from 'node:assert/strict';
 import {execFileSync,spawnSync} from 'node:child_process';
-import {createHash,randomBytes} from 'node:crypto';
-import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
+import {createHash, randomBytes} from 'node:crypto';
+import {mkdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {setTimeout as wait} from 'node:timers/promises';
 import {chromium} from 'playwright-core';
@@ -21,20 +21,26 @@ const fresh = process.argv.includes('--fresh-voter');
 const zoneChange = process.argv.includes('--zone-change');
 const survivor = fresh ? 2 : 0;
 const image = process.env.SPAREROOM_TEST_IMAGE || 'spareroom:host';
-const initial = disaster && !fresh ? 5 : 4;
+const pairing = process.argv.includes('--devices');
+const initial = (disaster && !fresh) || pairing ? 5 : 4;
 const projects = [];
 const secret = () => randomBytes(32).toString('hex');
 const codes = hosts.map(secret);
 const passwords = hosts.map(secret);
-const port = fresh ? 20700 : disaster ? 19700 : process.argv.includes('--zone-change') ? 21700 : 18700;
+const port = pairing ? 22700 : fresh ? 20700 : disaster ? 19700 : process.argv.includes('--zone-change') ? 21700 : 18700;
 const origin = (i, recovery = false) => 'http://localhost:' + ((recovery ? port+200 : port) + i);
 const address = i => prefix + i + '-node-1';
 const source = i => resolve('target', prefix, hosts[i]);
+const extra = resolve('target', prefix, 'extra');
+const override = resolve('target', prefix, 'extra.json');
 const docker = (args, env = {}) => execFileSync('docker', args, {
   env:{...process.env,...env}, encoding:'utf8', timeout:90000, stdio:['ignore','pipe','pipe'],
 });
 function compose(i, ...args) {
-  docker(['compose','-p',prefix+i,'-f','compose.host.yaml','-f','compose.volume.yaml','-f','compose.recovery.yaml',...args], {
+  const nested = pairing && i === 4;
+  docker(['compose','-p',prefix+i,'-f','compose.host.yaml','-f','compose.volume.yaml','-f','compose.recovery.yaml',
+    ...(nested ? ['-f',override] : []), ...args], {
+    SPAREROOM_SOURCE_MOUNTS:nested ? 'photos' : '',
     SPAREROOM_SOURCE:source(i), SPAREROOM_BIND:'127.0.0.1', SPAREROOM_IMAGE:image,
     SPAREROOM_RECOVERY_PORT:String(port+200+i), SPAREROOM_RECOVERY_ORIGIN:origin(i,true),
     SPAREROOM_PORT:String(port+i), SPAREROOM_PEER_PORT:String(port+100+i), SPAREROOM_INTERVAL:'0',
@@ -114,6 +120,14 @@ try {
     mkdirSync(source(i),{recursive:true});
     writeFileSync(source(i)+'/dashboard.txt', 'Synthetic browser setup ' + hosts[i]);
     if (i===4) writeFileSync(source(i)+'/shared.txt','retained shared chunk');
+    if (pairing && i===4) {
+      mkdirSync(source(i)+'/photos');
+      mkdirSync(extra);
+      writeFileSync(extra+'/image.txt','independent source');
+      writeFileSync(override, JSON.stringify({services:{node:{volumes:[
+        {type:'bind',source:extra,target:'/backup/photos',read_only:true,bind:{create_host_path:false}}
+      ]}}}));
+    }
     projects.unshift(i);
     compose(i,'up','-d','--no-build');
     let ready = false;
@@ -162,10 +176,11 @@ try {
       await submit(founder, 'approve', claim);
     }
   }
-  for (const i of [0,2,3]) await founder.check('[name=voters][value='+hosts[i]+']');
+  const voters = pairing ? [2,3,4] : [0,2,3];
+  for (const i of voters) await founder.check('[name=voters][value='+hosts[i]+']');
   await submit(founder, 'seal');
   const roster = await transfer(founder);
-  assert.deepEqual(JSON.parse(roster).data.voters,[0,2,3]);
+  assert.deepEqual(JSON.parse(roster).data.voters,voters);
   const tampered = JSON.parse(roster);
   tampered.data.voters = [0,1,2];
   await submit(pages[1], 'install', {payload:JSON.stringify(tampered)}, true);
@@ -190,6 +205,8 @@ try {
       compose(4,'stop','-t','1','node');
     }
     await majorityLoss(alice,roster,pin);
+  } else if (pairing) {
+    await deviceLifecycle();
   } else if (zoneChange) {
     await alice.click('#manage');
     await alice.click('[data-tab=membership]');
@@ -223,6 +240,77 @@ try {
 } finally {
   await browser.close();
   for (const i of projects) compose(i,'down','--volumes','--timeout','1');
+}
+
+async function deviceLifecycle() {
+  async function pair(slot, replace = '', reject = false) {
+    const p = await browser.newPage();
+    await p.goto(origin(slot));
+    await p.click('#continue');
+    await p.click('#pair');
+    await p.fill('#code', codes[slot]);
+    await p.fill('#user', 'alice');
+    await p.fill('#pass', passwords[0]);
+    await p.fill('#replaceDevice', replace);
+    await p.click('#submit');
+    if (reject) {
+      await p.locator('#message').filter({hasText:'Pairing unconfirmed'}).waitFor();
+      await p.close();
+      return;
+    }
+    await p.locator('#message').filter({hasText:'Device paired'}).waitFor({timeout:60000});
+    await p.close();
+    await wait(9000);
+    const sourcePage = await login(slot,0);
+    await sourcePage.locator('#versions option').first().waitFor({state:'attached'});
+    assert.ok(await sourcePage.isVisible('#backup'));
+    await sourcePage.close();
+  }
+  await pair(1,'carol',true);
+  await pair(1);
+  compose(0,'stop','-t','1','node');
+  await pair(4,'alice');
+  const token = () => docker(['exec',address(4),'preflight','--mount-token']).trim();
+  const before = token();
+  assert.match(before,/^[0-9a-f]{64}$/);
+  renameSync(extra+'/image.txt',extra+'.saved');
+  try {
+    assert.throws(token, error => /empty/.test(error.stderr));
+  } finally {
+    renameSync(extra+'.saved',extra+'/image.txt');
+  }
+  assert.equal(token(),before);
+  const replacement = await login(4,0);
+  await replacement.click('#security summary');
+  await replacement.fill('#oldPass', passwords[0]);
+  passwords[0] = secret();
+  await replacement.fill('#newPass', passwords[0]);
+  await replacement.fill('#repeatPass', passwords[0]);
+  await replacement.click('#rotate button');
+  await replacement.locator('#message').filter({hasText:'Passphrase changed'}).waitFor();
+  await replacement.close();
+  await (await login(1,0)).close();
+  const gateway = await login(2,0,false,true);
+  await denied(gateway);
+  for (const name of ['alice','bob','eve']) {
+    await gateway.selectOption('#devices', name);
+    await gateway.locator('#who').filter({hasText:name}).waitFor();
+    const file = gateway.locator('.file').filter({hasText:'dashboard.txt'}).getByRole('button');
+    const download = gateway.waitForEvent('download');
+    await file.click();
+    assert.equal(readFileSync(await (await download).path(),'utf8'),'Synthetic browser setup '+name);
+    if (name==='eve') {
+      await gateway.locator('.file').filter({hasText:'photos'}).getByRole('button').click();
+      const nested = gateway.waitForEvent('download');
+      await gateway.locator('.file').filter({hasText:'image.txt'}).getByRole('button').click();
+      assert.equal(readFileSync(await (await nested).path(),'utf8'),'independent source');
+    }
+  }
+  compose(0,'start','node');
+  await wait(4000);
+  assert.throws(() => docker(['exec',address(0),'sh','/app/host.sh','invite','stale-device']),
+    error => /voting majority|retired/.test(error.stderr));
+  console.log('One login restored all device histories and the replaced host lost its write authority.');
 }
 
 async function majorityLoss(alice,roster,cluster) {

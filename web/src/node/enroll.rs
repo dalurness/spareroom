@@ -1,6 +1,8 @@
 //! Offline genesis. Export only a signed invitation, signed public claim or
 //! signed public roster. The host keeps its device and transport private keys.
 pub(super) mod dashboard;
+mod devices;
+pub(super) use devices::{Pair, pair, resume};
 mod recovery;
 use super::*;
 pub(super) use recovery::check_start;
@@ -21,6 +23,8 @@ pub(super) struct Member {
     pub zone: String,
     pub device: [u8; 16],
     pub account: [u8; 16],
+    #[serde(skip)]
+    pub paired_owner: Option<[u8; 16]>,
     pub signing: [u8; 32],
     pub authority: [u8; 32],
     pub cert: String,
@@ -32,7 +36,7 @@ impl Member {
     }
     pub fn zone_id(&self) -> String {
         if self.zone.is_empty() {
-            format!("owner-{}", hex(&self.account))
+            format!("owner-{}", hex(&self.paired_owner.unwrap_or(self.account)))
         } else {
             self.zone.clone()
         }
@@ -229,12 +233,21 @@ fn emit(data: &impl Serialize) -> io::Result<()> {
 
 #[derive(Clone, Serialize, Deserialize)]
 enum Edit {
+    Pair(Box<Pair>),
     Add(Member),
     Move(Signed<Relocation>),
     Zone(String),
     Retire(usize),
     ReplaceVoter(usize, usize),
     Recover(recovery::Checkpoint),
+}
+pub(super) fn pair_edit(data: &str) -> Option<Pair> {
+    let (_, change): (String, Signed<Edit>) = serde_json::from_str(data).ok()?;
+    if let Edit::Pair(link) = change.data {
+        Some(*link)
+    } else {
+        None
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Relocation {
@@ -274,6 +287,7 @@ pub(super) struct Group {
     pub local: usize,
     pub revision: u64,
     pub zones: ZoneHistory,
+    pub links: std::collections::BTreeMap<usize, Pair>,
     pub retired: BTreeSet<usize>,
     pub voters: Vec<usize>,
     pub prior: Vec<Vec<usize>>,
@@ -298,6 +312,9 @@ impl Group {
     // Each handoff is a log barrier signed by BOTH remaining machines.
     // The incoming machine has never run Raft and must learn the prefix.
     fn edit(&mut self, author: usize, change: &Edit) -> io::Result<()> {
+        if let Edit::Pair(pair) = change {
+            return self.pair(author, pair);
+        }
         if let Edit::Zone(label) = change {
             let member = self.members.get_mut(author).ok_or_else(invalid)?;
             let before = member.zone_id();
@@ -354,7 +371,9 @@ fn apply_edit(
     edit: &Edit,
 ) -> io::Result<()> {
     match edit {
-        Edit::Recover(_) | Edit::ReplaceVoter(..) | Edit::Zone(_) => return Err(invalid()),
+        Edit::Recover(_) | Edit::ReplaceVoter(..) | Edit::Zone(_) | Edit::Pair(_) => {
+            return Err(invalid());
+        }
         Edit::Add(m) => members.push(m.clone()),
         Edit::Retire(slot) => {
             require(
@@ -380,7 +399,7 @@ fn apply_edit(
             old.cert.clone_from(&next.cert);
             old.ca.clone_from(&next.ca);
             require(
-                old == next,
+                fingerprint(old)? == fingerprint(next)?,
                 "a move must preserve device, owner, keys and zone",
             )?;
         }
@@ -406,6 +425,7 @@ impl Package {
             local: 0,
             revision: 0,
             zones: ZoneHistory::default(),
+            links: Default::default(),
             retired: BTreeSet::new(),
             voters,
             prior: vec![],
@@ -531,6 +551,12 @@ impl Package {
         });
         self.replace()?;
         fs::remove_file("/state/next-edit")?;
+        if matches!(
+            self.edits.last().map(|s| &s.change.data),
+            Some(Edit::Pair(_))
+        ) {
+            return Ok(());
+        }
         emit(self)
     }
     fn replace(&self) -> io::Result<()> {
@@ -548,7 +574,7 @@ pub(super) fn validate_proposal(
     author: usize,
     previous: [u8; 32],
     data: &str,
-) -> io::Result<()> {
+) -> io::Result<Option<Pair>> {
     let package: Package = load(ACTIVE)?;
     let (mut group, head) = package.project(&load(ROOT)?)?;
     let (genesis, change): (String, Signed<Edit>) = serde_json::from_str(data)?;
@@ -564,7 +590,11 @@ pub(super) fn validate_proposal(
         &change,
         group.members.get(author).ok_or_else(invalid)?.signing,
     )?;
-    group.edit(author, &change.data)
+    group.edit(author, &change.data)?;
+    Ok(match change.data {
+        Edit::Pair(link) => Some(*link),
+        _ => None,
+    })
 }
 pub(super) fn tls_path(m: &Member) -> io::Result<PathBuf> {
     let original: Member = load(ME)?;
@@ -614,6 +644,7 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
             zone: args.get(3).cloned().unwrap_or_default(),
             device: read("/state/device")?,
             account: read("/state/account")?,
+            paired_owner: None,
             signing: SigningKey::from_bytes(&read("/state/signing")?)
                 .verifying_key()
                 .to_bytes(),
@@ -734,7 +765,11 @@ pub fn cli(args: &[String]) -> io::Result<ExitCode> {
                     fs::remove_file("/state/next-edit")?;
                     emit(&package)?;
                 } else {
+                    let pairing = matches!(&pending.data, Edit::Pair(_));
                     package.extend(pending.data)?;
+                    if pairing {
+                        emit(&package)?;
+                    }
                 }
                 return Ok(ExitCode::SUCCESS);
             }

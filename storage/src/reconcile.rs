@@ -1,5 +1,5 @@
 //! Periodic local reconciliation under the worker's exclusive receiver lock.
-//! A cursor is expendable. All destructive work is limited to unpublished staging names.
+//! A cursor is expendable. Only staging and committed unlink intents can remove files.
 use crate::{
     Kind, ObjectId, inventory,
     receiver::{ReceiveError, Receiver, object},
@@ -30,6 +30,7 @@ pub struct Totals {
     pub corrupt: u64,
     pub orphans: u64,
     pub removed_staging: u64,
+    pub removed_released: u64,
     pub unexpected: u64,
 }
 
@@ -82,7 +83,8 @@ impl Receiver {
             if sweep.row < high {
                 let mut stmt = self.db.prepare_cached(
                     "SELECT transfer,generation,claim,receipt,rowid,
-                     EXISTS(SELECT 1 FROM released WHERE released.transfer=transfers.transfer)
+                     EXISTS(SELECT 1 FROM released WHERE released.transfer=transfers.transfer),
+                     EXISTS(SELECT 1 FROM pending_unlink_v1 WHERE pending_unlink_v1.transfer=transfers.transfer)
                      FROM transfers WHERE rowid>?1 AND rowid<=?2 ORDER BY rowid LIMIT 1",
                 )?;
                 let mut rows = stmt.query(params![sweep.row, high])?;
@@ -102,6 +104,41 @@ impl Receiver {
                             Err(e) if crate::object_corruption(&e) => totals.corrupt += 1,
                             Err(e) => return Err(e.into()),
                         }
+                    } else if row.get::<_, bool>(6)? {
+                        let (claim, signed) = self.audit_row(row)?;
+                        if !signed {
+                            return Err(ReceiveError::JournalMismatch);
+                        }
+                        let active: bool = self.db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM transfers WHERE substr(claim,66,33)=?1
+                             AND transfer NOT IN (SELECT transfer FROM released))",
+                            [&claim.claim_bytes()[65..98]],
+                            |r| r.get(0),
+                        )?;
+                        if !active {
+                            let (kind, id) = object(claim);
+                            let name = id.hex();
+                            let shard = volume.shard(&self.store.root, kind, &name[..2])?;
+                            match open_regular(volume, &shard, name.as_ref()) {
+                                Ok(file) => match inspect_bytes(file, id, claim.bytes) {
+                                    Ok(()) => {
+                                        unlinkat(&shard, name.as_str(), AtFlags::empty())
+                                            .map_err(io::Error::from)?;
+                                        totals.removed_released += 1;
+                                    }
+                                    // Retain mismatches for the reverse pass to report.
+                                    Err(e) if crate::object_corruption(&e) => {}
+                                    Err(e) => return Err(e.into()),
+                                },
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                                Err(e) => return Err(e.into()),
+                            }
+                            shard.sync_all()?;
+                        }
+                        self.db.execute(
+                            "DELETE FROM pending_unlink_v1 WHERE transfer=?1",
+                            [&claim.transfer],
+                        )?;
                     }
                     sweep.row = row.get(4)?;
                 } else {

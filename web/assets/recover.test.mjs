@@ -170,3 +170,73 @@ test('a multi-chunk file receives separate logical coverage for its tail', async
   assert.equal(report.unknown, 0);
   assert.ok(requests.every(([kind]) => kind === 'metadata'));
 });
+
+test('paged metadata loads on demand, streams in order and narrows coverage by page', async () => {
+  const {fetch, requests, seal, store} = rig();
+  const first = await seal(new Uint8Array(size), 1);
+  async function index(type, field, rows, fields = {}) {
+    const pages = [];
+    for (const row of rows) {
+      const page = await seal({v:2, type:type + '-page', offset:pages.length, [field]:[row]});
+      pages.push({ref:page, count:1});
+    }
+    return {root:await seal({v:2, type, pages, ...fields}), pages};
+  }
+  const hash = hex(await crypto.subtle.digest('SHA-256', Buffer.concat([Buffer.alloc(size), Buffer.from('synthetic chunk')])));
+  const large = await index('file', 'chunks', [first, ref], {size:size + 15, modified:10, sha256:hash});
+  const empty = await seal({...file, size:0, chunks:[]});
+  const dir = await index('directory', 'entries', [
+    {name:'a', type:'file', ref:large.root}, {name:'b', type:'file', ref:empty},
+  ]);
+  const reader = recovery(context, fetch);
+  const listing = reader.browsePages(dir.root);
+  assert.equal((await listing.next()).value[0].name, 'a');
+  assert.deepEqual(requests.map(r => r[1]), [dir.root.id, dir.pages[0].ref.id]);
+  assert.equal((await listing.next()).value[0].name, 'b');
+  assert.ok(requests.every(([kind]) => kind === 'metadata'));
+  requests.length = 0;
+  await reader.restore(large.root, new WritableStream());
+  assert.deepEqual(requests.map(r => r[1]), [large.root.id, large.pages[0].ref.id, first.id, large.pages[1].ref.id, ref.id]);
+  const evidence = new Map([...store.keys()].map(id => [id, {zoneIds:['a','b']}]));
+  for (const id of [first.id, ref.id]) Object.assign(evidence.get(id), {kind:1, bytes:store.get(id).length});
+  evidence.get(large.pages[1].ref.id).zoneIds = ['a'];
+  requests.length = 0;
+  const inspect = () => reader.coverage(dir.root, evidence, ['a','b']);
+  assert.deepEqual(await inspect(), {bytes:[0,15,size], readable:[size,size + 15], unknown:0});
+  evidence.get(dir.pages[0].ref.id).zoneIds = ['b'];
+  assert.deepEqual((await inspect()).bytes, [0,size + 15,0]);
+  store.delete(large.pages[0].ref.id);
+  assert.deepEqual(await inspect(), {bytes:[0,15,0], readable:[0,0], unknown:1});
+  assert.ok(requests.every(([kind]) => kind === 'metadata'));
+});
+
+test('directory pages reject repeated names, invalid offsets, counts and duplicate references', async () => {
+  const {fetch, requests, seal} = rig();
+  const entry = {name:'x', type:'file', ref};
+  const page = async offset => ({count:1, ref:await seal({v:2, type:'directory-page', entries:[entry], offset})});
+  const first = await page(0);
+  const reader = recovery(context, fetch);
+  for (const pages of [[], [first, first], [first, await page(1)], [await page(1)],
+    [{...first, count:2}], [{...first, count:1025}], Array(4097).fill(first)]) {
+    await assert.rejects(reader.browse(await seal({v:2, type:'directory', pages})));
+  }
+  assert.ok(requests.every(([kind]) => kind === 'metadata'));
+});
+
+test('a malformed second chunk page aborts after the first write', async () => {
+  const {fetch, requests, seal} = rig();
+  const first = await seal(new Uint8Array(size), 1);
+  const pages = [];
+  for (const chunk of [first, ref]) {
+    pages.push({count:1, ref:await seal({v:2, type:'file-page', offset:0, chunks:[chunk]})});
+  }
+  const root = await seal({v:2, type:'file', modified:0, size:size + 15, sha256:'00'.repeat(32), pages});
+  const events = [];
+  await assert.rejects(recovery(context, fetch).restore(root, new WritableStream({
+    write(bytes) { events.push(bytes.length); },
+    abort() { events.push('abort'); },
+    close() { events.push('close'); },
+  })), /Invalid backup/);
+  assert.deepEqual(events, [size, 'abort']);
+  assert.deepEqual(requests.filter(([kind]) => kind === 'chunks'), [['chunks', first.id, 0]]);
+});

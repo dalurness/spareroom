@@ -75,6 +75,17 @@ pub fn protect(
     obj: &history::Object,
     slot: usize,
 ) -> io::Result<()> {
+    protect_with(nodes, node, seq, obj, slot, &node.net.voters)
+}
+
+pub(super) fn protect_with(
+    nodes: &Nodes,
+    node: &Node,
+    seq: u64,
+    obj: &history::Object,
+    slot: usize,
+    keepers: &[usize],
+) -> io::Result<()> {
     let net = &node.net;
     if Some(slot) != net.local || net.voters.contains(&slot) || !node.eligible(slot) {
         return Err(invalid());
@@ -82,8 +93,8 @@ pub fn protect(
     let dep = obj.dep()?;
     let claim = history::claim(node, slot, dep)?;
     let mut survivors = vec![];
-    for &keeper in &net.voters {
-        if !node.eligible(keeper) {
+    for &keeper in keepers {
+        if !net.voters.contains(&keeper) || !node.eligible(keeper) {
             continue;
         }
         if let Ok(signed) = node.rpc(keeper, Request::Copy(seq, obj.id.clone()), &[])
@@ -159,4 +170,122 @@ pub fn validate(nodes: &Nodes, slot: usize, sequence: u64, encoded: &str) -> io:
         history::verify_receipt(node, keeper, dep, &decode(&signed)?)?;
     }
     Ok(())
+}
+
+#[test]
+fn move_only_if_capacity_gap_survives_the_move() {
+    assert!(improves(800, 1000, 400, 1000, 100));
+    assert!(!improves(800, 1000, 700, 1000, 100));
+    assert!(!improves(800, 1000, 380, 500, 10));
+    assert!(!improves(800, 1000, 0, 0, 10));
+}
+
+// Leave at least ten percentage points of quota utilization between hosts
+// even after moving the object. Compare in basis points without overflowing.
+fn improves(used: u64, quota: u64, remote: u64, limit: u64, bytes: u64) -> bool {
+    if quota == 0 || limit == 0 {
+        return false;
+    }
+    let local = u128::from(used.saturating_sub(bytes)) * 10000 / u128::from(quota);
+    let destination = u128::from(remote.saturating_add(bytes)) * 10000 / u128::from(limit);
+    local >= destination + 1000
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Plan {
+    pub keepers: [usize; 2],
+    pub excess: bool,
+}
+
+pub(super) fn plan(
+    node: &Node,
+    seq: u64,
+    obj: &history::Object,
+    used: u64,
+    quota: u64,
+) -> io::Result<Option<Plan>> {
+    let dep = obj.dep()?;
+    let mut copies = Vec::new();
+    let mut candidates = Vec::new();
+    for &worker in &node.net.voters {
+        if !node.eligible(worker) {
+            continue;
+        }
+        let receipt = node.rpc(worker, Request::Check(seq, obj.id.clone()), &[])?;
+        if receipt.is_empty() {
+            let status = node.status(worker)?;
+            let free = status.headroom.unwrap_or_default();
+            if free >= dep.bytes.saturating_add(32768)
+                && improves(used, quota, status.occupied, status.quota, dep.bytes)
+            {
+                candidates.push((free, worker));
+            }
+        } else {
+            history::verify_receipt(node, worker, dep, &receipt)?;
+            copies.push(worker);
+        }
+    }
+    let Some(&first) = copies.first() else {
+        return Ok(None);
+    };
+    let distinct = |other: usize| node.zone(other) != node.zone(first);
+    if let Some(second) = copies.into_iter().find(|&i| distinct(i)) {
+        return Ok(Some(Plan {
+            keepers: [first, second],
+            excess: true,
+        }));
+    }
+    Ok(candidates
+        .into_iter()
+        .filter(|&(_, i)| distinct(i))
+        .max()
+        .map(|(_, second)| Plan {
+            keepers: [first, second],
+            excess: false,
+        }))
+}
+
+#[derive(Default)]
+pub(super) struct Stability(std::collections::BTreeMap<[u8; 16], (Plan, std::time::Instant)>);
+impl Stability {
+    pub fn ready(
+        &mut self,
+        key: [u8; 16],
+        proposal: Option<Plan>,
+        now: std::time::Instant,
+    ) -> Option<Plan> {
+        let previous = self.0.remove(&key);
+        let plan = proposal?;
+        if let Some((old, since)) = previous
+            && old == plan
+        {
+            if now.duration_since(since) >= Duration::from_secs(6 * 3600) {
+                return Some(plan);
+            }
+            self.0.insert(key, (plan, since));
+        } else if self.0.len() < 4096 {
+            self.0.insert(key, (plan, now));
+        }
+        None
+    }
+}
+
+#[test]
+fn interrupted_or_changed_placement_restarts_stability_window() {
+    let mut stable = Stability::default();
+    let start = std::time::Instant::now();
+    let delay = Duration::from_secs(6 * 3600);
+    let excess = Some(Plan {
+        keepers: [1, 2],
+        excess: true,
+    });
+    let migration = Some(Plan {
+        keepers: [1, 2],
+        excess: false,
+    });
+    assert_eq!(stable.ready([0; 16], excess, start), None);
+    assert_eq!(stable.ready([0; 16], None, start + delay), None);
+    assert_eq!(stable.ready([0; 16], migration, start + delay), None);
+    assert_eq!(stable.ready([0; 16], excess, start + delay * 2), None);
+    assert_eq!(stable.ready([0; 16], excess, start + delay * 3), excess);
 }
