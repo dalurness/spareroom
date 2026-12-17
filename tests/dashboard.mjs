@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync,spawnSync} from 'node:child_process';
 import {createHash, randomBytes} from 'node:crypto';
-import {mkdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
+import {mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {setTimeout as wait} from 'node:timers/promises';
 import {chromium} from 'playwright-core';
@@ -296,11 +296,13 @@ async function deviceLifecycle() {
   const versions = replacement.locator('#versions option');
   await versions.first().waitFor({state:'attached'});
   const published = await versions.count();
-  async function restoreNested(gateway, expected) {
+  async function restoreNested(gateway, expected, filename = 'image.txt') {
     await gateway.locator('.file').filter({hasText:'photos'}).getByRole('button').click();
     const download = gateway.waitForEvent('download');
-    await gateway.locator('.file').filter({hasText:'image.txt'}).getByRole('button').click();
-    assert.equal(readFileSync(await (await download).path(),'utf8'),expected);
+    await gateway.locator('.file').filter({has:gateway.getByText(filename,{exact:true})}).getByRole('button').click();
+    const file = await download;
+    assert.equal(file.suggestedFilename(),filename);
+    assert.equal(readFileSync(await file.path(),'utf8'),expected);
   }
   renameSync(extra+'/image.txt',extra+'.saved');
   try {
@@ -321,12 +323,21 @@ async function deviceLifecycle() {
     renameSync(extra+'.saved',extra+'/image.txt');
   }
   assert.equal(token(),before);
+  async function publishVersion(expectedCount) {
+    await replacement.click('#backup');
+    await replacement.waitForFunction(n=>document.querySelectorAll('#versions option').length===n,expectedCount);
+    await replacement.locator('#job').filter({hasText:'Complete'}).waitFor();
+    return replacement.inputValue('#versions');
+  }
   const returned = 'independent source after return';
   writeFileSync(extra+'/image.txt',returned);
-  await replacement.click('#backup');
-  await replacement.waitForFunction(n=>document.querySelectorAll('#versions option').length===n+1,published);
-  await replacement.locator('#job').filter({hasText:'Complete'}).waitFor();
+  const modifiedVersion = await publishVersion(published+1);
   console.log('An empty registered source blocked publication without blocking browser recovery; restoring it resumed capture.');
+  writeFileSync(extra+'/keep.txt','keep registered source nonempty',{flag:'wx'});
+  renameSync(extra+'/image.txt',extra+'/renamed.txt');
+  const renamedVersion = await publishVersion(published+2);
+  unlinkSync(extra+'/renamed.txt');
+  const deletedVersion = await publishVersion(published+3);
   await replacement.click('#security summary');
   await replacement.fill('#oldPass', passwords[0]);
   passwords[0] = secret();
@@ -345,7 +356,22 @@ async function deviceLifecycle() {
     const download = gateway.waitForEvent('download');
     await file.click();
     assert.equal(readFileSync(await (await download).path(),'utf8'),'Synthetic browser setup '+name);
-    if (name==='eve') await restoreNested(gateway,returned);
+    if (name==='eve') {
+      assert.equal(await gateway.inputValue('#versions'),deletedVersion);
+      await gateway.locator('.file').filter({hasText:'photos'}).getByRole('button').click();
+      await gateway.getByText('keep.txt',{exact:true}).waitFor();
+      assert.equal(await gateway.getByText('image.txt',{exact:true}).count(),0);
+      assert.equal(await gateway.getByText('renamed.txt',{exact:true}).count(),0);
+      for (const [version, filename, content] of [
+        [renamedVersion, 'renamed.txt', returned],
+        [modifiedVersion, 'image.txt', returned],
+        [String(published), 'image.txt', 'independent source'],
+      ]) {
+        await gateway.selectOption('#versions',version);
+        await restoreNested(gateway,content,filename);
+      }
+      console.log('Deletion stayed in the latest snapshot; rename and both historical file contents restored.');
+    }
   }
   compose(0,'start','node');
   await wait(4000);
