@@ -93,6 +93,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [ ] Balance healthy copies across spare capacity.
 - [ ] Gate releases on committed placement decisions. Exercise partitions, lost voting majority, stale releases, interrupted writes and returning peers.
 - [x] [Verify manual drain preserves on-disk ciphertext under a minority](https://github.com/dalurness/spareroom/actions/runs/49854666198), then completes once voters return. This does not authorize general post-partition cleanup.
+- [x] [Verify every required chunk and metadata digest](https://github.com/dalurness/spareroom/actions/runs/49955559837) on both survivors, before and after a peer returns with the source still gone. The Docker zones share one machine.
 
 ## 4. Operate the cluster
 

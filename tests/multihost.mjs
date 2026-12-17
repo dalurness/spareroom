@@ -1,7 +1,7 @@
 // Disposable five-host acceptance test. No private credentials cross host boundaries.
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {randomBytes} from 'node:crypto';
+import {createHash,randomBytes} from 'node:crypto';
 import {chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync, unlinkSync} from 'node:fs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {resolve} from 'node:path';
@@ -129,8 +129,9 @@ async function waitForNode(i) {
 
 const credentials = hosts.map(()=>randomBytes(32).toString('hex'));
 let browser;
-async function login(i, owner, setup=false, readOnly=false) {
+async function login(i, owner, setup=false, readOnly=false, observe) {
   const page = await browser.newPage();
+  if (observe) page.on('request', observe);
   page.setDefaultTimeout(35000);
   page.on('pageerror',e=>console.log(e.message));
   page.on('response',r=>{if(!r.ok()) console.log(r.status(),r.request().postDataJSON()?.op)});
@@ -607,6 +608,37 @@ try {
   await selectHistory(newest);
   await download(history,0,postRetirement);
   await history.close();
+  const selected=['alice.txt','large.bin'];
+  const plaintextBaseline=resolve('target',prefix,'restore-expected.sha256');
+  writeFileSync(plaintextBaseline,selected.map(name=>{
+    const digest=createHash('sha256').update(readFileSync(resolve(path(0),name))).digest('hex');
+    return digest+'  '+name+'\n';
+  }).join(''),{flag:'wx'});
+  const trackChunks=()=>{
+    const seen=new Set();
+    const observe=request=>{
+      if(request.method()!=='POST'||!request.url().endsWith('/api')) return;
+      const data=request.postDataJSON();
+      if(data?.op==='object'&&data.kind===1) seen.add(data.id);
+    };
+    return {seen,observe};
+  };
+  const restoreSelected=async(page,phase,seen)=>{
+    const directory=resolve('target',prefix,phase+'-downloads');
+    mkdirSync(directory);
+    assert.equal(seen.size,0,'Logging in and browsing must request no file chunks');
+    for (const [i,name] of selected.entries()){
+      const next=page.waitForEvent('download');
+      await page.locator('.file').filter({hasText:name}).getByRole('button').click();
+      const download=await next;
+      assert.equal(download.suggestedFilename(),name);
+      await download.saveAs(resolve(directory,name));
+      assert.equal(seen.size,[1,3][i],'Restore must request only the selected file chunks');
+    }
+    for(const id of seen) assert.ok(chunks.includes(id),'Requested chunk must be in the signed index');
+    console.log(execFileSync('python3',['tests/rehearsal_restore.py',plaintextBaseline,directory],
+      {encoding:'utf8'}).trim());
+  };
   console.log('Non-voter retirement preserved history and a new snapshot completed with the smaller group.');
   // Only this random project and these two files were created for the drill.
   compose(0,['stop','-t','1','node']);
@@ -630,7 +662,8 @@ try {
   assert.equal(oversized.status,413);
   assert.equal(oversized.headers['cache-control'],'no-store');
   assert.equal(oversized.headers['set-cookie'],undefined);
-  const fresh=await login(3,0,false,true);
+  const firstRestore=trackChunks();
+  const fresh=await login(3,0,false,true,firstRestore.observe);
   const cookies=await fresh.context().cookies(httpsRecovery.origin);
   assert.equal(cookies.length,1);
   const [ticket]=cookies;
@@ -641,25 +674,18 @@ try {
   assert.equal(ticket.sameSite,'Strict');
   assert.ok(ticket.secure&&ticket.httpOnly);
   await fresh.waitForFunction(n=>document.querySelectorAll('#versions option').length===n,newest);
-  await download(fresh,0,postRetirement);
-  const large=fresh.waitForEvent('download');
-  await fresh.locator('.file').filter({hasText:'large.bin'}).getByRole('button').click();
-  assert.deepEqual(readFileSync(await (await large).path()),Buffer.alloc(4194305,1));
-  const vaultChunks=new Set();
-  fresh.on('request',request=>{
-    const data=request.method()==='POST' ? request.postDataJSON() : null;
-    if (data?.op==='object' && data.kind===1) vaultChunks.add(data.id);
-  });
+  await restoreSelected(fresh,'before-return',firstRestore.seen);
+  const selectedChunks=new Set(firstRestore.seen);
   await fresh.locator('.file').filter({hasText:vaultVersion}).getByRole('button',{name:'Open'}).click();
   await fresh.getByRole('button',{name:'View vault'}).waitFor();
-  assert.equal(vaultChunks.size,0);
+  assert.deepEqual(firstRestore.seen,selectedChunks);
   await fresh.getByRole('button',{name:'View vault'}).click();
   await fresh.getByRole('heading',{name:'Recovered vault'}).waitFor();
   await fresh.getByRole('searchbox',{name:'Search vault entries'}).fill('Pilot');
   assert.equal(await fresh.getByText('not-a-real, password',{exact:true}).count(),0);
   await fresh.getByRole('button',{name:'Reveal password'}).click();
   await fresh.getByText('not-a-real, password',{exact:true}).waitFor();
-  assert.equal(vaultChunks.size,1);
+  assert.deepEqual(firstRestore.seen,new Set(chunks));
   await fresh.getByRole('button',{name:'Close vault'}).click();
   assert.equal(await fresh.getByText('not-a-real, password',{exact:true}).count(),0);
   console.log('Opened one synthetic vault password through HTTPS with only the cluster credentials.');
@@ -681,12 +707,11 @@ try {
   // Rejoining by itself is not permission to delete either repaired copy.
   compose(1,['start','node']);
   await waitForNode(1);
-  const rejoined=await login(3,0,false,true);
+  const secondRestore=trackChunks();
+  const rejoined=await login(3,0,false,true,secondRestore.observe);
   await rejoined.waitForFunction(n=>document.querySelectorAll('#versions option').length===n,newest);
-  await download(rejoined,0,postRetirement);
-  const rejoinedLarge=rejoined.waitForEvent('download');
-  await rejoined.locator('.file').filter({hasText:'large.bin'}).getByRole('button').click();
-  assert.deepEqual(readFileSync(await (await rejoinedLarge).path()),Buffer.alloc(4194305,1));
+  await restoreSelected(rejoined,'after-return',secondRestore.seen);
+  assert.deepEqual(secondRestore.seen,selectedChunks);
   await rejoined.close();
   const afterReturn=collectReports('after-return');
   console.log(execFileSync('python3',['tests/rehearsal_evidence.py',baseline,
