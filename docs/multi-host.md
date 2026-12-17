@@ -20,7 +20,7 @@ SPAREROOM_INTERVAL=3600
 SPAREROOM_PORT=8000
 ```
 
-If the single-machine cluster already uses ports 8000 and 8001, choose different local ports such as 8100 and 8101. Use the machine's own interface address for `SPAREROOM_BIND`. It defaults to loopback. If using a nondefault peer port, include it in the advertised endpoint below. The two directories must exist, be separate and contain no nested mounts. The storage filesystem must support hard links, durable writes and directory sync. Keep state, storage, enrollment files and the repository out of the source.
+If the single-machine cluster already uses ports 8000 and 8001, choose different local ports such as 8100 and 8101. Use the machine's own interface address for `SPAREROOM_BIND`. It defaults to loopback. If using a nondefault peer port, include it in the advertised endpoint below. The two directories must exist and be separate. Only [registered read-only source mounts](source-mounts.md) may be nested. The storage filesystem must support hard links, durable writes and directory sync. Keep state, storage, enrollment files and the repository out of the source.
 
 ```sh
 mkdir -p backup

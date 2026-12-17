@@ -52,7 +52,7 @@ volumes:
   cluster-state:
 ```
 
-Ordinary subdirectories such as /backup/git and /backup/documents work. Separately mounted subdirectories are rejected in the current pilot; independent mount registration and pinning remain planned. Reject overlapping source, storage and state paths. Check expected mounts on startup and before scans. Missing or unexpectedly empty sources pause publication and raise an alert. Never interpret a lost mount as intentional mass deletion. Restore into a browser download or a separately authorized empty destination, never through the read-only mount.
+Ordinary subdirectories such as /backup/git and /backup/documents work. The multi-host deployment can [register separate read-only mounts](docs/source-mounts.md) at direct children. Each gets its own directory descriptor and participates in the mount fingerprint. Reject overlapping source, storage and state paths. Check expected mounts on startup and before scans. Missing or unexpectedly empty sources pause publication and raise an alert. Never interpret a lost mount as intentional mass deletion. Restore into a browser download or a separately authorized empty destination, never through the read-only mount.
 
 - **/backup** is readable only by the local source process. Scan regular files and directories. Preserve empty directories and relative paths. Skip special files and symlinks in v1 with a visible report. Reject traversal and absolute paths on restore.
 - **/storage** holds only encrypted peer objects, temporary writes and rebuildable inventory. Shard paths by opaque object ID under metadata/ and chunks/. Never derive disk paths from user filenames.

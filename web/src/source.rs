@@ -1,5 +1,5 @@
 //! Metadata inventory for a stable, read-only source tree.
-//! Linux capture anchors both traversal and reads to one source descriptor.
+//! Linux capture anchors traversal and reads to one descriptor per source mount.
 //! This is not a filesystem snapshot: use immutable views for transactional exports.
 
 use std::{
@@ -53,7 +53,46 @@ fn link(metadata: &fs::Metadata) -> bool {
 pub(crate) struct Source {
     #[cfg(target_os = "linux")]
     handle: fs::File,
+    #[cfg(target_os = "linux")]
+    mounts: BTreeMap<PathBuf, fs::File>,
     root: PathBuf,
+}
+
+/// Direct children of /backup only. Keep names literal in Linux mountinfo.
+pub fn source_mounts() -> io::Result<Vec<String>> {
+    let value = std::env::var_os("SPAREROOM_SOURCE_MOUNTS").unwrap_or_default();
+    parse_mounts(
+        value
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid source mounts"))?,
+    )
+}
+
+fn parse_mounts(value: &str) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    if !value.is_empty() {
+        for name in value.split(',') {
+            if matches!(name, "" | "." | "..")
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || names.iter().any(|other| other == name)
+            {
+                return Err(io::Error::other("invalid or duplicate source mount"));
+            }
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+#[cfg(target_os = "linux")]
+fn mount_id(file: &fs::File) -> io::Result<u64> {
+    use std::os::fd::AsRawFd;
+    fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
+        .ok_or_else(|| io::Error::other("missing mount identity"))
 }
 
 #[cfg(target_os = "linux")]
@@ -92,9 +131,23 @@ impl Source {
         if link(&metadata) || !metadata.is_dir() {
             return Err(ScanError::InvalidDirectory(root.to_owned()));
         }
+        #[cfg(target_os = "linux")]
+        let mut mounts = BTreeMap::new();
+        #[cfg(target_os = "linux")]
+        if root == Path::new("/backup") {
+            for name in source_mounts()? {
+                let child = linux_open_root(&root.join(&name))?;
+                if !child.metadata()?.is_dir() || mount_id(&child)? == mount_id(&handle)? {
+                    return Err(ScanError::InvalidDirectory(root.join(name)));
+                }
+                mounts.insert(PathBuf::from(name), child);
+            }
+        }
         Ok(Self {
             #[cfg(target_os = "linux")]
             handle,
+            #[cfg(target_os = "linux")]
+            mounts,
             root: root.to_owned(),
         })
     }
@@ -102,13 +155,21 @@ impl Source {
     #[cfg(target_os = "linux")]
     fn pin(&self, relative: &Path) -> io::Result<fs::File> {
         use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+        let mut components = relative.components();
+        let (handle, relative) = match components
+            .next()
+            .and_then(|c| self.mounts.get(Path::new(c.as_os_str())))
+        {
+            Some(child) => (child, components.as_path()),
+            None => (&self.handle, relative),
+        };
         let relative = if relative.as_os_str().is_empty() {
             Path::new(".")
         } else {
             relative
         };
         Ok(openat2(
-            &self.handle,
+            handle,
             relative,
             OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
@@ -158,10 +219,17 @@ impl Source {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::MetadataExt;
-            let before = self.handle.metadata()?;
-            let now = linux_open_root(&self.root)?.metadata()?;
-            if (before.dev(), before.ino()) != (now.dev(), now.ino()) {
-                return Err(io::Error::other("source root changed during capture"));
+            for (name, handle) in
+                std::iter::once((&PathBuf::new(), &self.handle)).chain(&self.mounts)
+            {
+                let before = handle.metadata()?;
+                let current = linux_open_root(&self.root.join(name))?;
+                let now = current.metadata()?;
+                if (before.dev(), before.ino()) != (now.dev(), now.ino())
+                    || mount_id(handle)? != mount_id(&current)?
+                {
+                    return Err(io::Error::other("source root changed during capture"));
+                }
             }
         }
         Ok(())
@@ -198,6 +266,19 @@ impl Source {
                 }
             }
         }
+        // A mount point alone (or one containing only skipped objects) does
+        // not prove that the corresponding source is still populated.
+        #[cfg(target_os = "linux")]
+        for name in self.mounts.keys() {
+            let mut entries = inventory.entries.range(name.clone()..);
+            if entries.next().map(|(path, _)| path) != Some(name)
+                || !entries
+                    .next()
+                    .is_some_and(|(path, _)| path.starts_with(name))
+            {
+                return Err(ScanError::InvalidDirectory(self.root.join(name)));
+            }
+        }
         if inventory.entries.is_empty() {
             return Err(ScanError::Empty {
                 skipped: inventory.skipped,
@@ -215,6 +296,17 @@ pub fn scan(root: impl AsRef<Path>) -> Result<Inventory, ScanError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_mount_names_are_unique_literal_children() {
+        assert!(parse_mounts("").unwrap().is_empty());
+        assert_eq!(parse_mounts("photos,docs-2").unwrap(), ["photos", "docs-2"]);
+        for value in [
+            ".", "..", "a/b", "/a", "a,b,a", "a,", ",a", "a b", "a\\040b",
+        ] {
+            assert!(parse_mounts(value).is_err());
+        }
+    }
 
     fn fixture(name: &str, run: impl FnOnce(&Path)) {
         let root =

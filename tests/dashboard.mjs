@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync,spawnSync} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
-import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
+import {mkdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {setTimeout as wait} from 'node:timers/promises';
 import {chromium} from 'playwright-core';
@@ -23,11 +23,16 @@ const port = pairing ? 22700 : fresh ? 20700 : disaster ? 19700 : process.argv.i
 const origin = (i, recovery = false) => 'http://localhost:' + ((recovery ? port+200 : port) + i);
 const address = i => prefix + i + '-node-1';
 const source = i => resolve('target', prefix, hosts[i]);
+const extra = resolve('target', prefix, 'extra');
+const override = resolve('target', prefix, 'extra.json');
 const docker = (args, env = {}) => execFileSync('docker', args, {
   env:{...process.env,...env}, encoding:'utf8', timeout:90000, stdio:['ignore','pipe','pipe'],
 });
 function compose(i, ...args) {
-  docker(['compose','-p',prefix+i,'-f','compose.host.yaml','-f','compose.volume.yaml','-f','compose.recovery.yaml',...args], {
+  const nested = pairing && i === 4;
+  docker(['compose','-p',prefix+i,'-f','compose.host.yaml','-f','compose.volume.yaml','-f','compose.recovery.yaml',
+    ...(nested ? ['-f',override] : []), ...args], {
+    SPAREROOM_SOURCE_MOUNTS:nested ? 'photos' : '',
     SPAREROOM_SOURCE:source(i), SPAREROOM_BIND:'127.0.0.1', SPAREROOM_IMAGE:image,
     SPAREROOM_RECOVERY_PORT:String(port+200+i), SPAREROOM_RECOVERY_ORIGIN:origin(i,true),
     SPAREROOM_PORT:String(port+i), SPAREROOM_PEER_PORT:String(port+100+i), SPAREROOM_INTERVAL:'0',
@@ -106,6 +111,14 @@ try {
     mkdirSync(source(i),{recursive:true});
     writeFileSync(source(i)+'/dashboard.txt', 'Synthetic browser setup ' + hosts[i]);
     if (i===4) writeFileSync(source(i)+'/shared.txt','retained shared chunk');
+    if (pairing && i===4) {
+      mkdirSync(source(i)+'/photos');
+      mkdirSync(extra);
+      writeFileSync(extra+'/image.txt','independent source');
+      writeFileSync(override, JSON.stringify({services:{node:{volumes:[
+        {type:'bind',source:extra,target:'/backup/photos',read_only:true,bind:{create_host_path:false}}
+      ]}}}));
+    }
     projects.unshift(i);
     compose(i,'up','-d','--no-build');
     let ready = false;
@@ -217,6 +230,16 @@ async function deviceLifecycle() {
   await pair(1);
   compose(0,'stop','-t','1','node');
   await pair(4,'alice');
+  const token = () => docker(['exec',address(4),'preflight','--mount-token']).trim();
+  const before = token();
+  assert.match(before,/^[0-9a-f]{64}$/);
+  renameSync(extra+'/image.txt',extra+'.saved');
+  try {
+    assert.throws(token, error => /empty/.test(error.stderr));
+  } finally {
+    renameSync(extra+'.saved',extra+'/image.txt');
+  }
+  assert.equal(token(),before);
   const replacement = await login(4,0);
   await replacement.click('#security summary');
   await replacement.fill('#oldPass', passwords[0]);
@@ -236,6 +259,12 @@ async function deviceLifecycle() {
     const download = gateway.waitForEvent('download');
     await file.click();
     assert.equal(readFileSync(await (await download).path(),'utf8'),'Synthetic browser setup '+name);
+    if (name==='eve') {
+      await gateway.locator('.file').filter({hasText:'photos'}).getByRole('button').click();
+      const nested = gateway.waitForEvent('download');
+      await gateway.locator('.file').filter({hasText:'image.txt'}).getByRole('button').click();
+      assert.equal(readFileSync(await (await nested).path(),'utf8'),'independent source');
+    }
   }
   compose(0,'start','node');
   await wait(4000);

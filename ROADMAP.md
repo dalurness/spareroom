@@ -49,7 +49,8 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 
 - [x] Verify [prototype container startup and persistent state](tests/container.sh) on Linux CI.
 - [x] Refuse to publish if the validated mount identity changes during capture.
-- [ ] Support independent nested read-only source mounts and test live mount loss on physical hosts. The pilot rejects nested mounts rather than traversing them.
+- [x] [Register independent read-only child mounts](docs/source-mounts.md) and test missing, empty, writable and shadowed sources.
+- [ ] Test live mount loss on physical hosts.
 - [x] Run one image per host with read-only sources, contributed storage and persistent state. [Mount checks](web/src/bin/preflight.rs) reject missing, nested, overlapping and incorrectly mounted paths.
 - [x] Implement and test local immutable ciphertext storage: bounded streaming, size and SHA-256 verification, atomic publication without replacement, and integrity checks after reopening.
 - [x] Define and test a versioned Ed25519 worker receipt with independent verification fixtures.
