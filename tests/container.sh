@@ -205,20 +205,25 @@ echo 'Verified peer repair replaced corrupt ciphertext and retained the evidence
 # Worker startup audits the volume before accepting peer traffic. A
 # successful browser fallback alone would mask a worker that never reopened.
 docker compose stop -t 2 worker2
-# Add one digest-valid unjournaled object and one interrupted transfer.
+# Add a digest-valid unjournaled object, one writer temporary, and a lookalike.
 # Only this stopped worker's disposable volume is mounted into the one-off.
 audit_orphan=$(docker compose run --rm --no-deps -T --entrypoint sh worker2 -ec '
     digest=$(printf "offline audit orphan" | sha256sum | cut -d" " -f1)
     dir=/storage/chunks/$(printf "%s" "$digest" | cut -c1-2)
     mkdir -p "$dir"
-    (set -C; printf "offline audit orphan" > "$dir/$digest"; printf "partial" > "$dir/.tmpAuditFixture")
+    (
+        set -C
+        printf "offline audit orphan" > "$dir/$digest"
+        printf "partial" > "$dir/.tmpAbC123"
+        printf "operator file" > "$dir/.tmpAuditFixture"
+    )
     printf "%s/%s" "$dir" "$digest"
 ')
 [[ $audit_orphan =~ ^/storage/chunks/[0-9a-f]{2}/[0-9a-f]{64}$ ]]
 docker compose start worker2
 audited() {
     docker compose logs --no-color worker2 |
-        grep -E 'inventory: .* occupied bytes \([1-9][0-9]* quarantined\), 7 staging bytes; .* 1 orphan, [0-9]+ missing, [0-9]+ corrupt, 1 staged, 1 evidence, [0-9]+ unexpected'
+        grep -E 'inventory: .* occupied bytes \([1-9][0-9]* quarantined\), 7 staging bytes; .* 1 orphan, [0-9]+ missing, [0-9]+ corrupt, 1 staged, 1 evidence, 1 unexpected'
 }
 for _ in {1..30}; do
     if audited; then
@@ -229,8 +234,19 @@ done
 audited || { echo 'Worker restart did not report all disposable audit fixtures' >&2; exit 1; }
 SPAREROOM_REPAIRED_OBJECT="$digest" node tests/browser.mjs recovery
 assert_repair
-docker compose exec -T worker2 sh -ec '
-    test "$(cat "$1")" = "offline audit orphan"
-    test "$(cat "${1%/*}/.tmpAuditFixture")" = "partial"
-' sh "$audit_orphan"
-echo 'Restarted worker served the verified object and kept quarantine, orphan and staging evidence.'
+staging_reclaimed() {
+    docker compose exec -T worker2 sh -ec '
+        test ! -e "${1%/*}/.tmpAbC123"
+        test "$(cat "$1")" = "offline audit orphan"
+        test "$(cat "${1%/*}/.tmpAuditFixture")" = "operator file"
+    ' sh "$audit_orphan"
+}
+for _ in {1..120}; do
+    if staging_reclaimed; then
+        break
+    fi
+    sleep 1
+done
+staging_reclaimed || { echo 'Worker did not safely reclaim the reserved staging file' >&2; exit 1; }
+assert_repair
+echo 'Restarted worker reclaimed only reserved staging and kept the orphan, lookalike and quarantine evidence.'
