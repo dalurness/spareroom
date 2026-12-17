@@ -504,17 +504,21 @@ try {
     'Both unjournaled fixtures must survive startup with correct digests');
   assert.ok(beforeDrain.length>=published,'Every published allocation must have installed bytes');
 
-  // A live, zero-quota non-voter cannot release its published copies while
-  // only one voter remains. Check the actual installed paths and checksums.
-  for (const i of [0,1]) compose(i,['stop','-t','1','node']);
-  assert.match(live(4,['drain','preview']).stdout,new RegExp('^'+published+' published'));
-  const minorityDrain=live(4,['drain','apply'],undefined,true);
-  assert.match(minorityDrain.stdout,new RegExp('^'+published+' published allocations .*?, 0 released','m'));
-  assert.match(minorityDrain.stderr,/drain incomplete/);
-  assert.deepEqual(drainInventory(4),beforeDrain,'Minority drain must preserve all installed ciphertext');
-  for (const i of [0,1]) compose(i,['start','node']);
-  await Promise.all([0,1].map(waitForNode));
-  console.log('Minority drain released nothing and preserved all installed ciphertext.');
+  // Isolate two running voters at the relay, without stopping their
+  // processes or touching their state. Published local HTTP ports stay up.
+  const partitioned = [0,1];
+  for (const i of partitioned) docker(['network','disconnect',project(i)+'_default',router]);
+  try {
+    await Promise.all(partitioned.map(waitForNode));
+    assert.match(live(4,['drain','preview']).stdout,new RegExp('^'+published+' published'));
+    const minorityDrain=live(4,['drain','apply'],undefined,true);
+    assert.match(minorityDrain.stdout,new RegExp('^'+published+' published allocations .*?, 0 released','m'));
+    assert.match(minorityDrain.stderr,/drain incomplete/);
+    assert.deepEqual(drainInventory(4),beforeDrain,'Minority drain must preserve all installed ciphertext');
+    console.log('Live voter partition released nothing and preserved all installed ciphertext.');
+  } finally {
+    for (const i of partitioned) docker(['network','connect',project(i)+'_default',router]);
+  }
 
   let released=0;
   let finished=false;

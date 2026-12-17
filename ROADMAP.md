@@ -87,7 +87,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] [Catch up nine missed signed indexes in two background passes](https://github.com/dalurness/spareroom/actions/runs/49442915934) and restore the latest file. That run passed catch-up but stopped later at a drain.
 - [x] [Restart a repaired worker with quarantine intact](https://github.com/dalurness/spareroom/actions/runs/49475628010). The startup audit accounts for evidence without making it reachable; a fresh browser restores the selected object from the restarted worker.
 - [x] [Reconcile worker files and journal entries](docs/storage-reconciliation.md) and test interrupted publication, repair, orphan reporting and full-disk retry.
-- [ ] Reconcile unknown objects across peers and prove safe reclamation after partitions.
+- [ ] Reconcile unknown objects across peers and prove safe reclamation after partitions. The [five-host Docker drill](https://github.com/dalurness/spareroom/actions/runs/50121864325) verified that two matching unjournaled copies survived voter loss, majority drain and worker restart without migration to voters; it did not authorize reclaiming them.
 - [x] Enable quota-driven migration on a non-voter and verify a release after reducing its quota to a positive limit. Show the retry state and moved count in Storage. Bound the candidate scan and resume between passes.
 - [x] Configure per-host upload and download limits and time real replicated writes and restores.
 - [x] Verify [signed physical zone changes](docs/zone-changes.md) and historical reads in the dashboard.
