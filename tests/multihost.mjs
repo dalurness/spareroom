@@ -579,10 +579,21 @@ try {
   const newest=state.pages.length;
   const indexAfter=await (await request(after,0,{op:'index',seq:newest})).json();
   const chunks=indexAfter.dependencies.filter(dep=>dep.kind===1).map(dep=>dep.id);
+  const baseline=resolve('target',prefix,'source-loss.ids');
+  const dependencies=indexAfter.dependencies;
+  assert.ok(dependencies.some(dep=>dep.kind===2),'Baseline must include metadata');
+  writeFileSync(baseline,dependencies.map(dep=>dep.id).sort().join('\n')+'\n',{flag:'wx'});
+  const inventoryArgs=['exec','-T','node','find','/storage/chunks','/storage/metadata','-type','f'];
+  const collectReports=phase=>[2,3].map(i=>{
+    const report=resolve('target',prefix,hosts[i]+'-'+phase+'.sha256');
+    const bytes=compose(i,[...inventoryArgs,'-exec','sha256sum','{}','+']).stdout;
+    writeFileSync(report,bytes,{flag:'wx'});
+    return report;
+  });
   assert.equal(chunks.length,4);
   const countCopies=()=>{
-    const files=[2,3].map(i=>compose(i,['exec','-T','node','find','/storage/chunks','-type','f']).stdout);
-    return chunks.map(id=>files.filter(paths=>paths.includes('/'+id+'\n')).length);
+    const files=[2,3].map(i=>compose(i,inventoryArgs).stdout);
+    return dependencies.map(({id})=>files.filter(paths=>paths.includes('/'+id+'\n')).length);
   };
   await after.close();
   const history=await login(0,0);
@@ -663,7 +674,8 @@ try {
     copies=countCopies();
   }
   assert.ok(copies.every(n=>n>=2),JSON.stringify(copies));
-  console.log('All snapshot chunks present on at least two surviving hosts without the source.');
+  const beforeReturn=collectReports('before-return');
+  console.log('All snapshot dependencies present on both surviving hosts without the source.');
   // Reconnect only Bob, keeping Alice's source and state destroyed. Check
   // the same snapshot via the recovery-only HTTPS listener in a new context.
   // Rejoining by itself is not permission to delete either repaired copy.
@@ -676,14 +688,9 @@ try {
   await rejoined.locator('.file').filter({hasText:'large.bin'}).getByRole('button').click();
   assert.deepEqual(readFileSync(await (await rejoinedLarge).path()),Buffer.alloc(4194305,1));
   await rejoined.close();
-  for(const i of [2,3]){
-    const report=compose(i,['exec','-T','node','find','/storage/chunks','-type','f',
-      '-exec','sha256sum','{}','+']).stdout.trimEnd().split('\n');
-    for(const id of chunks) {
-      assert.ok(report.includes(id+'  /storage/chunks/'+id.slice(0,2)+'/'+id),
-        'A repaired chunk is missing or damaged after the peer returned on '+hosts[i]);
-    }
-  }
+  const afterReturn=collectReports('after-return');
+  console.log(execFileSync('python3',['tests/rehearsal_evidence.py',baseline,
+    ...beforeReturn,'--after-return',...afterReturn],{encoding:'utf8'}).trim());
   assert.equal(compose(0,['ps','-q','node']).stdout.trim(),'','Source must stay unavailable');
   console.log('Returning peer did not invalidate browser recovery or either repaired copy. Automatic cleanup was not tested.');
 } catch(error) {

@@ -58,6 +58,21 @@ class RehearsalEvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "separate evidence"):
             rehearsal_evidence.verify(self.baseline, self.c, self.c)
 
+    def test_return_requires_two_complete_phases_with_separate_files(self):
+        c_after = self.c.with_name("c-after")
+        d_after = self.d.with_name("d-after")
+        c_after.write_text(self.c.read_text())
+        d_after.write_text(self.d.read_text() + checksum(self.extra))
+        result = rehearsal_evidence.verify_return(self.baseline, self.c, self.d, c_after, d_after)
+        self.assertEqual(result, [(2, [0, 0]), (2, [0, 1])])
+        d_after.write_text(checksum(self.one))
+        with self.assertRaisesRegex(ValueError, "After return: D: missing"):
+            rehearsal_evidence.verify_return(self.baseline, self.c, self.d, c_after, d_after)
+        d_after.unlink()
+        d_after.hardlink_to(self.d)
+        with self.assertRaisesRegex(ValueError, "separate evidence files"):
+            rehearsal_evidence.verify_return(self.baseline, self.c, self.d, c_after, d_after)
+
     def test_cleanup_reports_require_shared_exclusive_and_no_unexpected_loss(self):
         old = {self.one, self.two}
         kept = {self.two, self.extra}

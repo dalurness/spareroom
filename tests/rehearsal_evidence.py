@@ -65,6 +65,24 @@ def verify(baseline, c_report, d_report):
     return len(expected), extras
 
 
+def require_separate(paths):
+    for i, path in enumerate(paths):
+        if any(path.samefile(previous) for previous in paths[:i]):
+            raise ValueError("use separate evidence files for each snapshot, host and phase")
+
+
+def verify_return(baseline, c_before, d_before, c_after, d_after):
+    require_separate((baseline, c_before, d_before, c_after, d_after))
+    phases = []
+    for phase, c_report, d_report in (("Before return", c_before, d_before),
+                                      ("After return", c_after, d_after)):
+        try:
+            phases.append(verify(baseline, c_report, d_report))
+        except ValueError as error:
+            raise ValueError(f"{phase}: {error}") from error
+    return phases
+
+
 def cleanup_delta(old, retained, before, after):
     exclusive = old - retained
     if not exclusive or not old & retained:
@@ -81,10 +99,7 @@ def cleanup_delta(old, retained, before, after):
 
 
 def verify_cleanup(old, retained, b_before, c_before, b_after, c_after):
-    paths = (old, retained, b_before, c_before, b_after, c_after)
-    for i, path in enumerate(paths):
-        if any(path.samefile(previous) for previous in paths[:i]):
-            raise ValueError("use separate evidence files for each snapshot, host and phase")
+    require_separate((old, retained, b_before, c_before, b_after, c_after))
 
     def baseline(path):
         with path.open(encoding="ascii") as lines:
@@ -110,15 +125,20 @@ def main(argv=None):
     parser.add_argument("baseline", type=Path)
     parser.add_argument("worker_c", type=Path)
     parser.add_argument("worker_d", type=Path)
-    parser.add_argument("--cleanup", nargs=3, type=Path,
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cleanup", nargs=3, type=Path,
                         metavar=("RETAINED_IDS", "B_AFTER", "C_AFTER"),
                         help="compare old baseline and B/C before reports against retained IDs and B/C after")
+    mode.add_argument("--after-return", nargs=2, type=Path, metavar=("C_AFTER", "D_AFTER"),
+                      help="require both independent worker inventories before and after the peer returns")
     args = parser.parse_args(argv)
     try:
         if args.cleanup:
             retained, b_after, c_after = args.cleanup
             exclusive_count, retained_count = verify_cleanup(
                 args.baseline, retained, args.worker_c, args.worker_d, b_after, c_after)
+        elif args.after_return:
+            phases = verify_return(args.baseline, args.worker_c, args.worker_d, *args.after_return)
         else:
             count, extras = verify(args.baseline, args.worker_c, args.worker_d)
     except (OSError, ValueError) as error:
@@ -126,6 +146,9 @@ def main(argv=None):
         return 1
     if args.cleanup:
         print(f"Both workers lost exactly {exclusive_count} expired-only IDs and still verify {retained_count} retained IDs.")
+    elif args.after_return:
+        for label, (count, extras) in zip(("Before return", "After return"), phases):
+            print(f"{label}: both reports verify all {count} baseline IDs. Extra IDs: C={extras[0]}, D={extras[1]}.")
     else:
         print(f"Both reports contain all {count} baseline IDs with matching hashes.")
         print(f"Extra verified IDs: C={extras[0]}, D={extras[1]}.")

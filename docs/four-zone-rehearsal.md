@@ -89,7 +89,14 @@ The comparison requires every original ID in **both** reports, and requires ever
 
 ## 4. Reconnect and record the result
 
-Bring B back with its original state, keeping A unavailable. In a fresh browser profile on D, repeat the two-file restore into a new empty directory and run the same plaintext check. Collect new checksum reports from C and D under different filenames and compare them with the same `baseline.ids`. Record the before and after outcomes separately. A returning peer is not permission to remove either repaired copy. If reconnecting A for a follow-up write test, use only the original intact rehearsal disks and identity; a new installation cannot replace a lost voter. Record the commit, zones, storage and proxy configuration, time to restore, time to repair, digests, verified object counts before and after, and any certificate or routing issue. Save notes without credentials or private addresses.
+Bring B back with its original state, keeping A unavailable. In a fresh browser profile on D, repeat the two-file restore into a new empty directory and run the same plaintext check. Collect new checksum reports from C and D under different filenames and compare them with the same `baseline.ids`. Check both phases together without reusing any report:
+
+```sh
+python3 tests/rehearsal_evidence.py baseline.ids worker-c.sha256 worker-d.sha256 \
+    --after-return worker-c-after.sha256 worker-d-after.sha256
+```
+
+Record the before and after outcomes separately. The checker detects reused paths or hard links, but cannot tell when or where the reports were collected. A returning peer is not permission to remove either repaired copy. If reconnecting A for a follow-up write test, use only the original intact rehearsal disks and identity; a new installation cannot replace a lost voter. Record the commit, zones, storage and proxy configuration, time to restore, time to repair, digests, verified object counts before and after, and any certificate or routing issue. Save notes without credentials or private addresses.
 
 Stop the disposable group after collecting evidence. Extra replicas after reconnect are expected. Keep owner-signed expiration and quota migration disabled during this test. The software does not automatically remove arbitrary extra replicas after reconnect; do not manually delete ciphertext to make the test pass. Rehearsal teardown is separate from proving safe per-object cleanup. Record that part of the [design gate](../DESIGN.md#automated-scenarios) as pending. The [dashboard drill](../tests/dashboard.mjs) exercises a different case on one Docker host: an owner-signed expiration waits past grace without quorum, and after voters return only unreferenced ciphertext is reclaimed. That requires a live source with the signed plan; it does not authorize cleanup for the lost source in this rehearsal. No result from this test authorizes the use of real vaults; that requires independent review.
 
