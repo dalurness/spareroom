@@ -29,6 +29,8 @@ sr_compose config --format json |
     python3 tests/rehearsal_preflight.py "$COMPOSE_PROJECT_NAME" "$REHEARSAL_ROOT" --require-unused
 ```
 
+When using the CI archive, add `--tested-image FULL_COMMIT VERIFIED_IMAGE_ID` to that command. Use the full commit from the successful run and the `sha256:…` image ID printed by the [loader](tested-image.md). This checks the rendered tag and the local image against that ID; it does not pull an image or verify what a container eventually starts. Use the loader’s no-build/no-pull startup instructions. If building locally from the same commit instead, omit the archive-specific flag and record that you used a local build.
+
 Do not save or share the raw rendered configuration; it can contain the setup code. With `--require-unused`, the checker queries the local Docker engine for older project resources and conflicting volume or network names. It does not change or reserve them. If it refuses, choose a new project name rather than deleting existing Docker resources. Run it only before the first startup, not on a running rehearsal. Confirm the underlying disks are dedicated, and test routing and the HTTPS certificate in a browser before disconnecting anything.
 
 Stop if any bind points to real data, an existing Compose project appears in the configuration, another person must share their credentials, or you would need to bypass a browser certificate warning.

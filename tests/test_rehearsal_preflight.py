@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from rehearsal_preflight import UnsafeConfig, check, check_unused
+from rehearsal_preflight import UnsafeConfig, check, check_tested_image, check_unused
 
 
 class RehearsalPreflightTest(unittest.TestCase):
@@ -116,6 +116,27 @@ class RehearsalPreflightTest(unittest.TestCase):
             self.fail("must not query a remote daemon")
         with self.assertRaises(UnsafeConfig):
             check_unused(self.config, self.project, should_not_query, {"DOCKER_HOST": "ssh://test"})
+
+    def test_tested_image_matches_exact_tag_id_and_platform(self):
+        commit, image_id = "a" * 40, "sha256:" + "b" * 64
+        tag = f"spareroom:{commit}"
+        node = self.config["services"]["node"]
+        node["image"] = tag
+
+        def installed(*args):
+            self.assertEqual(args,
+                             ("image", "inspect", "--format", "{{.Id}} {{.Os}}/{{.Architecture}}", tag))
+            return f"{image_id} linux/amd64"
+
+        check_tested_image(self.config, commit, image_id, installed)
+        for value in (f"{image_id} linux/arm64", "sha256:" + "c" * 64 + " linux/amd64"):
+            with self.subTest(value=value), self.assertRaises(UnsafeConfig):
+                check_tested_image(self.config, commit, image_id, lambda *_: value)
+        node["image"] = "spareroom:host"
+        with self.assertRaises(UnsafeConfig):
+            check_tested_image(self.config, commit, image_id, lambda *_: self.fail("wrong tag was queried"))
+        with self.assertRaises(UnsafeConfig):
+            check_tested_image(self.config, commit[:7], image_id, lambda *_: self.fail("short commit was queried"))
 
     def test_cli_does_not_echo_untrusted_config(self):
         node = self.config["services"]["node"]

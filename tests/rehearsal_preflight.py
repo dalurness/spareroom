@@ -118,18 +118,36 @@ def check_unused(config, project, query=docker_output, environ=os.environ):
         require(expected.isdisjoint(candidates.splitlines()), message)
 
 
+def check_tested_image(config, commit, image_id, query=docker_output):
+    require(re.fullmatch(r"[0-9a-f]{40}", commit)
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", image_id),
+            "Use the full tested commit and verified Docker image ID.")
+    tag = f"spareroom:{commit}"
+    require(config["services"]["node"].get("image") == tag,
+            "Rendered node image does not use the tested commit tag.")
+    installed = query("image", "inspect", "--format", "{{.Id}} {{.Os}}/{{.Architecture}}", tag)
+    require(installed == f"{image_id} linux/amd64",
+            "The local image does not match the verified Linux x86-64 archive.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project")
     parser.add_argument("root", type=Path)
     parser.add_argument("--require-unused", action="store_true",
                         help="also check the local Docker engine before first startup")
+    parser.add_argument("--tested-image", nargs=2, metavar=("COMMIT", "IMAGE_ID"),
+                        help="also match the local image to the verified CI archive")
     args = parser.parse_args()
+    if args.tested_image and not args.require_unused:
+        parser.error("--tested-image requires --require-unused")
     try:
         config = json.load(sys.stdin)
         check(config, args.project, args.root)
         if args.require_unused:
             check_unused(config, args.project)
+        if args.tested_image:
+            check_tested_image(config, *args.tested_image)
     except UnsafeConfig as error:
         print(error, file=sys.stderr)
         return 1
@@ -137,6 +155,8 @@ def main():
         # Do not echo untrusted Compose data, which can contain setup codes.
         print("Could not validate the rendered rehearsal configuration.", file=sys.stderr)
         return 1
+    if args.tested_image:
+        print("Rendered image tag and local image ID match the checked archive.")
     if args.require_unused:
         print("Rehearsal checks passed. No matching Docker resources found. Confirm the disks are dedicated.")
     else:

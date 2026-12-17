@@ -39,8 +39,14 @@ cleanup() {
 }
 preflight() {
     compose config --format json |
-        python3 "$root/tests/rehearsal_preflight.py" "$project" "$scratch" --require-unused
+        python3 "$root/tests/rehearsal_preflight.py" "$project" "$scratch" \
+            --require-unused --tested-image "${tag#spareroom:}" "${1:-$image_id}"
 }
+if wrong_image=$(preflight "sha256:$(printf '%064d' 0)" 2>&1); then
+    echo 'Preflight accepted an incorrect archive image ID' >&2
+    exit 1
+fi
+[[ $wrong_image == 'The local image does not match the verified Linux x86-64 archive.' ]]
 preflight
 [[ $(compose config --images) == "$tag" ]]
 trap cleanup EXIT
