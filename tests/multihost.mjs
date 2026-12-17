@@ -473,6 +473,21 @@ try {
   await quotaPause(returning);
   await returningWorkerCatchUp(returning);
   await returning.close();
+  // The same digest on two peers is not a committed allocation or release.
+  // Write only to stopped disposable test volumes, using no journal API.
+  const orphan = 'unclaimed synthetic drain fixture '+prefix;
+  const orphanId = createHash('sha256').update(orphan).digest('hex');
+  const orphanPath = '/storage/chunks/'+orphanId.slice(0,2)+'/'+orphanId;
+  const orphanLine = orphanId+'  '+orphanPath;
+  for (const i of [3,4]) {
+    compose(i,['stop','-t','1','node']);
+    compose(i,['run','--rm','--no-deps','-T','--entrypoint','sh','node','-ec',
+      'mkdir -p "${1%/*}"; set -C; printf "%s" "$2" > "$1"',
+      'sh',orphanPath,orphan]);
+    compose(i,['start','node']);
+    await waitForNode(i);
+  }
+
   live(4,['drain','apply'],undefined,true);
   draining=true;
   compose(4,['up','-d','--no-build','--timeout','1']);
@@ -485,6 +500,8 @@ try {
     '-type','f','-exec','sha256sum','{}','+',
   ]).stdout.trim().split('\n').filter(line=>/^[a-f0-9]{64}  \/storage\/(chunks|metadata)\/[a-f0-9]{2}\/[a-f0-9]{64}$/.test(line)).sort();
   const beforeDrain=drainInventory(4);
+  assert.ok(beforeDrain.includes(orphanLine)&&drainInventory(3).includes(orphanLine),
+    'Both unjournaled fixtures must survive startup with correct digests');
   assert.ok(beforeDrain.length>=published,'Every published allocation must have installed bytes');
 
   // A live, zero-quota non-voter cannot release its published copies while
@@ -518,6 +535,8 @@ try {
   assert.ok(finished&&released>0,'Drain must finish with verified replacements');
   assert.match(live(4,['drain','preview']).stdout,/^0 published/);
   const remaining=drainInventory(4);
+  assert.ok(remaining.includes(orphanLine)&&drainInventory(3).includes(orphanLine),
+    'Changing quorum and completing a certified drain must not delete unjournaled copies');
   assert.ok(remaining.every(line=>beforeDrain.includes(line)),
     'Draining must not replace or rewrite existing ciphertext');
   const removed=beforeDrain.filter(line=>!remaining.includes(line));
@@ -526,6 +545,8 @@ try {
   // Inspect disk again, independently of the drain API's success response.
   // The three initial voters are in distinct configured zones in this fixture.
   const voterInventories=[0,1,2].map(i=>new Set(drainInventory(i)));
+  assert.ok(voterInventories.every(inventory=>!inventory.has(orphanLine)),
+    'Unjournaled copies must not be migrated as published allocations');
   for (const line of removed) {
     const digest=line.split('  ')[0];
     assert.ok(line.endsWith('/'+digest),'Released bytes must match their content address');
@@ -536,6 +557,7 @@ try {
   await waitForNode(4);
   assert.deepEqual(drainInventory(4),remaining,'Restart must not recreate released copies');
   assert.match(live(4,['drain','preview']).stdout,/^0 published/);
+  console.log('Both unjournaled copies survived startup, minority and majority drain without migrating to voters.');
   console.log('Drain removed',released,'outgoing generations, verified two replacement checksums each, and survived worker restart.');
   await carol.close();
   const before=await login(0,0);

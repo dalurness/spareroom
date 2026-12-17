@@ -102,6 +102,7 @@ The [five-host drill](tests/multihost.mjs) uses separate Compose networks and pe
 - [x] Preview a one-time snapshot expiration, reject a wrong passphrase, cancel during grace, commit a new plan, reclaim exclusive ciphertext and restore a shared chunk through another gateway.
 - [x] Persist an owner-signed recurring retention policy and exercise two expiration batches across restart, then disable it.
 - [x] Select a device history in the dashboard. Restrict capture and management to the local device.
+- [x] [Restore renamed and deleted files from retained snapshots](https://github.com/dalurness/spareroom/actions/runs/50107527461). The latest snapshot omits the deleted file; a separate browser restores the prior paths and exact contents.
 - [x] Read [paged manifests](docs/manifest-v2.md) and store [compressed voter logs](docs/consensus-storage.md).
 - [ ] Validate dashboard totals against fixtures and run large transfers under disk pressure across independent machines. The [single-machine dashboard drill](tests/dashboard.mjs) compares storage charges with filesystem statistics under zero quota.
 - The [worker disk-pressure drill](tests/disk-pressure.sh) uses an isolated 8 MiB Linux filesystem. It checks refusal when physical space is already low, a real out-of-space write after admission, receipt replay, and successful retry after space returns. This complements the memory-capped browser drill; it is not a multi-host full-disk test.
