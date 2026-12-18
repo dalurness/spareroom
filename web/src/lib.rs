@@ -1,3 +1,4 @@
+pub mod client_limit;
 pub mod download;
 pub mod peer_tls;
 pub mod recovery_api;

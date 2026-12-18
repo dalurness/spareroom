@@ -148,9 +148,10 @@ Leave this disabled unless you operate a trusted HTTPS reverse proxy. Add these 
 ```dotenv
 SPAREROOM_RECOVERY_ORIGIN=https://restore.example.org
 SPAREROOM_RECOVERY_PORT=8001
+SPAREROOM_CLIENT_IP_HEADER=X-Real-IP
 ```
 
-Use your actual lowercase HTTPS origin without a trailing slash. Reverse proxy that dedicated hostname to `http://127.0.0.1:8001` on the same machine. Preserve the original Host and Origin, disable caching and body logging, and apply request limits per client. Keep it private to trusted users. Never proxy port 8000. The listener uses separate tickets and a read-only route list. It omits the cluster dashboard and denies setup and backup commands even to the local owner. An exact `http://localhost:PORT` origin is also supported for local testing. Cookies can be sent across ports on the same hostname, so keep other local services trusted.
+Use your actual lowercase HTTPS origin without a trailing slash. Reverse proxy that dedicated hostname to `http://127.0.0.1:8001` on the same machine. Preserve the original Host and Origin, disable caching and body logging, and apply request limits per client. Set `SPAREROOM_CLIENT_IP_HEADER` to a header that your proxy **overwrites** (never appends a client-supplied value to) with the visitor's address, so the gateway can limit sign-in attempts per client. Leave it unset if the proxy cannot guarantee that; all visitors then share one budget. See [self-hosting behind your own domain](self-hosting.md) for proxy examples. Keep it private to trusted users. Never proxy port 8000. The listener uses separate tickets and a read-only route list. It omits the cluster dashboard and denies setup and backup commands even to the local owner. An exact `http://localhost:PORT` origin is also supported for local testing. Cookies can be sent across ports on the same hostname, so keep other local services trusted.
 The [five-host CI drill](https://github.com/dalurness/spareroom/actions/runs/49305008730) uses an ephemeral loopback TLS certificate, distinct hostname and HTTP upstream. It tests fresh-browser HTTPS recovery without publishing any ports beyond loopback. Use a publicly trusted certificate for a real deployment, and do not copy the test proxy or browser flags.
 
 ## Failure behavior

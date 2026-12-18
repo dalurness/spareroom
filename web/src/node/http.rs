@@ -13,6 +13,7 @@ use laravel::{
 };
 use serde_json::{Value, json};
 use spareroom_web::{
+    client_limit::{ClientKey, ClientLimiter},
     recovery_catalog::{Credential, RecoveryRecord, durable::DurableCatalog},
     recovery_flow::{RecoveryFlow, Ticket},
     recovery_gate::Gateway,
@@ -30,6 +31,11 @@ struct App {
     origin: String,
     cookie: String,
     recovery: Option<String>,
+    /// Header that the recovery reverse proxy overwrites with the client IP.
+    client_header: Option<header::HeaderName>,
+    /// Consent limits for the private and public listeners, kept apart so
+    /// public traffic cannot lock out the local owner.
+    consents: [Mutex<ClientLimiter>; 2],
     job: Mutex<String>,
 }
 static APP: OnceLock<App> = OnceLock::new();
@@ -37,6 +43,10 @@ fn app() -> &'static App {
     APP.get().unwrap()
 }
 const ACCOUNT: &str = "/state/account.json";
+/// Sign-in attempts per client per minute. Each attempt needs a consent.
+const CONSENTS_PER_CLIENT: usize = 10;
+/// Budget for all clients that no trusted proxy header identifies.
+const SHARED_CONSENTS: usize = 60;
 
 pub(super) fn run(nodes: Nodes) -> io::Result<ExitCode> {
     let origin = std::env::var("APP_URL").map_err(|_| invalid())?;
@@ -99,11 +109,26 @@ pub(super) fn run(nodes: Nodes) -> io::Result<ExitCode> {
         }
         recovery_host(url)?;
     }
+    let client_header = match std::env::var("CLIENT_IP_HEADER") {
+        Ok(name) if !name.is_empty() => {
+            Some(header::HeaderName::try_from(name).map_err(|_| invalid())?)
+        }
+        _ => None,
+    };
     let cookie = format!("__Host-sr-{}-{port}", net.me.name);
     APP.set(App {
         nodes,
         home,
         recovery,
+        client_header,
+        consents: std::array::from_fn(|_| {
+            Mutex::new(ClientLimiter::new(
+                60,
+                CONSENTS_PER_CLIENT,
+                SHARED_CONSENTS,
+                4096,
+            ))
+        }),
         origin,
         cookie,
         auth,
@@ -114,6 +139,7 @@ pub(super) fn run(nodes: Nodes) -> io::Result<ExitCode> {
         serve_recovery()?;
     }
     if source {
+        health::started(now()?);
         let mut interval = admin::interval()?;
         std::thread::spawn(move || {
             if Path::new(ACCOUNT).exists() {
@@ -156,7 +182,9 @@ fn start_job() {
     }
     *job = "Backing up".into();
     std::thread::spawn(|| {
-        let result = match app().nodes[app().home].backup() {
+        let outcome = app().nodes[app().home].backup();
+        health::record(outcome.is_ok(), now().unwrap_or(0));
+        let result = match outcome {
             Ok(()) => "Complete".to_string(),
             Err(e) => {
                 eprintln!("Backup stopped: {e}");
@@ -214,6 +242,11 @@ const ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../../assets/recover.mjs"),
     ),
     (
+        "/passphrase.mjs",
+        "text/javascript",
+        include_str!("../../assets/passphrase.mjs"),
+    ),
+    (
         "/vault.mjs",
         "text/javascript",
         include_str!("../../assets/vault.mjs"),
@@ -232,8 +265,44 @@ const ASSETS: &[(&str, &str, &str)] = &[
 fn asset(mime: &'static str, data: &'static str) -> Response {
     protected(([(header::CONTENT_TYPE, mime)], data).into_response())
 }
+fn health_facts() -> health::Facts {
+    let a = app();
+    let node = &a.nodes[a.home];
+    let snapshots = node.visible_count();
+    let latest_snapshot = node
+        .history
+        .lock()
+        .ok()
+        .and_then(|h| h.get(snapshots.checked_sub(1)?).map(|p| p.created))
+        .unwrap_or(0);
+    health::Facts {
+        now: now().unwrap_or(0),
+        source: node.home(),
+        account: Path::new(ACCOUNT).exists(),
+        running: !idle(),
+        interval: admin::interval().unwrap_or(0),
+        snapshots: snapshots as u64,
+        latest_snapshot,
+    }
+}
 fn routes(router: &mut Router) {
     router.get("/healthz", async || "ok");
+    router.get("/healthz/backup", async || {
+        let (status, text) = match health::check(&health_facts()) {
+            Ok(text) => (StatusCode::OK, text),
+            Err(text) => (StatusCode::SERVICE_UNAVAILABLE, text),
+        };
+        protected((status, text).into_response())
+    });
+    router.get("/metrics", async || {
+        protected(
+            (
+                [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+                health::metrics(&health_facts()),
+            )
+                .into_response(),
+        )
+    });
     for &(path, mime, data) in ASSETS {
         router.get(path, move || async move { asset(mime, data) });
     }
@@ -336,6 +405,27 @@ async fn api(req: Request, public: bool) -> Response {
         )
     {
         return protected(StatusCode::FORBIDDEN.into_response());
+    }
+    if input["op"] == "consent" {
+        // Only the public listener sits behind a proxy that can name clients.
+        let key = match &app().client_header {
+            Some(name) if public => {
+                let mut values = h.get_all(name).iter();
+                match (values.next(), values.next()) {
+                    (Some(v), None) => ClientKey::from_header(v.to_str().ok()),
+                    _ => ClientKey::Shared,
+                }
+            }
+            _ => ClientKey::Shared,
+        };
+        let allowed = now().is_ok_and(|t| {
+            app().consents[usize::from(public)]
+                .lock()
+                .is_ok_and(|mut limit| limit.allow(&key, t))
+        });
+        if !allowed {
+            return protected(StatusCode::TOO_MANY_REQUESTS.into_response());
+        }
     }
     // Bound concurrent blocking disk, peer and authentication operations.
     static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
@@ -749,11 +839,13 @@ async fn setup_request(req: Request) -> Response {
     let Some(input) = v.as_object_mut() else {
         return denied();
     };
-    if input
+    let supplied = input
         .remove("code")
-        .and_then(|v| v.as_str().map(str::to_owned))
-        != std::env::var("SPAREROOM_SETUP_CODE").ok()
-    {
+        .and_then(|v| v.as_str().map(str::to_owned));
+    if !setup_code_matches(
+        supplied.as_deref(),
+        std::env::var("SPAREROOM_SETUP_CODE").ok().as_deref(),
+    ) {
         tokio::time::sleep(Duration::from_millis(500)).await;
         return denied();
     }
@@ -762,4 +854,19 @@ async fn setup_request(req: Request) -> Response {
             .await
             .unwrap_or_else(|_| denied()),
     )
+}
+
+/// Compare fixed-size digests so response timing reveals nothing about how
+/// much of the installation code matched.
+fn setup_code_matches(supplied: Option<&str>, expected: Option<&str>) -> bool {
+    use sha2::{Digest, Sha256};
+    let (Some(supplied), Some(expected)) = (supplied, expected) else {
+        return false;
+    };
+    let a = Sha256::digest(supplied.as_bytes());
+    let b = Sha256::digest(expected.as_bytes());
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }

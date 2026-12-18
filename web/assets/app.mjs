@@ -3,6 +3,7 @@ import {signRecoveryProof} from './recovery-proof.mjs';
 import {verifyHead, verifyLink} from './head.mjs';
 import {recovery} from './recover.mjs';
 import {readVault} from './vault.mjs';
+import {passphraseProblem} from './passphrase.mjs';
 
 const $ = id => document.getElementById(id);
 const el = (tag, text) => {
@@ -38,7 +39,7 @@ async function api(op, data = {}) {
     body: JSON.stringify({op, ...data}), signal: AbortSignal.timeout(op === 'object' ? 300000 : 60000)});
   if (!r.ok) {
     if (r.status === 403 && wrapping) location.replace('/');
-    throw Error('Request failed');
+    throw Error(r.status === 429 ? 'Too many sign-in attempts' : 'Request failed');
   }
   if (wrapping && op !== 'logout') expire();
   if (op !== 'object') return r.json();
@@ -91,8 +92,10 @@ function showLogin(setup, pairing = false) {
   $('auth').hidden = false;
   $(setup ? 'code' : 'user').focus();
 }
-$('continue').onclick = () => consent().catch(() => {
-  $('message').textContent = 'Gateway unavailable. Check its address and try again.';
+$('continue').onclick = () => consent().catch(e => {
+  $('message').textContent = e.message === 'Too many sign-in attempts' ?
+    'Too many sign-in attempts from this network. Wait a minute and try again.' :
+    'Gateway unavailable. Check its address and try again.';
 });
 
 async function signIn(e) {
@@ -105,6 +108,11 @@ async function signIn(e) {
     $('message').textContent = 'The passphrases do not match.';
     return;
   }
+  const weak = identity.setup && !identity.pairing && passphraseProblem(password, login);
+  if (weak) {
+    $('message').textContent = weak;
+    return;
+  }
   $('submit').disabled = true;
   $('message').textContent = '';
   $('login').reset();
@@ -115,7 +123,7 @@ async function signIn(e) {
       await api('setup', {login, code, ...account});
     }
     const {bundle, revision, message, flow, owner, source, publicKey, role} = await api('start', {login});
-    Object.assign(identity, {bundle,revision,owner, source, publicKey, role});
+    Object.assign(identity, {bundle,revision,owner, source, publicKey, role, user: login});
     const keys = await unlock(cluster + owner, password, bundle);
     const proof = await signRecoveryProof(bytes(message), {
       cluster, account: owner, gatewayOwner, gatewayDevice: device, flow, revision: BigInt(revision),
@@ -448,6 +456,11 @@ function changePassphrase(e) {
   const current = $('oldPass').value, password = $('newPass').value;
   if (password !== $('repeatPass').value || password === current) {
     result.textContent = 'Choose a different passphrase and enter it twice.';
+    return;
+  }
+  const weak = passphraseProblem(password, identity.user);
+  if (weak) {
+    result.textContent = weak;
     return;
   }
   const replaceWrapping = $('replaceWrapping').checked;
