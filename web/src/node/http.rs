@@ -139,6 +139,7 @@ pub(super) fn run(nodes: Nodes) -> io::Result<ExitCode> {
         serve_recovery()?;
     }
     if source {
+        health::started(now()?);
         let mut interval = admin::interval()?;
         std::thread::spawn(move || {
             if Path::new(ACCOUNT).exists() {
@@ -181,7 +182,9 @@ fn start_job() {
     }
     *job = "Backing up".into();
     std::thread::spawn(|| {
-        let result = match app().nodes[app().home].backup() {
+        let outcome = app().nodes[app().home].backup();
+        health::record(outcome.is_ok(), now().unwrap_or(0));
+        let result = match outcome {
             Ok(()) => "Complete".to_string(),
             Err(e) => {
                 eprintln!("Backup stopped: {e}");
@@ -262,8 +265,44 @@ const ASSETS: &[(&str, &str, &str)] = &[
 fn asset(mime: &'static str, data: &'static str) -> Response {
     protected(([(header::CONTENT_TYPE, mime)], data).into_response())
 }
+fn health_facts() -> health::Facts {
+    let a = app();
+    let node = &a.nodes[a.home];
+    let snapshots = node.visible_count();
+    let latest_snapshot = node
+        .history
+        .lock()
+        .ok()
+        .and_then(|h| h.get(snapshots.checked_sub(1)?).map(|p| p.created))
+        .unwrap_or(0);
+    health::Facts {
+        now: now().unwrap_or(0),
+        source: node.home(),
+        account: Path::new(ACCOUNT).exists(),
+        running: !idle(),
+        interval: admin::interval().unwrap_or(0),
+        snapshots: snapshots as u64,
+        latest_snapshot,
+    }
+}
 fn routes(router: &mut Router) {
     router.get("/healthz", async || "ok");
+    router.get("/healthz/backup", async || {
+        let (status, text) = match health::check(&health_facts()) {
+            Ok(text) => (StatusCode::OK, text),
+            Err(text) => (StatusCode::SERVICE_UNAVAILABLE, text),
+        };
+        protected((status, text).into_response())
+    });
+    router.get("/metrics", async || {
+        protected(
+            (
+                [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+                health::metrics(&health_facts()),
+            )
+                .into_response(),
+        )
+    });
     for &(path, mime, data) in ASSETS {
         router.get(path, move || async move { asset(mime, data) });
     }

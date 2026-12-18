@@ -3,6 +3,7 @@
 mod admin;
 mod drain;
 mod enroll;
+mod health;
 mod quorum;
 mod retention;
 mod rotation;
