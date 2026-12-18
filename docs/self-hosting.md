@@ -81,11 +81,11 @@ Keep the recovery site private if you can, for example limited to your home netw
 
 The private listener serves two read-only monitoring endpoints. They contain no file names or error text.
 
-- `GET /healthz/backup` answers `200` while backups are healthy and `503` after a failed or paused run, or when no run has succeeded within two scheduled intervals plus an hour. Hosts without a source, and manual schedules, only report failed runs. Point an uptime checker such as Uptime Kuma or a cron job at `http://127.0.0.1:8000/healthz/backup`.
+- `GET /healthz/backup` answers `200` while backups are healthy and `503` after a failed or paused run, or when no run has succeeded within two scheduled intervals plus an hour. Hosts without a source, and manual schedules, only report failed runs. Point an uptime checker such as Uptime Kuma or a cron job on the host at `http://localhost:8000/healthz/backup`.
 - `GET /metrics` serves Prometheus text: `spareroom_backup_healthy`, last success and failure timestamps, success and failure counters, consecutive failures, the schedule and the number and age of snapshots.
 
 ```sh
-curl -fsS http://127.0.0.1:8000/healthz/backup || echo "SpareRoom backups need attention"
+curl -fsS http://localhost:8000/healthz/backup || echo "SpareRoom backups need attention"
 ```
 
-Counters reset when the container restarts. The dashboard remains the place to inspect peers, copies and storage.
+Requests must use the host name `localhost` with the dashboard port, as for the dashboard itself; a Prometheus running on the host can scrape the target `localhost:8000`. Counters reset when the container restarts. The dashboard remains the place to inspect peers, copies and storage.
