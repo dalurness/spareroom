@@ -25,7 +25,7 @@ private keys are never part of a log or URL.
 
 The session expires two minutes after its last authorized read or ten minutes
 after login, whichever comes first. Logout and a process restart invalidate
-sessions. Before authorizing each request the gateway resolves the latest
+sessions. Signing out also cancels in-progress browser reads and discards a download that has not started committing to the destination. A completed download remains on the computer. Before authorizing each request the gateway resolves the latest
 local signed account key again; known revocation or rotation ends the session.
 The account comes from the session, not request parameters. The prototype
 never reports that the catalog is fresh.

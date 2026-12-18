@@ -88,6 +88,21 @@ test('download limit aborts before requesting any file chunk', async () => {
   assert.equal(await reader.restore(selected, new WritableStream(), {maxBytes: 15}), 15);
 });
 
+test('cancellation discards a streamed restore before the destination commits', async () => {
+  const {seal, fetch, requests} = rig();
+  const first = await seal(new Uint8Array(size), 1);
+  const selected = await seal({...file, size: size + 15, chunks: [first, ref]});
+  const session = new AbortController();
+  const events = [];
+  await assert.rejects(recovery(context, fetch).restore(selected, new WritableStream({
+    write() { events.push('write'); session.abort(); },
+    abort() { events.push('abort'); },
+    close() { events.push('close'); },
+  }), {signal: session.signal}), {name: 'AbortError'});
+  assert.deepEqual(events, ['write', 'abort']);
+  assert.deepEqual(requests, [['metadata', selected.id, 0], ['chunks', first.id, 0]]);
+});
+
 test('wrong whole-file digest aborts before the destination commits', async () => {
   const {seal, fetch} = rig();
   const manifest = await seal({...file, sha256: '00'.repeat(32)});

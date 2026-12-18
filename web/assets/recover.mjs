@@ -191,16 +191,21 @@ export function recovery({cluster, owner, source, replicaCount = 3}, fetchReplic
 
   // Supply a transactional WritableStream (e.g. a temporary download file).
   // Callers must discard partial data if restore rejects.
-  async function restore(ref, destination, {maxBytes = Infinity} = {}) {
+  async function restore(ref, destination, {maxBytes = Infinity, signal} = {}) {
     const writer = destination.getWriter();
     try {
+      signal?.throwIfAborted();
       const {size, pages, load, sha256} = await manifest(ref, 'file');
+      signal?.throwIfAborted();
       if (size > maxBytes) throw new RestoreSizeLimit('File exceeds the selected destination limit');
       const hash = sha256 === undefined ? null : await createSHA256();
       let written = 0;
       for (const page of pages) {
+        signal?.throwIfAborted();
         for (const part of await load(page)) {
+          signal?.throwIfAborted();
           const bytes = await read(part, 1);
+          signal?.throwIfAborted();
           check(bytes.length === Math.min(maxPlain, size - written));
           hash?.update(bytes);
           written += bytes.length;
@@ -208,6 +213,7 @@ export function recovery({cluster, owner, source, replicaCount = 3}, fetchReplic
         }
       }
       check(written === size && (!hash || hash.digest('hex') === sha256));
+      signal?.throwIfAborted();
       await writer.close();
       return written;
     } catch (error) {

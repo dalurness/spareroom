@@ -12,7 +12,7 @@ const el = (tag, text) => {
 };
 const size = n => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KiB'
   : n < 1073741824 ? (n / 1048576).toFixed(1) + ' MiB' : (n / 1073741824).toFixed(2) + ' GiB';
-let identity, wrapping, reader, path, pages = [], tips = [], seq, idle, poll;
+let identity, wrapping, reader, path, pages = [], tips = [], seq, idle, poll, session, absoluteExpiry;
 let busy = false;
 $('origin').textContent = location.origin;
 
@@ -22,6 +22,9 @@ function expire() {
 }
 async function logout() {
   clearTimeout(poll);
+  clearTimeout(idle);
+  clearTimeout(absoluteExpiry);
+  session?.abort();
   wrapping = reader = path = null;
   $('admin').replaceChildren();
   $('manage').hidden = $('admin').hidden = $('workspace').hidden = true;
@@ -34,10 +37,12 @@ window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); }
 
 async function api(op, data = {}) {
   if (identity?.multi && ['status','index','object'].includes(op)) data.device = identity.source;
+  const timeout = AbortSignal.timeout(op === 'object' ? 300000 : 60000);
+  const signal = session && op !== 'logout' ? AbortSignal.any([session.signal, timeout]) : timeout;
   const r = await fetch('/api', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({op, ...data}), signal: AbortSignal.timeout(op === 'object' ? 300000 : 60000)});
+    body: JSON.stringify({op, ...data}), signal});
   if (!r.ok) {
-    if (r.status === 403 && wrapping) location.replace('/');
+    if (r.status === 403 && wrapping) { session?.abort(); location.replace('/'); }
     throw Error('Request failed');
   }
   if (wrapping && op !== 'logout') expire();
@@ -131,8 +136,9 @@ async function signIn(e) {
       return;
     }
     wrapping = [keys.wrapping, ...keys.previousWrapping];
+    session = new AbortController();
     expire();
-    setTimeout(logout, 600000);
+    absoluteExpiry = setTimeout(logout, 600000);
   } catch {
     $('message').textContent = identity.pairing ?
       'Pairing unconfirmed. Check your login, setup code, published backup and voting majority. Replace a lost voting role before retiring that device.' :
@@ -418,10 +424,13 @@ async function viewVault(ref) {
 async function download({name, ref}) {
   $('result').textContent = '';
   let destination;
+  const selected = reader;
+  const signal = session.signal;
   const streaming = typeof window.showSaveFilePicker === 'function';
   const maxBytes = streaming ? Infinity : 64 * 1024 * 1024;
   if (streaming) {
     const file = await window.showSaveFilePicker({suggestedName: name});
+    signal.throwIfAborted();
     destination = await file.createWritable();
   } else {
     const parts = [];
@@ -442,7 +451,8 @@ async function download({name, ref}) {
     });
   }
   try {
-    const length = await reader.restore(ref, destination, {maxBytes});
+    const length = await selected.restore(ref, destination, {maxBytes, signal});
+    signal.throwIfAborted();
     $('result').textContent = 'Verified ' + name + ' · ' + size(length);
   } catch (error) {
     if (!(error instanceof RestoreSizeLimit)) throw error;

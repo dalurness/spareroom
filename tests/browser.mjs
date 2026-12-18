@@ -179,8 +179,55 @@ try {
       await appendFile(process.env.SPAREROOM_PROFILE_OUT,JSON.stringify(row)+'\n');
     }
     await page.unroute(origin+'/api');
+
+    // Hold the second chunk transfer open while signing out. The write
+    // sink must abort, not close, before allowing the logout navigation.
+    await page.evaluate(() => {
+      window.interruptedSave = {writes:0, closed:false, aborted:false};
+      window.showSaveFilePicker = async () => ({async createWritable() {
+        return new WritableStream({
+          write() { window.interruptedSave.writes++; },
+          close() { window.interruptedSave.closed=true; },
+          abort() { window.interruptedSave.aborted=true; },
+        });
+      }});
+    });
+    let chunkReads=0;
+    const {promise:sinkAborted,resolve:markAborted,reject:reportFailure}=Promise.withResolvers();
+    const {promise:releaseChunk,resolve:unblockChunk}=Promise.withResolvers();
+    await page.route(origin+'/api',async route=>{
+      const req=route.request();
+      const body=req.method()==='POST' ? req.postDataJSON() : null;
+      if (body?.op==='object' && body.kind===1 && ++chunkReads===2) {
+        await releaseChunk;
+        await route.abort().catch(()=>{});
+        return;
+      }
+      if (body?.op==='logout') {
+        try {
+          await page.waitForFunction(()=>window.interruptedSave.aborted);
+          const state=await page.evaluate(()=>window.interruptedSave);
+          assert.deepEqual(state,{writes:1,closed:false,aborted:true});
+          markAborted();
+        } catch(error) {
+          reportFailure(error);
+        } finally {
+          unblockChunk();
+        }
+      }
+      await route.continue();
+    });
+    let requestedChunks=0;
+    const secondChunk=page.waitForRequest(req=>req.method()==='POST' &&
+      req.postDataJSON()?.op==='object' && req.postDataJSON()?.kind===1 && ++requestedChunks===2);
+    await largeFile.click();
+    await secondChunk;
+    await page.click('#logout');
+    await sinkAborted;
+    console.log('Sign-out aborted a partly written download without committing the destination.');
+  } else {
+    await page.click('#logout');
   }
-  await page.click('#logout');
   await page.locator('#gate').waitFor();
   assert.equal((await page.request.post(origin + '/api', {
     headers:{origin}, data:{op:'status'}
