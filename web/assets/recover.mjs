@@ -37,6 +37,8 @@ async function open(input, expected, key, kind, scope) {
   return new Uint8Array(plain);
 }
 
+export class RestoreSizeLimit extends Error {}
+
 export function recovery({cluster, owner, source, replicaCount = 3}, fetchReplica) {
   check(Number.isInteger(replicaCount) && replicaCount >= 1 && replicaCount <= 32);
   const scope = new Uint8Array(48);
@@ -189,10 +191,11 @@ export function recovery({cluster, owner, source, replicaCount = 3}, fetchReplic
 
   // Supply a transactional WritableStream (e.g. a temporary download file).
   // Callers must discard partial data if restore rejects.
-  async function restore(ref, destination) {
+  async function restore(ref, destination, {maxBytes = Infinity} = {}) {
     const writer = destination.getWriter();
     try {
       const {size, pages, load, sha256} = await manifest(ref, 'file');
+      if (size > maxBytes) throw new RestoreSizeLimit('File exceeds the selected destination limit');
       const hash = sha256 === undefined ? null : await createSHA256();
       let written = 0;
       for (const page of pages) {

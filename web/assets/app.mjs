@@ -1,7 +1,7 @@
 import {createAccount, rotateAccount, unlock, unwrapRoot, hex, bytes} from './account.mjs';
 import {signRecoveryProof} from './recovery-proof.mjs';
 import {verifyHead, verifyLink} from './head.mjs';
-import {recovery} from './recover.mjs';
+import {recovery, RestoreSizeLimit} from './recover.mjs';
 import {readVault} from './vault.mjs';
 
 const $ = id => document.getElementById(id);
@@ -418,7 +418,9 @@ async function viewVault(ref) {
 async function download({name, ref}) {
   $('result').textContent = '';
   let destination;
-  if (window.showSaveFilePicker) {
+  const streaming = typeof window.showSaveFilePicker === 'function';
+  const maxBytes = streaming ? Infinity : 64 * 1024 * 1024;
+  if (streaming) {
     const file = await window.showSaveFilePicker({suggestedName: name});
     destination = await file.createWritable();
   } else {
@@ -427,7 +429,7 @@ async function download({name, ref}) {
     destination = new WritableStream({
       write(part) {
         length += part.length;
-        if (length > 64 * 1024 * 1024) throw Error('Too large');
+        if (length > maxBytes) throw new RestoreSizeLimit();
         parts.push(part);
       },
       close() {
@@ -439,8 +441,13 @@ async function download({name, ref}) {
       },
     });
   }
-  const length = await reader.restore(ref, destination);
-  $('result').textContent = 'Verified ' + name + ' · ' + size(length);
+  try {
+    const length = await reader.restore(ref, destination, {maxBytes});
+    $('result').textContent = 'Verified ' + name + ' · ' + size(length);
+  } catch (error) {
+    if (!(error instanceof RestoreSizeLimit)) throw error;
+    $('result').textContent = 'This file exceeds this browser’s 64 MiB download limit. Use a browser with streaming file downloads.';
+  }
 }
 $('versions').onchange = () => run(() => select(Number($('versions').value)));
 $('refresh').onclick = () => run(refresh);

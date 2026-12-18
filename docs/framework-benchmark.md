@@ -49,4 +49,6 @@ Use the same command with `SPAREROOM_PRESSURE=1` to include the memory regressio
 
 The [first hosted pressure run](https://github.com/dalurness/spareroom/actions/runs/49366861219) passed the checksum, interrupted-object retry, 4 MiB maximum browser write, and no gateway restart under the configured cap. Repeat on independent hosts before treating these figures as deployment sizing.
 
+The [260 MiB hosted run](https://github.com/dalurness/spareroom/actions/runs/50187908777) restored 272,629,760 bytes in 6.08 seconds after retrying one interrupted object. The largest browser write was 4 MiB; the gateway process high-water RSS was 29.5 MiB. This was one machine, not a WAN transfer or a cgroup peak measurement. Before saving, browsers without the streaming picker read the verified manifest and refuse files over 64 MiB without requesting chunks.
+
 The pressure option also adds 84 small independent chunks to exercise repair across more than one background tick. The default 68 MiB streaming fixture and its checksum are unchanged.

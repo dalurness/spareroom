@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { recovery } from './recover.mjs';
+import { recovery, RestoreSizeLimit } from './recover.mjs';
 
 const context = { cluster: '01'.repeat(16), owner: '02'.repeat(16), source: '03'.repeat(16) };
 const size = 4 * 1024 * 1024;
@@ -71,6 +71,21 @@ test('retry corrupt and missing replicas before writing and honor backpressure',
   }));
   assert.deepEqual(sizes, [size, 15]);
   assert.deepEqual(requests.slice(2), [0, 1, 2].map(n => ['chunks', ref.id, n]));
+});
+
+test('download limit aborts before requesting any file chunk', async () => {
+  const {seal, fetch, requests} = rig();
+  const selected = await seal(file);
+  const reader = recovery(context, fetch);
+  const events = [];
+  await assert.rejects(reader.restore(selected, new WritableStream({
+    write() { events.push('write'); },
+    abort() { events.push('abort'); },
+    close() { events.push('close'); },
+  }), {maxBytes: 14}), RestoreSizeLimit);
+  assert.deepEqual(events, ['abort']);
+  assert.deepEqual(requests, [['metadata', selected.id, 0]]);
+  assert.equal(await reader.restore(selected, new WritableStream(), {maxBytes: 15}), 15);
 });
 
 test('wrong whole-file digest aborts before the destination commits', async () => {

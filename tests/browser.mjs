@@ -122,6 +122,14 @@ try {
     assert.match(process.env.SPAREROOM_PRESSURE_SHA,/^[a-f0-9]{64}$/);
     const chunkCount=Number(process.env.SPAREROOM_PRESSURE_CHUNKS??17);
     assert.ok(Number.isInteger(chunkCount) && chunkCount>=17 && chunkCount<=65 && (chunkCount-17)%3===0);
+    const largeFile=page.locator('.file').filter({hasText:'pressure.bin'}).getByRole('button');
+    const beforeLargeFile=reads.length;
+    await largeFile.click();
+    await page.locator('#result').filter({hasText:'64 MiB download limit'}).waitFor();
+    assert.ok(reads.slice(beforeLargeFile).some(entry=>entry.kind===2),
+      'The fallback checks the authenticated file manifest');
+    assert.ok(!reads.slice(beforeLargeFile).some(entry=>entry.kind===1),
+      'An oversized fallback download must not request file chunks');
     await page.evaluate(() => {
       // Headless Chromium has no native picker. Keep the app's real
       // WritableStream path, but hash each write instead of opening a file.
@@ -156,7 +164,7 @@ try {
       await route.continue();
     });
     const started=performance.now();
-    await page.locator('.file').filter({hasText:'pressure.bin'}).getByRole('button').click();
+    await largeFile.click();
     await page.waitForFunction(()=>window.pressureResult,{},{timeout:120000});
     const result=await page.evaluate(()=>window.pressureResult);
     assert.equal(result.total,chunkCount*4*1048576);
