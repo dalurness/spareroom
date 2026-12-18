@@ -800,11 +800,13 @@ async fn setup_request(req: Request) -> Response {
     let Some(input) = v.as_object_mut() else {
         return denied();
     };
-    if input
+    let supplied = input
         .remove("code")
-        .and_then(|v| v.as_str().map(str::to_owned))
-        != std::env::var("SPAREROOM_SETUP_CODE").ok()
-    {
+        .and_then(|v| v.as_str().map(str::to_owned));
+    if !setup_code_matches(
+        supplied.as_deref(),
+        std::env::var("SPAREROOM_SETUP_CODE").ok().as_deref(),
+    ) {
         tokio::time::sleep(Duration::from_millis(500)).await;
         return denied();
     }
@@ -813,4 +815,19 @@ async fn setup_request(req: Request) -> Response {
             .await
             .unwrap_or_else(|_| denied()),
     )
+}
+
+/// Compare fixed-size digests so response timing reveals nothing about how
+/// much of the installation code matched.
+fn setup_code_matches(supplied: Option<&str>, expected: Option<&str>) -> bool {
+    use sha2::{Digest, Sha256};
+    let (Some(supplied), Some(expected)) = (supplied, expected) else {
+        return false;
+    };
+    let a = Sha256::digest(supplied.as_bytes());
+    let b = Sha256::digest(expected.as_bytes());
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
