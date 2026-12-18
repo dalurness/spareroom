@@ -29,8 +29,9 @@ impl Directory for DurableCatalog {
 const CONSENT_TTL: u64 = 120;
 const IDLE_TTL: u64 = 120;
 const RATE_SECONDS: u64 = 60;
-const LOOKUPS_PER_WINDOW: usize = 32;
-const MAX_PREFLOWS: usize = 128;
+// Global backstops. The HTTP adapter also limits each client separately.
+const LOOKUPS_PER_WINDOW: usize = 120;
+const MAX_PREFLOWS: usize = 1024;
 const MAX_SESSIONS: usize = 256;
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]

@@ -15,8 +15,11 @@ The [browser proof helper](../web/assets/recovery-proof.mjs) checks the exact fi
 The recovery gateway now has a state machine that consults the durable,
 signed catalog for every step. A POST acknowledging the trust warning
 should create a random, two-minute pre-authentication cookie. That cookie
-allows one account lookup, including a miss; there is a prototype per-gateway
-budget of 32 lookups per rolling minute. The server returns a sealed bundle and
+allows one account lookup, including a miss. Each listener allows 10 consents
+per client per rolling minute when the operator names a trusted client-address
+header (`SPAREROOM_CLIENT_IP_HEADER`), and 60 per minute shared by clients it
+cannot identify. Global backstops of 120 lookups per rolling minute and 1,024
+pending consents remain. The server returns a sealed bundle and
 a scoped Ed25519 challenge, never an unsealed account key. Unknown and revoked
 records both return denial. The flow ID in the signed challenge is independent
 from the private cookie. A proof attempt consumes the private flow, and a valid

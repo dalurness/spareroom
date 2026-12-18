@@ -13,6 +13,7 @@ use laravel::{
 };
 use serde_json::{Value, json};
 use spareroom_web::{
+    client_limit::{ClientKey, ClientLimiter},
     recovery_catalog::{Credential, RecoveryRecord, durable::DurableCatalog},
     recovery_flow::{RecoveryFlow, Ticket},
     recovery_gate::Gateway,
@@ -30,6 +31,11 @@ struct App {
     origin: String,
     cookie: String,
     recovery: Option<String>,
+    /// Header that the recovery reverse proxy overwrites with the client IP.
+    client_header: Option<header::HeaderName>,
+    /// Consent limits for the private and public listeners, kept apart so
+    /// public traffic cannot lock out the local owner.
+    consents: [Mutex<ClientLimiter>; 2],
     job: Mutex<String>,
 }
 static APP: OnceLock<App> = OnceLock::new();
@@ -37,6 +43,10 @@ fn app() -> &'static App {
     APP.get().unwrap()
 }
 const ACCOUNT: &str = "/state/account.json";
+/// Sign-in attempts per client per minute. Each attempt needs a consent.
+const CONSENTS_PER_CLIENT: usize = 10;
+/// Budget for all clients that no trusted proxy header identifies.
+const SHARED_CONSENTS: usize = 60;
 
 pub(super) fn run(nodes: Nodes) -> io::Result<ExitCode> {
     let origin = std::env::var("APP_URL").map_err(|_| invalid())?;
@@ -99,11 +109,26 @@ pub(super) fn run(nodes: Nodes) -> io::Result<ExitCode> {
         }
         recovery_host(url)?;
     }
+    let client_header = match std::env::var("CLIENT_IP_HEADER") {
+        Ok(name) if !name.is_empty() => {
+            Some(header::HeaderName::try_from(name).map_err(|_| invalid())?)
+        }
+        _ => None,
+    };
     let cookie = format!("__Host-sr-{}-{port}", net.me.name);
     APP.set(App {
         nodes,
         home,
         recovery,
+        client_header,
+        consents: std::array::from_fn(|_| {
+            Mutex::new(ClientLimiter::new(
+                60,
+                CONSENTS_PER_CLIENT,
+                SHARED_CONSENTS,
+                4096,
+            ))
+        }),
         origin,
         cookie,
         auth,
@@ -341,6 +366,27 @@ async fn api(req: Request, public: bool) -> Response {
         )
     {
         return protected(StatusCode::FORBIDDEN.into_response());
+    }
+    if input["op"] == "consent" {
+        // Only the public listener sits behind a proxy that can name clients.
+        let key = match &app().client_header {
+            Some(name) if public => {
+                let mut values = h.get_all(name).iter();
+                match (values.next(), values.next()) {
+                    (Some(v), None) => ClientKey::from_header(v.to_str().ok()),
+                    _ => ClientKey::Shared,
+                }
+            }
+            _ => ClientKey::Shared,
+        };
+        let allowed = now().is_ok_and(|t| {
+            app().consents[usize::from(public)]
+                .lock()
+                .is_ok_and(|mut limit| limit.allow(&key, t))
+        });
+        if !allowed {
+            return protected(StatusCode::TOO_MANY_REQUESTS.into_response());
+        }
     }
     // Bound concurrent blocking disk, peer and authentication operations.
     static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);

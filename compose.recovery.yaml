@@ -4,3 +4,5 @@ services:
       - "127.0.0.1:${SPAREROOM_RECOVERY_PORT:-8001}:8001"
     environment:
       RECOVERY_ORIGIN: ${SPAREROOM_RECOVERY_ORIGIN:?Set the exact HTTPS recovery origin}
+      # Header your proxy overwrites with the visitor's IP, e.g. X-Real-IP.
+      CLIENT_IP_HEADER: ${SPAREROOM_CLIENT_IP_HEADER:-}

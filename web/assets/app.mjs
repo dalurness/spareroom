@@ -39,7 +39,7 @@ async function api(op, data = {}) {
     body: JSON.stringify({op, ...data}), signal: AbortSignal.timeout(op === 'object' ? 300000 : 60000)});
   if (!r.ok) {
     if (r.status === 403 && wrapping) location.replace('/');
-    throw Error('Request failed');
+    throw Error(r.status === 429 ? 'Too many sign-in attempts' : 'Request failed');
   }
   if (wrapping && op !== 'logout') expire();
   if (op !== 'object') return r.json();
@@ -92,8 +92,10 @@ function showLogin(setup, pairing = false) {
   $('auth').hidden = false;
   $(setup ? 'code' : 'user').focus();
 }
-$('continue').onclick = () => consent().catch(() => {
-  $('message').textContent = 'Gateway unavailable. Check its address and try again.';
+$('continue').onclick = () => consent().catch(e => {
+  $('message').textContent = e.message === 'Too many sign-in attempts' ?
+    'Too many sign-in attempts from this network. Wait a minute and try again.' :
+    'Gateway unavailable. Check its address and try again.';
 });
 
 async function signIn(e) {
