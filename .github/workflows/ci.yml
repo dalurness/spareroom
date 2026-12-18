@@ -19,6 +19,15 @@ jobs:
           node-version: 24
       - run: cargo run --locked -p spareroom-web --example interop -- "$RUNNER_TEMP/synthetic"
       - run: node web/assets/interop.mjs "$RUNNER_TEMP/synthetic/output"
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      # Reviewed exceptions live in .cargo/audit.toml.
+      - run: cargo audit --deny unsound --deny yanked
   browser:
     runs-on: ubuntu-latest
     steps:

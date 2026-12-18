@@ -1,0 +1,11 @@
+# Reviewed exceptions for `cargo audit`. Remove an entry once the dependency
+# that pulls it in can be upgraded.
+[advisories]
+ignore = [
+  # protobuf 2.28 via raft 0.7 (protobuf-codec). The advisory concerns
+  # recursive group skipping. In 2.28 `skip_group` loops and rejects nested
+  # groups, and raft's schema has no recursive message types.
+  # web/tests/raft_wire.rs parses 500,000 nested groups on a 128 KiB stack.
+  # Replacing raft 0.7 remains a roadmap item (maintained consensus library).
+  "RUSTSEC-2024-0437",
+]
