@@ -10,7 +10,7 @@ SpareRoom backs up a read-only folder to encrypted storage on friends' servers. 
 
 Read the [upgrade procedure and measured limits](docs/upgrade.md) before changing images. For a first test with friends, use the [private trial checklist](docs/friend-trial.md). Four locations let you try a voter handoff and keep two remote storage zones available during one outage.
 
-For an amd64 friend trial, [load the exact image tested in CI](docs/tested-image.md) instead of building it on each host.
+To run a host behind your own domain, use the [published amd64 and arm64 images and the self-hosting guide](docs/self-hosting.md) for ports, reverse proxy examples and backup monitoring. For an amd64 friend trial you can also [load the exact image tested in CI](docs/tested-image.md) instead of building it on each host.
 
 For an operator-led test across independent machines, follow the [four-zone rehearsal](docs/four-zone-rehearsal.md).
 
@@ -42,7 +42,7 @@ Use a current Edge or Chrome for streaming saves. Browsers without a save picker
 
 ## Operate
 
-- Run `docker compose ps` and `docker compose logs --tail 50` to inspect the cluster. The source and gateway expose `/healthz` for liveness only.
+- Run `docker compose ps` and `docker compose logs --tail 50` to inspect the cluster. The source and gateway expose `/healthz` for liveness only. The source also serves [`/healthz/backup` and `/metrics`](docs/self-hosting.md#monitor-backups) for alerting.
 - Run `docker compose stop` and `docker compose start` to pause and resume. Rebuild with `docker compose build source` followed by `docker compose up -d`. Never remove the named volumes or run `docker compose down -v` on a cluster you intend to keep. Initialization refuses nonempty state.
 - The read-only bind must exist and be readable by UID 10001. Use stable directory trees. Missing, empty or unstable sources can pause a run. Links and special files are skipped. The multi-host service accepts [explicitly registered read-only mounts](docs/source-mounts.md) directly under the source. Other nested mounts are rejected. Changes on the host during a scan can still yield an inconsistent view. Use a filesystem snapshot or atomic export for changing data.
 - Every completed snapshot stays in history by default. Unchanged chunks can be reused after workers verify the bytes and return signed receipts. New metadata, interrupted writes and abandoned reservations on disk can consume space. The single-machine deployment has no automatic deletion or quota drain. Storage usage includes filesystem blocks and staging files. State volumes are separate.

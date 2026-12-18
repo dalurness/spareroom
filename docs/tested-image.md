@@ -1,6 +1,6 @@
 # Carry a tested image to another host
 
-Use this only for the [disposable friend trial](friend-trial.md). It does not provision a cluster, create a public container registry, or approve use with real backups.
+Most hosts should pull the [published image](self-hosting.md#use-the-published-image), which is this same tested amd64 archive pushed to the GitHub Container Registry. Use this page to carry an archive by hand, for example without registry access, and only for the [disposable friend trial](friend-trial.md). It does not provision a cluster or approve use with real backups.
 
 1. Open the GitHub Actions run for the exact commit you want. Check that Rust, browser and Docker jobs all passed. Download the **spareroom-host-linux-amd64** artifact from that run and extract it. The artifact is generated on pushes, is retained for 14 days, and may require signing in to GitHub. Other architectures and expired artifacts can use a local build from the same commit.
 2. Use a Linux x86-64 Docker host, or a matching Docker Desktop Linux environment. Verify the downloaded archive before loading it. Run these in the extracted directory:
